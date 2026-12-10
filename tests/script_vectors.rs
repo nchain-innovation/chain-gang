@@ -381,9 +381,10 @@ const MODELLING_GAPS: &[(&str, &[usize])] = &[
     (
         "Without the node's CHECKLOCKTIMEVERIFY and CHECKSEQUENCEVERIFY \
          flags, and before Chronicle, NOP2 to NOP8 do nothing. chain-gang \
-         always runs CLTV, CSV and Chronicle's SUBSTR, LEFT, RIGHT, LSHIFTNUM \
-         and RSHIFTNUM in those slots.",
-        &[332, 333, 506, 507, 508, 509, 510, 511, 512],
+         always runs CLTV, CSV and Chronicle's SUBSTR, LEFT and RIGHT in \
+         those slots. LSHIFTNUM and RSHIFTNUM are NOPs under pre-Genesis \
+         rules (#265).",
+        &[332, 333, 506, 507, 508, 509, 510],
     ),
     (
         "chain-gang always spends a pre-Genesis P2SH output as P2SH. These \
@@ -414,7 +415,7 @@ const MODELLING_GAPS: &[(&str, &[usize])] = &[
     (
         "DISCOURAGE_UPGRADABLE_NOPS is a node policy flag chain-gang does \
          not model.",
-        &[1090, 1098, 1099, 1100, 1101],
+        &[1090, 1096, 1097, 1098, 1099, 1100, 1101],
     ),
     (
         "chain-gang always enforces strict signature and key encoding, low S \

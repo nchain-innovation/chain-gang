@@ -968,6 +968,31 @@ fn chronicle_op_lshiftnum_rshiftnum() {
     pass(&[OP_4, OP_2, OP_RSHIFTNUM, OP_1, OP_EQUAL]);
 }
 
+/// Before Chronicle the node runs the shift opcodes as NOP7 and NOP8, and
+/// pre-Genesis rules imply a pre-Chronicle output. Shifting here instead was
+/// also unbounded: `1 << 0x7fffffff` built a number of about 268 MB (#265).
+#[test]
+fn pregenesis_shifts_are_nops() {
+    let pregenesis = |script: &[u8]| eval(script, &mut MockChecker::new(), PREGENESIS_RULES);
+    let max_shift = [OP_PUSH + 4, 0xff, 0xff, 0xff, 0x7f];
+    for shift in [OP_LSHIFTNUM, OP_RSHIFTNUM] {
+        // Both operands are left on the stack untouched.
+        let mut script = vec![OP_1];
+        script.extend_from_slice(&max_shift);
+        script.push(shift);
+        script.extend_from_slice(&max_shift);
+        script.extend_from_slice(&[OP_EQUALVERIFY, OP_1, OP_EQUAL]);
+        assert!(pregenesis(&script).is_ok(), "opcode {shift:#x}");
+    }
+    // Repeating the shift that used to allocate is now cheap.
+    let mut script = vec![OP_1];
+    for _ in 0..20 {
+        script.extend_from_slice(&max_shift);
+        script.extend_from_slice(&[OP_LSHIFTNUM, OP_DROP]);
+    }
+    assert!(pregenesis(&script).is_ok());
+}
+
 #[test]
 fn uses_two_phase_eval_gated_on_version() {
     assert!(!uses_two_phase_eval(1));

@@ -876,6 +876,12 @@ pub fn core_eval<T: Checker>(
                 }
             }
             OP_NOP1 => {}
+            // Before Chronicle these are the NOP7 and NOP8 slots, and the node
+            // runs them as no-ops; pre-Genesis rules imply a pre-Chronicle
+            // output. Doing the shift here would be wrong, and unbounded too:
+            // pre-Genesis numeric results have no length limit, so a shift
+            // by up to 2^31 bits could build a number of about 268 MB.
+            OP_LSHIFTNUM | OP_RSHIFTNUM if pregenesis => {}
             OP_LSHIFTNUM | OP_RSHIFTNUM => {
                 let n = pop_bigint_for_eval(&mut stack, max_num_len, policy)?;
                 let value = pop_bigint_for_eval(&mut stack, max_num_len, policy)?;
