@@ -60,6 +60,19 @@ pub const PREGENESIS_RULES: u32 = 0x01;
 /// since the node's mempool would reject a policy failure anyway (#205).
 pub const CONSENSUS_ONLY: u32 = 0x02;
 
+/// Discourage executing upgradeable NOPs, independent of other policy rules.
+pub const DISCOURAGE_UPGRADABLE_NOPS: u32 = 0x04;
+
+/// Select an explicit upgradeable-NOP policy rather than the default.
+/// Combine with [`DISCOURAGE_UPGRADABLE_NOPS`] to enable the policy.
+///
+/// Without this flag, the restored opcodes on a pre-Chronicle output are
+/// rejected unless [`CONSENSUS_ONLY`] is set, while NOP1, NOP9, NOP10 and CLTV
+/// and CSV run as NOPs are rejected only under [`DISCOURAGE_UPGRADABLE_NOPS`].
+/// `Tx` validation always sets this flag, choosing the node's default when the
+/// caller does not: reject all of them in policy mode, none in consensus mode.
+pub const EXPLICIT_UPGRADABLE_NOPS_POLICY: u32 = 0x08;
+
 use crate::script::stack::Stack;
 use crate::script::Checker;
 use crate::util::ChainGangError;
