@@ -58,8 +58,14 @@ impl BloomFilter {
     }
 
     /// Adds data to the bloom filter
+    ///
+    /// Does nothing if the filter has no bits, as in Bitcoin Core, which
+    /// guards this case against a divide by zero (CVE-2013-5700).
     pub fn add(&mut self, data: &[u8]) {
         debug!("Adding to bloom filter: {:?}", hex::encode(data));
+        if self.filter.is_empty() {
+            return;
+        }
         for i in 0..self.num_hash_funcs {
             let c = self.bit_index(i, data);
             self.filter[c / 8] |= 1 << (c % 8);
@@ -69,7 +75,11 @@ impl BloomFilter {
     /// Probabilistically returns whether the bloom filter contains the given data
     ///
     /// There may be false positives, but there won't be false negatives.
+    /// A filter with no bits matches everything, as in Bitcoin Core.
     pub fn contains(&self, data: &[u8]) -> bool {
+        if self.filter.is_empty() {
+            return true;
+        }
         for i in 0..self.num_hash_funcs {
             let c = self.bit_index(i, data);
             if self.filter[c / 8] & (1 << (c % 8)) == 0 {
@@ -79,7 +89,8 @@ impl BloomFilter {
         true
     }
 
-    /// The bit that hash function `i` sets for `data`, as in BIP 37
+    /// The bit that hash function `i` sets for `data`, as in BIP 37.
+    /// The filter must have at least one byte.
     fn bit_index(&self, i: usize, data: &[u8]) -> usize {
         let seed = Wrapping(i as u32) * Wrapping(0xFBA4C795) + Wrapping(self.tweak);
         let hash = murmur3_32_of_slice(data, seed.0);
@@ -172,6 +183,25 @@ mod tests {
         bf.add(&item("b5a2c786d9ef4658287ced5914b37a1b4aa32eee"));
         bf.add(&item("b9300670b4c5366e95b2699e8b18bc75e5f729c5"));
         assert_eq!(bf.filter, [0x61, 0x4e, 0x9b]);
+    }
+
+    /// An empty bit field, which a `filterload` message can carry, used to
+    /// divide by zero in `add` and `contains`
+    #[test]
+    fn empty_filter() {
+        let mut v = Vec::new();
+        BloomFilter {
+            filter: vec![],
+            num_hash_funcs: 5,
+            tweak: 1,
+        }
+        .write(&mut v)
+        .unwrap();
+        let mut bf = BloomFilter::read(&mut Cursor::new(&v)).unwrap();
+        bf.add(&[1, 2, 3]);
+        assert!(bf.filter.is_empty());
+        assert!(bf.contains(&[1, 2, 3]));
+        assert!(bf.contains(&[4, 5, 6]));
     }
 
     #[test]
