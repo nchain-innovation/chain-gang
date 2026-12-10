@@ -29,14 +29,17 @@ impl BloomFilter {
     /// Creates a new bloom filter
     ///
     /// * `insert` - Number of items expected to be inserted into the bloom filter
-    /// * `pr_false_pos` - Desired probability of a false positive
+    /// * `pr_false_pos` - Desired probability of a false positive, greater
+    ///   than 0 and less than 1
     pub fn new(insert: f64, pr_false_pos: f64) -> Result<BloomFilter, ChainGangError> {
         if !insert.is_normal() || insert < 0. {
             return Err(ChainGangError::BadArgument("insert not valid".to_string()));
         }
-        if !pr_false_pos.is_normal() || pr_false_pos < 0. {
+        // At 1 or more the computed size is zero or negative, which would
+        // silently give an empty filter that matches everything.
+        if !pr_false_pos.is_normal() || pr_false_pos < 0. || pr_false_pos >= 1. {
             return Err(ChainGangError::BadArgument(
-                "pr_false_po not valid".to_string(),
+                "pr_false_pos not valid".to_string(),
             ));
         }
         let ln2 = 2_f64.ln();
@@ -66,7 +69,7 @@ impl BloomFilter {
         if self.filter.is_empty() {
             return;
         }
-        for i in 0..self.num_hash_funcs {
+        for i in 0..self.hash_funcs_used() {
             let c = self.bit_index(i, data);
             self.filter[c / 8] |= 1 << (c % 8);
         }
@@ -80,13 +83,23 @@ impl BloomFilter {
         if self.filter.is_empty() {
             return true;
         }
-        for i in 0..self.num_hash_funcs {
+        for i in 0..self.hash_funcs_used() {
             let c = self.bit_index(i, data);
             if self.filter[c / 8] & (1 << (c % 8)) == 0 {
                 return false;
             }
         }
         true
+    }
+
+    /// How many hash functions `add` and `contains` run.
+    ///
+    /// A filter read without `validate` can declare up to 2^64, and running
+    /// them all would never finish. Past the limit the filter is invalid
+    /// anyway; using only the first functions still never misses an item
+    /// that was added, it only matches more often.
+    fn hash_funcs_used(&self) -> usize {
+        self.num_hash_funcs.min(BLOOM_FILTER_MAX_HASH_FUNCS)
     }
 
     /// The bit that hash function `i` sets for `data`, as in BIP 37.
@@ -222,6 +235,38 @@ mod tests {
         assert!(BloomFilter::new(1., -1.).is_err());
         assert!(BloomFilter::new(1., f64::NAN).is_err());
         assert!(BloomFilter::new(f64::NAN, 0.5).is_err());
+        // A rate of 1 or more used to give an empty, match-everything filter
+        assert!(BloomFilter::new(1., 1.).is_err());
+        assert!(BloomFilter::new(10., 2.).is_err());
+        assert!(BloomFilter::new(10., f64::INFINITY).is_err());
+        assert!(BloomFilter::new(10., 0.999).is_ok());
+    }
+
+    /// An unvalidated filter declaring 2^64 - 1 hash functions used to loop
+    /// for practically ever
+    #[test]
+    fn huge_hash_func_count() {
+        let mut v = Vec::new();
+        BloomFilter {
+            filter: vec![0; 8],
+            num_hash_funcs: usize::MAX,
+            tweak: 7,
+        }
+        .write(&mut v)
+        .unwrap();
+        let mut bf = BloomFilter::read(&mut Cursor::new(&v)).unwrap();
+        assert!(bf.validate().is_err());
+        bf.add(&[1, 2, 3]);
+        assert!(bf.contains(&[1, 2, 3]));
+
+        // Capped, it sets exactly the bits of a filter with the maximum count
+        let mut capped = BloomFilter {
+            filter: vec![0; 8],
+            num_hash_funcs: BLOOM_FILTER_MAX_HASH_FUNCS,
+            tweak: 7,
+        };
+        capped.add(&[1, 2, 3]);
+        assert_eq!(bf.filter, capped.filter);
     }
 
     #[test]
