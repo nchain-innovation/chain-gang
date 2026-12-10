@@ -60,10 +60,12 @@ impl Tx {
     /// outputs, use `validate_with_chronicle_context`.
     ///
     /// Checks values/inputs and scripts, plus selected script policy rules for
-    /// non-malleable transactions (minimal pushes and numbers, an
-    /// empty multisig dummy, a clean stack). That is the right check before
-    /// broadcast, since the node rejects a policy failure there anyway. A
-    /// transaction in a block is held to consensus only; use
+    /// non-malleable transactions (minimal pushes and numbers, an empty
+    /// multisig dummy, a clean stack), and rejects upgradable NOPs as the
+    /// node's standard flags do (NOP1, NOP9, NOP10, CLTV and CSV run as NOPs,
+    /// and the restored opcodes on a pre-Chronicle output). That is the right
+    /// check before broadcast, since the node rejects a policy failure there
+    /// anyway. A transaction in a block is held to consensus only; use
     /// [`Tx::validate_consensus`] for that.
     pub fn validate(
         &self,
@@ -182,7 +184,10 @@ impl Tx {
     /// Validate with a separately selected upgradeable-NOP policy.
     ///
     /// Output-era assumptions are the same as [`Tx::validate`]. Other policy
-    /// rules continue to be selected by `consensus_only`.
+    /// rules continue to be selected by `consensus_only`. The other validate
+    /// functions follow the node: upgradable NOPs (NOP1, NOP9, NOP10, CLTV and
+    /// CSV run as NOPs, and the restored opcodes on a pre-Chronicle output)
+    /// are rejected in policy mode and allowed in consensus mode.
     #[allow(clippy::too_many_arguments)]
     pub fn validate_with_nop_policy(
         &self,
@@ -238,6 +243,11 @@ impl Tx {
         consensus_only: bool,
         discourage_upgradable_nops: Option<bool>,
     ) -> Result<(), ChainGangError> {
+        // Unless the caller chose, follow the node: its standard (policy)
+        // flags include DISCOURAGE_UPGRADABLE_NOPS, which rejects NOP1, NOP9,
+        // NOP10, CLTV and CSV run as NOPs, and the restored opcodes on a
+        // pre-Chronicle output alike; its mandatory (consensus) flags do not.
+        let discourage_upgradable_nops = discourage_upgradable_nops.or(Some(!consensus_only));
         // Make sure neither in or out lists are empty
         if self.inputs.is_empty() {
             return Err(ChainGangError::BadData("inputs empty".to_string()));

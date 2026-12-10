@@ -383,7 +383,8 @@ impl PyTx {
 
     /// Validate using explicit UTXO creation heights and activation configuration.
     /// ``discourage_upgradable_nops`` selects that policy independently. ``None``
-    /// retains the existing default behavior.
+    /// follows the node: upgradable NOPs are rejected in policy mode and allowed
+    /// with ``consensus_only``.
     #[pyo3(signature = (utxos, block_height, activation_height, utxo_heights, consensus_only=false, script_num_policy_limit=None, pregenesis_outpoints=None, discourage_upgradable_nops=None))]
     #[allow(clippy::too_many_arguments)]
     fn validate_with_chronicle_context(
