@@ -247,7 +247,7 @@ impl Tx {
         // flags include DISCOURAGE_UPGRADABLE_NOPS, which rejects NOP1, NOP9,
         // NOP10, CLTV and CSV run as NOPs, and the restored opcodes on a
         // pre-Chronicle output alike; its mandatory (consensus) flags do not.
-        let discourage_upgradable_nops = discourage_upgradable_nops.or(Some(!consensus_only));
+        let discourage_upgradable_nops = discourage_upgradable_nops.unwrap_or(!consensus_only);
         // Make sure neither in or out lists are empty
         if self.inputs.is_empty() {
             return Err(ChainGangError::BadData("inputs empty".to_string()));
@@ -391,11 +391,11 @@ impl Tx {
             } else {
                 era_flags
             };
-            if let Some(discourage) = discourage_upgradable_nops {
-                flags |= EXPLICIT_UPGRADABLE_NOPS_POLICY;
-                if discourage {
-                    flags |= DISCOURAGE_UPGRADABLE_NOPS;
-                }
+            // Transaction validation always settles the NOP policy, so the
+            // interpreter never falls back to its own default here.
+            flags |= EXPLICIT_UPGRADABLE_NOPS_POLICY;
+            if discourage_upgradable_nops {
+                flags |= DISCOURAGE_UPGRADABLE_NOPS;
             }
 
             if pregenesis_utxo && is_p2sh(&tx_out.lock_script.0) {
