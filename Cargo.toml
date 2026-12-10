@@ -33,7 +33,7 @@ thiserror = "2.0.19"
 url = "2.5.8"
 
 # Crypto
-murmur3 = "0.5.2"
+murmur3 = "0.6.1"
 num-bigint = "0.5.1"
 num-traits = "0.2"
 rand = "0.10.2"
