@@ -1,5 +1,4 @@
 use super::multisig::remove_sig;
-use super::script_code::strip_code_separators;
 use super::*;
 use crate::script::op_codes::*;
 use crate::script::stack::{
@@ -655,16 +654,23 @@ fn next_op_tests() {
 
 #[test]
 fn remove_sig_tests() {
-    let expected: Vec<u8> = vec![];
-    assert!(remove_sig(&[], &[]) == expected);
-
-    let expected: Vec<u8> = vec![OP_0];
-    assert!(remove_sig(&[], &[OP_0]) == expected);
-
-    let expected: Vec<u8> = vec![];
-    assert!(remove_sig(&[OP_0], &[OP_0]) == expected);
-    let v = [OP_0, OP_1, OP_2, OP_3, OP_4, OP_0, OP_1, OP_2, OP_3, OP_4];
-    assert!(remove_sig(&[OP_2, OP_3], &v) == vec![OP_0, OP_1, OP_4, OP_0, OP_1, OP_4]);
+    assert!(remove_sig(&[], &[]).is_empty());
+    assert!(remove_sig(&[], &[OP_0]).is_empty());
+    // A data byte inside a push is not an opcode boundary.
+    assert_eq!(remove_sig(&[], &[1, OP_0]), vec![1, OP_0]);
+    assert_eq!(remove_sig(&[OP_0], &[OP_0]), vec![OP_0]);
+    assert!(remove_sig(&[OP_0], &[1, OP_0]).is_empty());
+    let sig = [0x30, 1];
+    assert_eq!(
+        remove_sig(&sig, &[2, 0x30, 1, OP_DROP, 2, 0x30, 1]),
+        vec![OP_DROP]
+    );
+    // A nonminimal PUSHDATA1 alias is not the serialized CScript(sig) target.
+    assert_eq!(
+        remove_sig(&sig, &[OP_PUSHDATA1, 2, 0x30, 1]),
+        vec![OP_PUSHDATA1, 2, 0x30, 1]
+    );
+    assert_eq!(remove_sig(&sig, &[3, 2, 0x30, 1]), vec![3, 2, 0x30, 1]);
 }
 
 /// A test run that doesn't do signature checks and expects failure
@@ -695,7 +701,7 @@ fn truncated_pushes_are_not_push_only() {
 fn complete_pushes_are_push_only() {
     for script in [
         &[][..],
-        &[OP_0, OP_1NEGATE, OP_1, OP_16],
+        &[OP_0, OP_1NEGATE, OP_RESERVED, OP_1, OP_16],
         &[2, 0xaa, 0xbb],
         &[OP_PUSHDATA1, 0],
         &[OP_PUSHDATA1, 1, 0xaa],
@@ -962,6 +968,31 @@ fn chronicle_op_lshiftnum_rshiftnum() {
     pass(&[OP_4, OP_2, OP_RSHIFTNUM, OP_1, OP_EQUAL]);
 }
 
+/// Before Chronicle the node runs the shift opcodes as NOP7 and NOP8, and
+/// pre-Genesis rules imply a pre-Chronicle output. Shifting here instead was
+/// also unbounded: `1 << 0x7fffffff` built a number of about 268 MB (#265).
+#[test]
+fn pregenesis_shifts_are_nops() {
+    let pregenesis = |script: &[u8]| eval(script, &mut MockChecker::new(), PREGENESIS_RULES);
+    let max_shift = [OP_PUSH + 4, 0xff, 0xff, 0xff, 0x7f];
+    for shift in [OP_LSHIFTNUM, OP_RSHIFTNUM] {
+        // Both operands are left on the stack untouched.
+        let mut script = vec![OP_1];
+        script.extend_from_slice(&max_shift);
+        script.push(shift);
+        script.extend_from_slice(&max_shift);
+        script.extend_from_slice(&[OP_EQUALVERIFY, OP_1, OP_EQUAL]);
+        assert!(pregenesis(&script).is_ok(), "opcode {shift:#x}");
+    }
+    // Repeating the shift that used to allocate is now cheap.
+    let mut script = vec![OP_1];
+    for _ in 0..20 {
+        script.extend_from_slice(&max_shift);
+        script.extend_from_slice(&[OP_LSHIFTNUM, OP_DROP]);
+    }
+    assert!(pregenesis(&script).is_ok());
+}
+
 #[test]
 fn uses_two_phase_eval_gated_on_version() {
     assert!(!uses_two_phase_eval(1));
@@ -1054,19 +1085,6 @@ fn chronicle_two_phase_unlock_checksig_script_code() {
 }
 
 #[test]
-fn strip_code_separators_removes_codesep_bytes() {
-    let mut script = Script::new();
-    script.append(OP_1);
-    script.append(OP_CODESEPARATOR);
-    script.append(OP_2);
-    script.append(OP_CODESEPARATOR);
-    script.append(OP_3);
-
-    let stripped = strip_code_separators(&script.0);
-    assert_eq!(stripped, [OP_1, OP_2, OP_3]);
-}
-
-#[test]
 fn uses_relaxed_malleability_gated_on_version() {
     assert!(!uses_relaxed_malleability(1));
     assert!(uses_relaxed_malleability(2));
@@ -1125,6 +1143,9 @@ fn chronicle_nullfail_allows_failed_checksig_with_nonempty_sig() {
     assert!(eval(&script.0, &mut c, NO_FLAGS).is_ok());
 }
 
+// DER-canonical R=S=1 and SIGHASH_ALL | SIGHASH_FORKID reach the mock ECDSA failure.
+const NULLFAIL_SIGNATURE: &[u8] = &[0x30, 6, 2, 1, 1, 2, 1, 1, 0x41];
+
 #[test]
 fn strict_nullfail_rejects_failed_checksig_with_nonempty_sig() {
     let mut c = MockChecker {
@@ -1133,10 +1154,8 @@ fn strict_nullfail_rejects_failed_checksig_with_nonempty_sig() {
         sequence_checks: RefCell::new(vec![true; 32]),
         tx_version: Some(1),
     };
-    // Two-byte pushes: one-byte pushes of 1 and 2 are not minimal, and would
-    // fail MINIMALDATA before OP_CHECKSIG ran.
     let mut script = Script::new();
-    script.append_data(&[0xaa, 0xbb]);
+    script.append_data(NULLFAIL_SIGNATURE);
     script.append_data(&[0xcc, 0xdd]);
     script.append(OP_CHECKSIG);
     match eval(&script.0, &mut c, NO_FLAGS) {
@@ -1164,7 +1183,7 @@ fn strict_nullfail_rejects_failed_checkmultisig_when_keys_run_out() {
         sequence_checks: RefCell::new(vec![true; 32]),
         tx_version: Some(1),
     };
-    let script = one_of_two_multisig_not(&[0xaa, 0xbb]);
+    let script = one_of_two_multisig_not(NULLFAIL_SIGNATURE);
     match eval(&script.0, &mut c, NO_FLAGS) {
         Err(ChainGangError::ScriptError(e)) => assert!(e.contains("NULLFAIL"), "{e}"),
         r => panic!("expected NULLFAIL, got {r:?}"),

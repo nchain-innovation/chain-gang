@@ -13,7 +13,8 @@ use ripemd::{Digest, Ripemd160};
 
 use super::multisig::check_multisig;
 use super::push::{
-    check_canonical_push, check_pregenesis_push_size, check_stack_size, next_op, remains,
+    check_canonical_push, check_pregenesis_push_size, check_stack_size, next_op, next_op_cursor,
+    remains,
 };
 use super::rules::{
     count_pregenesis_op, enforces_policy_rules, max_script_num_length,
@@ -134,7 +135,9 @@ pub fn core_eval<T: Checker>(
                 OP_ENDIF => conditions.pop()?,
                 _ => {}
             }
-            i = next_op(i, script);
+            i = next_op_cursor(i, script).map_err(|_| {
+                ChainGangError::ScriptError("Truncated push in a skipped instruction".to_string())
+            })?;
             continue;
         }
         match opcode {
@@ -837,7 +840,7 @@ pub fn core_eval<T: Checker>(
                 let sig = stack.pop().unwrap();
                 let cleaned_script = checksig_script_code(script, check_index, &sig, two_phase);
 
-                let success = checker.check_sig(&sig, &pubkey, &cleaned_script)?;
+                let success = super::signature::check_sig(checker, &sig, &pubkey, &cleaned_script)?;
                 if tx_enforces_malleability_rules(checker) && !success && !sig.is_empty() {
                     return Err(ChainGangError::ScriptError(
                         "OP_CHECKSIG NULLFAIL".to_string(),
@@ -853,7 +856,7 @@ pub fn core_eval<T: Checker>(
                 let pubkey = stack.pop().unwrap();
                 let sig = stack.pop().unwrap();
                 let cleaned_script = checksig_script_code(script, check_index, &sig, two_phase);
-                let success = checker.check_sig(&sig, &pubkey, &cleaned_script)?;
+                let success = super::signature::check_sig(checker, &sig, &pubkey, &cleaned_script)?;
                 if tx_enforces_malleability_rules(checker) && !success && !sig.is_empty() {
                     return Err(ChainGangError::ScriptError(
                         "OP_CHECKSIG NULLFAIL".to_string(),
@@ -927,6 +930,14 @@ pub fn core_eval<T: Checker>(
                     ));
                 }
             }
+            // Before Chronicle these are the NOP7 and NOP8 slots, and the node
+            // runs them as no-ops; pre-Genesis rules imply a pre-Chronicle
+            // output. The era gate above handles a checker that knows the
+            // output's era; this covers one that does not. Doing the shift
+            // here would be wrong, and unbounded too: pre-Genesis numeric
+            // results have no length limit, so a shift by up to 2^31 bits
+            // could build a number of about 268 MB (#265).
+            OP_LSHIFTNUM | OP_RSHIFTNUM if pregenesis => {}
             OP_LSHIFTNUM | OP_RSHIFTNUM => {
                 let n = pop_bigint_for_eval(&mut stack, max_num_len, policy)?;
                 let value = pop_bigint_for_eval(&mut stack, max_num_len, policy)?;
