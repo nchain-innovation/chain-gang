@@ -1,4 +1,4 @@
-use crate::util::{var_int, ChainGangError, Serializable};
+use crate::util::{read_exact_vec, var_int, ChainGangError, Serializable};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use hex;
 use murmur3::murmur3_32_of_slice;
@@ -111,16 +111,16 @@ impl BloomFilter {
 
 impl Serializable<BloomFilter> for BloomFilter {
     fn read(reader: &mut dyn Read) -> Result<BloomFilter, ChainGangError> {
-        let filter_len = var_int::read(reader)? as usize;
-        let mut bloom_filter = BloomFilter {
-            filter: vec![0; filter_len],
-            num_hash_funcs: 0,
-            tweak: 0,
-        };
-        reader.read_exact(&mut bloom_filter.filter)?;
-        bloom_filter.num_hash_funcs = reader.read_u64::<LittleEndian>()? as usize;
-        bloom_filter.tweak = reader.read_u32::<LittleEndian>()?;
-        Ok(bloom_filter)
+        // The declared length is untrusted: grow the buffer only as bytes arrive.
+        let filter_len = var_int::read(reader)?;
+        let filter = read_exact_vec(reader, filter_len, "bloom filter")?;
+        let num_hash_funcs = reader.read_u64::<LittleEndian>()? as usize;
+        let tweak = reader.read_u32::<LittleEndian>()?;
+        Ok(BloomFilter {
+            filter,
+            num_hash_funcs,
+            tweak,
+        })
     }
 
     fn write(&self, writer: &mut dyn Write) -> io::Result<()> {
@@ -202,6 +202,16 @@ mod tests {
         assert!(bf.filter.is_empty());
         assert!(bf.contains(&[1, 2, 3]));
         assert!(bf.contains(&[4, 5, 6]));
+    }
+
+    /// A declared length far beyond the data used to be allocated up front
+    #[test]
+    fn read_huge_declared_length() {
+        // var_int 0xff: an 8-byte length of 2^62, followed by 3 bytes
+        let mut b = vec![0xff];
+        b.extend_from_slice(&(1u64 << 62).to_le_bytes());
+        b.extend_from_slice(&[1, 2, 3]);
+        assert!(BloomFilter::read(&mut Cursor::new(&b)).is_err());
     }
 
     #[test]
