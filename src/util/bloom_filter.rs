@@ -37,7 +37,7 @@ impl BloomFilter {
         }
         // At 1 or more the computed size is zero or negative, which would
         // silently give an empty filter that matches everything.
-        if !pr_false_pos.is_normal() || pr_false_pos < 0. || pr_false_pos >= 1. {
+        if !pr_false_pos.is_normal() || !(0. ..1.).contains(&pr_false_pos) {
             return Err(ChainGangError::BadArgument(
                 "pr_false_pos not valid".to_string(),
             ));
