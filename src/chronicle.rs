@@ -131,6 +131,8 @@ pub struct ChronicleValidationContext<'a> {
     /// Creation heights of spent outputs (including same-block outputs).
     pub utxo_heights: &'a std::collections::HashMap<crate::messages::OutPoint, u64>,
     /// Optional numeric policy bound in bytes; ignored by consensus validation.
+    /// It can only tighten the consensus limit for the output's era: a larger
+    /// value is capped there, unlike the node's `-maxscriptnumlengthpolicy`.
     pub script_num_policy_limit: Option<usize>,
 }
 

@@ -1270,6 +1270,59 @@ fn max_script_num_length_by_context() {
     );
 }
 
+/// A checker that only reports an output era and a numeric policy limit
+struct EraChecker {
+    post_chronicle: bool,
+    policy_limit: Option<usize>,
+}
+
+impl Checker for EraChecker {
+    fn utxo_after_chronicle(&self) -> Option<bool> {
+        Some(self.post_chronicle)
+    }
+    fn script_num_policy_limit(&self) -> Option<usize> {
+        self.policy_limit
+    }
+    fn check_sig(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> Result<bool, ChainGangError> {
+        unreachable!()
+    }
+    fn check_locktime(&self, _: i64) -> Result<bool, ChainGangError> {
+        unreachable!()
+    }
+    fn check_sequence(&self, _: i64) -> Result<bool, ChainGangError> {
+        unreachable!()
+    }
+}
+
+/// A policy limit can tighten the consensus limit for the output's era but
+/// never loosen it, though the node's `-maxscriptnumlengthpolicy` can (#246)
+#[test]
+fn script_num_policy_limit_capped_at_consensus() {
+    for (post_chronicle, consensus) in [
+        (false, MAX_SCRIPT_NUM_LENGTH_GENESIS),
+        (true, MAX_SCRIPT_NUM_LENGTH_CHRONICLE),
+    ] {
+        let limit = |policy_limit, flags| {
+            max_script_num_length(
+                &EraChecker {
+                    post_chronicle,
+                    policy_limit,
+                },
+                flags,
+            )
+        };
+        assert_eq!(limit(None, NO_FLAGS), consensus);
+        assert_eq!(limit(Some(64 * 1024 * 1024), NO_FLAGS), consensus);
+        assert_eq!(limit(Some(usize::MAX), NO_FLAGS), consensus);
+        assert_eq!(limit(Some(consensus + 1), NO_FLAGS), consensus);
+        assert_eq!(limit(Some(600_000), NO_FLAGS), 600_000);
+        // 0 means no policy limit, as in the node
+        assert_eq!(limit(Some(0), NO_FLAGS), consensus);
+        assert_eq!(limit(Some(600_000), CONSENSUS_ONLY), consensus);
+        assert_eq!(limit(Some(usize::MAX), CONSENSUS_ONLY), consensus);
+    }
+}
+
 /// A minimally encoded number of `len` bytes: zeros, then a 1 in the top byte,
 /// so BIN2NUM can strip nothing and the length is the number's own.
 fn minimal_number_push(len: usize) -> Script {

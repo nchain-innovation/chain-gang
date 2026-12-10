@@ -24,6 +24,15 @@ pub fn uses_relaxed_malleability(tx_version: u32) -> bool {
 }
 
 /// Maximum encoded script number length for the current evaluation context.
+///
+/// The limit follows the spent output's era, as in the node. Outside
+/// [`CONSENSUS_ONLY`] a caller's numeric policy limit applies, capped at the
+/// consensus limit for that era. The cap is a deliberate difference from the
+/// node: `ConfigScriptPolicy::GetMaxScriptNumLength` returns a configured
+/// `-maxscriptnumlengthpolicy` uncapped, and the mempool checks scripts with
+/// policy limits only, so a node configured above consensus accepts into its
+/// mempool what a block may not contain. Here policy mode means consensus plus
+/// extra restrictions, so it never accepts what consensus mode rejects.
 pub fn max_script_num_length<T: Checker>(checker: &T, flags: u32) -> usize {
     if flags & PREGENESIS_RULES != 0 {
         return MAX_SCRIPT_NUM_LENGTH_PREGENESIS;
@@ -41,7 +50,7 @@ pub fn max_script_num_length<T: Checker>(checker: &T, flags: u32) -> usize {
             .script_num_policy_limit()
             .filter(|limit| *limit != 0)
         {
-            return limit;
+            return limit.min(consensus_limit);
         }
     }
     consensus_limit
