@@ -1,11 +1,11 @@
 use crate::util::{var_int, ChainGangError, Serializable};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use hex;
-use murmur3::murmur3_32;
+use murmur3::murmur3_32_of_slice;
 use rand::random;
 use std::fmt;
 use std::io;
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::num::Wrapping;
 
 /// Maximum number of bytes in the bloom filter bit field
@@ -61,11 +61,8 @@ impl BloomFilter {
     pub fn add(&mut self, data: &[u8]) {
         debug!("Adding to bloom filter: {:?}", hex::encode(data));
         for i in 0..self.num_hash_funcs {
-            let seed = Wrapping(i as u32) * Wrapping(0xFBA4C795) + Wrapping(self.tweak);
-            let c = murmur3_32(&mut Cursor::new(&data), seed.0)
-                .expect("error encoding murmur3 hash")
-                % (self.filter.len() as u32 * 8);
-            self.filter[c as usize / 8] |= 1 << (c % 8);
+            let c = self.bit_index(i, data);
+            self.filter[c / 8] |= 1 << (c % 8);
         }
     }
 
@@ -74,15 +71,19 @@ impl BloomFilter {
     /// There may be false positives, but there won't be false negatives.
     pub fn contains(&self, data: &[u8]) -> bool {
         for i in 0..self.num_hash_funcs {
-            let seed = Wrapping(i as u32) * Wrapping(0xFBA4C795) + Wrapping(self.tweak);
-            let c = murmur3_32(&mut Cursor::new(&data), seed.0)
-                .expect("error encoding murmur3 hash")
-                % (self.filter.len() as u32 * 8);
-            if self.filter[c as usize / 8] & (1 << (c % 8)) == 0 {
+            let c = self.bit_index(i, data);
+            if self.filter[c / 8] & (1 << (c % 8)) == 0 {
                 return false;
             }
         }
         true
+    }
+
+    /// The bit that hash function `i` sets for `data`, as in BIP 37
+    fn bit_index(&self, i: usize, data: &[u8]) -> usize {
+        let seed = Wrapping(i as u32) * Wrapping(0xFBA4C795) + Wrapping(self.tweak);
+        let hash = murmur3_32_of_slice(data, seed.0);
+        hash as usize % (self.filter.len() * 8)
     }
 
     /// Returns whether the BloomFilter is valid
@@ -133,6 +134,7 @@ impl fmt::Debug for BloomFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn write_read() {
@@ -151,6 +153,25 @@ mod tests {
         bf.add(&[5; 32]);
         assert!(bf.contains(&[5; 32]));
         assert!(!bf.contains(&[6; 32]));
+    }
+
+    /// Bitcoin Core's `bloom_create_insert_serialize` vector: three items in
+    /// a 3-byte filter with 5 hash functions and tweak 0.
+    #[test]
+    fn bitcoin_core_vector() {
+        let mut bf = BloomFilter {
+            filter: vec![0; 3],
+            num_hash_funcs: 5,
+            tweak: 0,
+        };
+        let item = |s: &str| hex::decode(s).unwrap();
+        bf.add(&item("99108ad8ed9bb6274d3980bab5a85c048f0950c8"));
+        assert!(bf.contains(&item("99108ad8ed9bb6274d3980bab5a85c048f0950c8")));
+        // One bit different
+        assert!(!bf.contains(&item("19108ad8ed9bb6274d3980bab5a85c048f0950c8")));
+        bf.add(&item("b5a2c786d9ef4658287ced5914b37a1b4aa32eee"));
+        bf.add(&item("b9300670b4c5366e95b2699e8b18bc75e5f729c5"));
+        assert_eq!(bf.filter, [0x61, 0x4e, 0x9b]);
     }
 
     #[test]
