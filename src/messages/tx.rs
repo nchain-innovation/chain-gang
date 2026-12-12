@@ -272,21 +272,20 @@ impl Tx {
             ));
         }
 
-        // Make sure none of the inputs are coinbase transactions
+        // No input may spend the null (coinbase) outpoint, and each outpoint
+        // may be spent once. Otherwise a repeated outpoint's value is counted
+        // once per input below, and two inputs spending the same output can
+        // fund twice its value (#273). Both are checked input by input, in the
+        // node's order (CheckRegularTransaction: bad-txns-prevout-null, then
+        // bad-txns-inputs-duplicate), in consensus and policy alike, so the
+        // first offending input decides which error is reported.
+        let mut spent = HashSet::with_capacity(self.inputs.len());
         for tx_in in self.inputs.iter() {
             if tx_in.prev_output.hash == COINBASE_OUTPOINT_HASH
                 && tx_in.prev_output.index == COINBASE_OUTPOINT_INDEX
             {
                 return Err(ChainGangError::BadData("Unexpected coinbase".to_string()));
             }
-        }
-
-        // Each outpoint may be spent once. Otherwise its value is counted once
-        // per input below, and two inputs spending the same output can fund
-        // twice its value. The node rejects this in CheckTransaction as
-        // bad-txns-inputs-duplicate, in consensus and policy alike (#273).
-        let mut spent = HashSet::with_capacity(self.inputs.len());
-        for tx_in in self.inputs.iter() {
             if !spent.insert(&tx_in.prev_output) {
                 return Err(ChainGangError::BadData(format!(
                     "Duplicate input (bad-txns-inputs-duplicate): {}:{}",

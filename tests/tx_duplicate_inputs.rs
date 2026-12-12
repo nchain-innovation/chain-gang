@@ -104,3 +104,42 @@ fn same_txid_with_different_indices_is_allowed() {
         result.unwrap();
     }
 }
+
+/// The null (coinbase) outpoint and a repeat are checked input by input, as
+/// the node's `CheckRegularTransaction` does, so the first offending input
+/// decides which error is reported.
+#[test]
+fn first_offending_input_decides_the_error() {
+    let null = OutPoint {
+        hash: chain_gang::messages::COINBASE_OUTPOINT_HASH,
+        index: chain_gang::messages::COINBASE_OUTPOINT_INDEX,
+    };
+    let utxos = utxos(&[outpoint(0)]);
+
+    // A repeat before the null outpoint: the node stops at the repeat.
+    let tx_a = tx(
+        vec![input(outpoint(0)), input(outpoint(0)), input(null.clone())],
+        5,
+    );
+    assert_duplicate(validate(&tx_a, &utxos));
+
+    // The null outpoint before any repeat, whether of itself or of another
+    // outpoint: the node reports the null outpoint (bad-txns-prevout-null),
+    // here "Unexpected coinbase".
+    for inputs in [
+        vec![input(null.clone()), input(null.clone())],
+        vec![input(outpoint(0)), input(null.clone()), input(outpoint(0))],
+    ] {
+        for (mode, result) in ["policy", "consensus"]
+            .iter()
+            .zip(validate(&tx(inputs.clone(), 5), &utxos))
+        {
+            match result {
+                Err(ChainGangError::BadData(msg)) => {
+                    assert_eq!(msg, "Unexpected coinbase", "{mode}")
+                }
+                other => panic!("{mode}: expected Unexpected coinbase, got {other:?}"),
+            }
+        }
+    }
+}
