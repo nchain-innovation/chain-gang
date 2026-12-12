@@ -55,25 +55,29 @@ impl MessageHeader {
 
     /// The largest payload accepted for this header's command
     ///
-    /// As the node's `GetMaxMessageLength` (bitcoin-sv `src/protocol.cpp`):
-    /// - `tx` and `datareftx`: [`MAX_TX_PAYLOAD_SIZE`], the consensus maximum
-    ///   transaction size after Genesis;
+    /// As the node's `GetMaxMessageLength` (bitcoin-sv `src/protocol.cpp`),
+    /// for the commands chain-gang parses:
+    /// - `tx`: [`MAX_TX_PAYLOAD_SIZE`], the consensus maximum transaction size
+    ///   after Genesis;
     /// - `getblocktxn`: [`MAX_GETBLOCKTXN_PAYLOAD_SIZE`];
-    /// - block-like commands (`block`, `cmpctblock`, `blocktxn`, `hdrsen`):
-    ///   the node uses its maximum block size; chain-gang has none, so these
-    ///   are limited only by the `u32` size field;
+    /// - `block`, `cmpctblock` and `blocktxn`: the node uses its maximum block
+    ///   size; chain-gang has none, so these are limited only by the `u32`
+    ///   size field;
     /// - everything else: `default_max`.
+    ///
+    /// The node also gives `datareftx` the `tx` limit and `hdrsen` the block
+    /// limit. chain-gang neither parses nor requests those messages, so it
+    /// keeps them at `default_max` rather than buffer up to 4 GiB of a
+    /// payload it would discard.
     ///
     /// [`MAX_TX_PAYLOAD_SIZE`]: messages::MAX_TX_PAYLOAD_SIZE
     /// [`MAX_GETBLOCKTXN_PAYLOAD_SIZE`]: messages::MAX_GETBLOCKTXN_PAYLOAD_SIZE
     pub fn max_payload_size(&self, default_max: u32) -> u32 {
         use messages::commands::{BLOCK, BLOCKTXN, CMPCTBLOCK, GETBLOCKTXN, TX};
-        const DATAREFTX: [u8; 12] = *b"datareftx\0\0\0";
-        const HDRSEN: [u8; 12] = *b"hdrsen\0\0\0\0\0\0";
         match self.command {
-            TX | DATAREFTX => messages::MAX_TX_PAYLOAD_SIZE,
+            TX => messages::MAX_TX_PAYLOAD_SIZE,
             GETBLOCKTXN => messages::MAX_GETBLOCKTXN_PAYLOAD_SIZE,
-            BLOCK | CMPCTBLOCK | BLOCKTXN | HDRSEN => u32::MAX,
+            BLOCK | CMPCTBLOCK | BLOCKTXN => u32::MAX,
             _ => default_max,
         }
     }
