@@ -4,6 +4,7 @@
 //! Japanese, Spanish and French lists are not in byte order, so most of
 //! their words were reported as not in the list.
 
+use chain_gang::util::ChainGangError;
 use chain_gang::wallet::{load_wordlist, mnemonic_decode, mnemonic_encode, Wordlist};
 
 fn all_wordlists() -> [(&'static str, Wordlist); 8] {
@@ -75,5 +76,16 @@ fn a_word_from_another_list_is_still_rejected() {
     let mut words = mnemonic_encode(&[0u8; 16], &english);
     // "ábaco" is Spanish word 0 and not an English word
     words[0] = spanish[0].clone();
-    assert!(mnemonic_decode(&words, &english).is_err());
+    // The lookup must reject it. A lookup that mapped it to some other index
+    // would usually be caught by the checksum instead, so that error does
+    // not count.
+    match mnemonic_decode(&words, &english) {
+        Err(ChainGangError::BadArgument(msg)) => {
+            assert!(
+                !msg.contains("checksum"),
+                "rejected by the checksum, not the lookup: {msg}"
+            )
+        }
+        other => panic!("expected BadArgument from the word lookup, got {other:?}"),
+    }
 }
