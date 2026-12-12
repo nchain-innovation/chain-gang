@@ -1,6 +1,6 @@
-use crate::messages::{Message, MessageHeader, Ping, Version, NODE_BITCOIN_CASH, NODE_NETWORK};
+use crate::messages::{Message, Ping, Version, NODE_BITCOIN_CASH, NODE_NETWORK};
 use crate::network::Network;
-use crate::peer::atomic_reader::AtomicReader;
+use crate::peer::atomic_reader::{read_message, AtomicReader};
 use crate::util::rx::{Observable, Observer, Single, Subject};
 use crate::util::{secs_since, ChainGangError};
 use std::fmt;
@@ -329,17 +329,14 @@ impl Peer {
                 peer: tpeer.clone(),
             });
 
-            let mut partial: Option<MessageHeader> = None;
             let magic = tpeer.network.magic();
 
-            // Message reads over TCP must be all-or-nothing.
+            // Message reads over TCP must be all-or-nothing: after a timeout,
+            // the reader replays the message's bytes so far (#272).
             let mut tcp_reader = AtomicReader::new(&mut tcp_reader);
 
             loop {
-                let message = match &partial {
-                    Some(header) => Message::read_partial(&mut tcp_reader, header),
-                    None => Message::read(&mut tcp_reader, magic),
-                };
+                let message = read_message(&mut tcp_reader, magic);
 
                 // Always check the connected flag right after the blocking read so we exit right away,
                 // and also so that we don't mistake errors with the stream shutting down
@@ -348,36 +345,23 @@ impl Peer {
                 }
 
                 match message {
-                    Ok(message) => {
-                        if let Message::Partial(header) = message {
-                            partial = Some(header);
-                        } else {
-                            debug!("{tpeer:?} Read {message:#?}");
-                            partial = None;
+                    // Timed out part-way through; try again later.
+                    Ok(None) => continue,
+                    Ok(Some(message)) => {
+                        debug!("{tpeer:?} Read {message:#?}");
 
-                            if let Err(e) = tpeer.handle_message(&message) {
-                                error!("{tpeer:?} Error handling message: {e:?}");
-                                tpeer.disconnect();
-                                return;
-                            }
-
-                            tpeer.messages.next(&PeerMessage {
-                                peer: tpeer.clone(),
-                                message,
-                            });
+                        if let Err(e) = tpeer.handle_message(&message) {
+                            error!("{tpeer:?} Error handling message: {e:?}");
+                            tpeer.disconnect();
+                            return;
                         }
+
+                        tpeer.messages.next(&PeerMessage {
+                            peer: tpeer.clone(),
+                            message,
+                        });
                     }
                     Err(e) => {
-                        // If timeout, try again later. Otherwise, shutdown
-                        if let ChainGangError::IoError(ref e) = e {
-                            // Depending on platform, either TimedOut or WouldBlock may be returned to indicate a non-error timeout
-                            if e.kind() == io::ErrorKind::TimedOut
-                                || e.kind() == io::ErrorKind::WouldBlock
-                            {
-                                continue;
-                            }
-                        }
-
                         error!("{tpeer:?} Error reading message {e:?}");
                         tpeer.disconnect();
                         return;
