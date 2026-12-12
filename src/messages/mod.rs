@@ -105,7 +105,10 @@ pub use self::inv_vect::{
     INV_VECT_TX,
 };
 pub use self::merkle_block::MerkleBlock;
-pub use self::message::{commands, Message, Payload, MAX_PAYLOAD_SIZE, NO_CHECKSUM};
+pub use self::message::{
+    commands, Message, Payload, MAX_GETBLOCKTXN_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE,
+    MAX_TX_PAYLOAD_SIZE, NO_CHECKSUM,
+};
 pub use self::message_header::MessageHeader;
 pub use self::node_addr::NodeAddr;
 pub use self::node_addr_ex::NodeAddrEx;
@@ -126,7 +129,7 @@ pub use self::version::{
 
 pub use self::authch::Authch;
 pub use self::blocktxn::Blocktxn;
-pub use self::cmpctblock::Cmpctblock;
+pub use self::cmpctblock::{Cmpctblock, PrefilledTransaction};
 pub use self::createstrm::{Createstrm, MAX_SUPPORTED_STREAM_TYPE, MIN_SUPPORTED_STREAM_TYPE};
 pub use self::getblocktxn::Getblocktxn;
 pub use self::protoconf::Protoconf;

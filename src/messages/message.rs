@@ -31,8 +31,24 @@ use std::io::{Cursor, Read, Write};
 /// Checksum to use when there is an empty payload
 pub const NO_CHECKSUM: [u8; 4] = [0x5d, 0xf6, 0xe0, 0xe2];
 
-/// Max message payload size (32MB)
+/// Max message payload size (32MB) for commands without a limit of their own
+///
+/// `tx` and `datareftx` are limited to [`MAX_TX_PAYLOAD_SIZE`], `getblocktxn`
+/// to [`MAX_GETBLOCKTXN_PAYLOAD_SIZE`], and the block-like commands (`block`,
+/// `cmpctblock`, `blocktxn`, `hdrsen`) only by the `u32` payload size field.
+/// See [`MessageHeader::validate`].
 pub const MAX_PAYLOAD_SIZE: u32 = 0x02000000;
+
+/// Max payload size of a `tx` or `datareftx` message: the consensus maximum
+/// transaction size after Genesis (1 GB), as the node's `GetMaxMessageLength`
+pub const MAX_TX_PAYLOAD_SIZE: u32 = 1_000_000_000;
+
+/// Max payload size of a `getblocktxn` message
+///
+/// As the node's `GetMaxMessageLength`: the largest block divided by a
+/// 215-byte minimum transaction, times a 6-byte short transaction ID. The
+/// largest block payload chain-gang can receive is `u32::MAX` bytes.
+pub const MAX_GETBLOCKTXN_PAYLOAD_SIZE: u32 = (u32::MAX / 215) * 6;
 
 /// Message commands for the header
 pub mod commands {
@@ -599,6 +615,16 @@ fn write_with_payload<T: Serializable<T>>(
     payload: &dyn Payload<T>,
     magic: [u8; 4],
 ) -> io::Result<()> {
+    // The header's payload size is a u32: refuse rather than truncate it.
+    let payload_size = u32::try_from(payload.size()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "payload of {} bytes does not fit in a message header",
+                payload.size()
+            ),
+        )
+    })?;
     let mut bytes = Vec::with_capacity(payload.size());
     payload.write(&mut bytes)?;
     let hash = Sha256::digest(&bytes);
@@ -610,7 +636,7 @@ fn write_with_payload<T: Serializable<T>>(
     let header = MessageHeader {
         magic,
         command,
-        payload_size: payload.size() as u32,
+        payload_size,
         checksum,
     };
 
@@ -1016,6 +1042,37 @@ mod tests {
             // Success
         } else {
             panic!("expected Message::Other for an unknown command");
+        }
+    }
+
+    /// A payload that claims a size without holding the bytes.
+    #[derive(Debug)]
+    struct Oversized(usize);
+
+    impl Serializable<Oversized> for Oversized {
+        fn read(_: &mut dyn Read) -> Result<Oversized, ChainGangError> {
+            unreachable!()
+        }
+        fn write(&self, _: &mut dyn Write) -> io::Result<()> {
+            panic!("an oversized payload must be refused before it is serialized")
+        }
+    }
+
+    impl Payload<Oversized> for Oversized {
+        fn size(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn write_refuses_a_payload_size_that_does_not_fit_in_u32() {
+        for size in [u32::MAX as usize + 1, usize::MAX] {
+            let mut v = Vec::new();
+            let err =
+                write_with_payload(&mut v, commands::BLOCK, &Oversized(size), [0; 4]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(v.is_empty(), "no header may be written");
         }
     }
 }
