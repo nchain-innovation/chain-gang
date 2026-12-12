@@ -100,6 +100,32 @@ fn input_total_above_max_is_rejected() {
 }
 
 #[test]
+fn a_huge_output_after_a_small_one_is_rejected_on_its_own() {
+    // The running total is in range when the huge value arrives, so only the
+    // per-output check stops 1 + i64::MAX overflowing.
+    let msg = bad_data(validate(&[10], &[1, i64::MAX]));
+    assert!(msg.contains("bad-txns-vout-toolarge"), "{msg}");
+}
+
+#[test]
+fn a_huge_input_after_a_small_one_is_rejected_on_its_own() {
+    // As above: only the per-input check stops 1 + i64::MAX overflowing.
+    let msg = bad_data(validate(&[1, i64::MAX], &[1]));
+    assert!(msg.starts_with("Input value out of range"), "{msg}");
+}
+
+#[test]
+fn a_missing_input_is_reported_before_an_out_of_range_one() {
+    // The node checks every input exists (`HaveInputs`) before any value.
+    let (mut tx, utxos) = spend(&[i64::MAX, 1], &[1]);
+    tx.inputs[1].prev_output = outpoint(99);
+    let none = HashSet::new();
+    let r = catch_unwind(AssertUnwindSafe(|| tx.validate(true, true, &utxos, &none)))
+        .expect("validate panicked");
+    assert_eq!(bad_data(r), "utxo not found");
+}
+
+#[test]
 fn values_at_max_are_accepted() {
     validate(&[MAX_SATOSHIS], &[MAX_SATOSHIS]).unwrap();
     validate(&[MAX_SATOSHIS - 1, 1], &[MAX_SATOSHIS - 1, 1]).unwrap();

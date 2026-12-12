@@ -37,7 +37,7 @@ use crate::{
     interface::blockchain_interface::{
         Balance, BlockchainInterface, Utxo, UtxoEntry, UNCONFIRMED_HEIGHT,
     },
-    messages::{BlockHeader, Tx},
+    messages::{money_range, BlockHeader, Tx, MAX_SATOSHIS},
     network::Network,
     util::{ChainGangError, Serializable},
 };
@@ -201,9 +201,43 @@ impl RpcInterface {
         self.call("getblockcount", json!([])).await
     }
 
-    /// Converts a BTC-denominated amount from the node into satoshis
-    fn as_satoshis(amount: f64) -> i64 {
-        (amount * SATOSHIS_PER_BITCOIN).round() as i64
+    /// Converts a BTC-denominated amount from the node into satoshis.
+    ///
+    /// The amount must be 0 to `MAX_SATOSHIS`. It is checked as an `f64`
+    /// before the cast because `as` would clamp a larger amount to `i64::MAX`
+    /// (and NaN to 0) rather than fail.
+    fn as_satoshis(amount: f64) -> Result<i64, ChainGangError> {
+        let satoshis = (amount * SATOSHIS_PER_BITCOIN).round();
+        // NaN is outside every range, so it is rejected here too
+        if !(0.0..=MAX_SATOSHIS as f64).contains(&satoshis) {
+            return Err(ChainGangError::BadData(format!(
+                "Amount from the node is out of range: {amount}"
+            )));
+        }
+        Ok(satoshis as i64)
+    }
+
+    /// Splits `listunspent` entries into a confirmed and an unconfirmed
+    /// balance. Each amount and each running total must be 0 to
+    /// `MAX_SATOSHIS`, so a faulty node cannot overflow the sums.
+    fn balance_of(unspent: &[Unspent]) -> Result<Balance, ChainGangError> {
+        let mut balance = Balance::default();
+        for entry in unspent {
+            let satoshis = Self::as_satoshis(entry.amount)?;
+            let total = if entry.confirmations >= i64::from(CONFIRMATIONS) {
+                &mut balance.confirmed
+            } else {
+                &mut balance.unconfirmed
+            };
+            // Both are at most MAX_SATOSHIS here, so this cannot overflow
+            *total += satoshis;
+            if !money_range(*total) {
+                return Err(ChainGangError::BadData(
+                    "Balance from the node exceeds max satoshis".to_string(),
+                ));
+            }
+        }
+        Ok(balance)
     }
 
     /// Height at which a UTXO with `confirmations` was mined, given the current
@@ -245,16 +279,7 @@ impl BlockchainInterface for RpcInterface {
         log::debug!("get_balance");
 
         let unspent = self.list_unspent(address).await?;
-        let mut balance = Balance::default();
-        for entry in &unspent {
-            let satoshis = Self::as_satoshis(entry.amount);
-            if entry.confirmations >= i64::from(CONFIRMATIONS) {
-                balance.confirmed += satoshis;
-            } else {
-                balance.unconfirmed += satoshis;
-            }
-        }
-        Ok(balance)
+        Self::balance_of(&unspent)
     }
 
     /// Get UXTO associated with address, ordered by height
@@ -272,13 +297,15 @@ impl BlockchainInterface for RpcInterface {
 
         let mut utxo: Utxo = unspent
             .into_iter()
-            .map(|entry| UtxoEntry {
-                height: Self::utxo_height(block_count, entry.confirmations),
-                tx_pos: entry.vout,
-                tx_hash: entry.txid,
-                value: Self::as_satoshis(entry.amount),
+            .map(|entry| {
+                Ok(UtxoEntry {
+                    height: Self::utxo_height(block_count, entry.confirmations),
+                    tx_pos: entry.vout,
+                    tx_hash: entry.txid,
+                    value: Self::as_satoshis(entry.amount)?,
+                })
             })
-            .collect();
+            .collect::<Result<_, ChainGangError>>()?;
         utxo.sort_by_key(|entry| entry.height);
         Ok(utxo)
     }
@@ -359,16 +386,63 @@ mod tests {
 
     #[test]
     fn amounts_convert_to_whole_satoshis() {
-        assert_eq!(RpcInterface::as_satoshis(0.0), 0);
-        assert_eq!(RpcInterface::as_satoshis(1.0), 100_000_000);
-        assert_eq!(RpcInterface::as_satoshis(0.000_000_01), 1);
+        assert_eq!(RpcInterface::as_satoshis(0.0).unwrap(), 0);
+        assert_eq!(RpcInterface::as_satoshis(1.0).unwrap(), 100_000_000);
+        assert_eq!(RpcInterface::as_satoshis(0.000_000_01).unwrap(), 1);
         // 0.1 has no exact binary representation, so this rounds rather than
         // truncating to 9999999
-        assert_eq!(RpcInterface::as_satoshis(0.1), 10_000_000);
+        assert_eq!(RpcInterface::as_satoshis(0.1).unwrap(), 10_000_000);
         assert_eq!(
-            RpcInterface::as_satoshis(21_000_000.0),
+            RpcInterface::as_satoshis(21_000_000.0).unwrap(),
             2_100_000_000_000_000
         );
+    }
+
+    #[test]
+    fn out_of_range_amounts_are_rejected_not_clamped() {
+        for amount in [
+            -0.000_000_01,
+            21_000_000.000_000_01,
+            1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            assert!(
+                RpcInterface::as_satoshis(amount).is_err(),
+                "{amount} should be rejected"
+            );
+        }
+    }
+
+    fn unspent(amount: f64, confirmations: i64) -> Unspent {
+        Unspent {
+            txid: String::new(),
+            vout: 0,
+            amount,
+            confirmations,
+        }
+    }
+
+    #[test]
+    fn balance_splits_confirmed_and_unconfirmed() {
+        let balance =
+            RpcInterface::balance_of(&[unspent(1.0, 6), unspent(0.5, 5), unspent(0.25, 100)])
+                .unwrap();
+        assert_eq!(balance.confirmed, 125_000_000);
+        assert_eq!(balance.unconfirmed, 50_000_000);
+    }
+
+    #[test]
+    fn balance_above_max_is_rejected_not_overflowed() {
+        // Each amount is in range; their sum is not. Before, amounts were
+        // clamped by `as` and summed with `+=`, so enough of them overflowed.
+        let entries: Vec<Unspent> = (0..5).map(|_| unspent(21_000_000.0, 6)).collect();
+        assert!(RpcInterface::balance_of(&entries).is_err());
+        assert!(RpcInterface::balance_of(&[unspent(21_000_000.0, 0), unspent(1e-8, 0)]).is_err());
+        // At the limit is fine
+        let at_max = RpcInterface::balance_of(&[unspent(21_000_000.0, 6)]).unwrap();
+        assert_eq!(at_max.confirmed, MAX_SATOSHIS);
     }
 
     #[test]
@@ -436,6 +510,9 @@ mod tests {
         assert_eq!(unspent.len(), 1);
         assert_eq!(unspent[0].vout, 1);
         assert_eq!(unspent[0].confirmations, 3);
-        assert_eq!(RpcInterface::as_satoshis(unspent[0].amount), 50_000_000);
+        assert_eq!(
+            RpcInterface::as_satoshis(unspent[0].amount).unwrap(),
+            50_000_000
+        );
     }
 }

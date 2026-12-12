@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 pub const MAX_SATOSHIS: i64 = 21_000_000 * 100_000_000;
 
 /// The node's `MoneyRange`: 0 to `MAX_SATOSHIS` inclusive.
-fn money_range(satoshis: i64) -> bool {
+pub(crate) fn money_range(satoshis: i64) -> bool {
     (0..=MAX_SATOSHIS).contains(&satoshis)
 }
 
@@ -300,15 +300,22 @@ impl Tx {
             }
         }
 
-        // Check that all inputs are in the utxo set and are in legal money
-        // range. As in the node's `CheckTxInputs`, each value and the running
-        // total must be in range; as both are at most `MAX_SATOSHIS` before an
-        // addition, the sum cannot overflow `i64`.
-        let mut total_in = 0i64;
+        // As in the node's `CheckTxInputs`: first every input must be in the
+        // utxo set (`HaveInputs`), and only then are values checked, so a
+        // missing input is reported ahead of an out-of-range one.
+        let mut spent = Vec::with_capacity(self.inputs.len());
         for tx_in in self.inputs.iter() {
             let Some(tx_out) = utxos.get(&tx_in.prev_output) else {
                 return Err(ChainGangError::BadData("utxo not found".to_string()));
             };
+            spent.push(tx_out);
+        }
+
+        // Each input value and the running total must be in legal money range.
+        // As both are at most `MAX_SATOSHIS` before an addition, the sum
+        // cannot overflow `i64`.
+        let mut total_in = 0i64;
+        for tx_out in spent {
             if !money_range(tx_out.satoshis) {
                 return Err(ChainGangError::BadData(
                     "Input value out of range (bad-txns-inputvalues-outofrange)".to_string(),
