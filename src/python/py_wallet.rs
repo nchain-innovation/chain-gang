@@ -23,10 +23,10 @@ use pbkdf2::pbkdf2;
 use sha2::Sha256;
 use std::num::NonZeroU32;
 
-/// Decode a compressed WIF private key to 32 raw bytes.
+/// Decode a WIF private key, compressed or uncompressed, to its 32 raw bytes.
 ///
-/// Uncompressed WIF (51 characters, no trailing `0x01` suffix) is not supported here;
-/// `bytes_to_wif` always emits compressed WIF.
+/// The compression flag is dropped; `bytes_to_wif` always emits compressed
+/// WIF.
 pub fn wif_to_bytes(wif: &str) -> Result<Vec<u8>, ChainGangError> {
     let (_, private_key) = wif_to_network_and_private_key(wif)?;
     let private_key_as_bytes = private_key.to_bytes();
@@ -35,10 +35,18 @@ pub fn wif_to_bytes(wif: &str) -> Result<Vec<u8>, ChainGangError> {
 
 /// Encode 32 private-key bytes as a compressed WIF (appends `0x01` suffix).
 pub fn bytes_to_wif(key_as_bytes: &[u8], prefix_as_bytes: u8) -> String {
+    encode_wif(key_as_bytes, prefix_as_bytes, true)
+}
+
+/// Encode 32 private-key bytes as WIF, with the `0x01` suffix that marks a
+/// compressed public key only if `compressed`.
+fn encode_wif(key_as_bytes: &[u8], prefix_as_bytes: u8, compressed: bool) -> String {
     let mut wif_bytes = Vec::new();
     wif_bytes.push(prefix_as_bytes);
     wif_bytes.extend_from_slice(key_as_bytes);
-    wif_bytes.push(0x01);
+    if compressed {
+        wif_bytes.push(0x01);
+    }
 
     // Encode in Base58 with checksum
     encode_base58_checksum(&wif_bytes)
@@ -88,12 +96,15 @@ fn wif_prefix(network: Network) -> Result<u8, ChainGangError> {
     }
 }
 
+/// WIF for `private_key` on `network`, with the compressed-key suffix only if
+/// `compressed`.
 pub fn network_and_private_key_to_wif(
     network: Network,
     private_key: SigningKey,
+    compressed: bool,
 ) -> Result<String, ChainGangError> {
     let prefix = wif_prefix(network)?;
-    Ok(bytes_to_wif(&private_key.to_bytes(), prefix))
+    Ok(encode_wif(&private_key.to_bytes(), prefix, compressed))
 }
 
 /// Decodes a base58 address to the 20-byte hash it carries.
@@ -246,23 +257,23 @@ impl PyWallet {
         Ok(pyscript)
     }
 
+    /// The public key the address uses: 33 bytes compressed, or 65 for a
+    /// wallet made from an uncompressed WIF.
     fn get_public_key_as_hexstr(&self) -> String {
-        let serial = self.wallet.public_key_serialize();
-        serial
-            .into_iter()
-            .map(|x| format!("{:02x}", x))
-            .collect::<Vec<_>>()
-            .join("")
+        hex::encode(self.wallet.public_key_bytes())
     }
 
     fn get_address(&self) -> PyResult<String> {
         Ok(self.wallet.get_address()?)
     }
 
+    /// The WIF for this key, compressed or not as the wallet's public key is,
+    /// so a wallet made from an uncompressed WIF gives that WIF back.
     fn to_wif(&self) -> PyResult<String> {
         Ok(network_and_private_key_to_wif(
             self.wallet.network,
             self.wallet.private_key.clone(),
+            self.wallet.compressed,
         )?)
     }
 
@@ -464,7 +475,7 @@ mod tests {
             let key_bytes = wif_to_bytes(&from_password).unwrap();
             let signing = SigningKey::from_slice(&key_bytes).unwrap();
             assert_eq!(
-                network_and_private_key_to_wif(net, signing).unwrap(),
+                network_and_private_key_to_wif(net, signing, true).unwrap(),
                 from_password,
                 "{net} encodes differently through the two constructors"
             );
@@ -479,13 +490,13 @@ mod tests {
         let key = SecretKey::from_slice(&[7u8; 32]).unwrap();
         let signing = SigningKey::from(key);
         let testnet =
-            network_and_private_key_to_wif(Network::BSV_Testnet, signing.clone()).unwrap();
+            network_and_private_key_to_wif(Network::BSV_Testnet, signing.clone(), true).unwrap();
         let regtest =
-            network_and_private_key_to_wif(Network::BSV_Regtest, signing.clone()).unwrap();
+            network_and_private_key_to_wif(Network::BSV_Regtest, signing.clone(), true).unwrap();
         assert_eq!(regtest, testnet);
         assert_ne!(
             regtest,
-            network_and_private_key_to_wif(Network::BSV_Mainnet, signing).unwrap()
+            network_and_private_key_to_wif(Network::BSV_Mainnet, signing, true).unwrap()
         );
     }
 
@@ -494,7 +505,7 @@ mod tests {
         let signing = SigningKey::from(SecretKey::from_slice(&[7u8; 32]).unwrap());
         for net in [Network::BSV_STN, Network::BTC_Mainnet, Network::BCH_Testnet] {
             assert!(
-                network_and_private_key_to_wif(net, signing.clone()).is_err(),
+                network_and_private_key_to_wif(net, signing.clone(), true).is_err(),
                 "{net} should be rejected"
             );
         }

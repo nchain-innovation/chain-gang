@@ -15,6 +15,19 @@ class WalletTest(unittest.TestCase):
         wallet = Wallet(wif)
         self.assertEqual(wallet.get_address(), "mgzhRq55hEYFgyCrtNxEsP1MdusZZ31hH5")
 
+    def test_uncompressed_wif_keeps_its_address_and_round_trips(self):
+        # Private key 1 in both WIF forms (#276)
+        uncompressed = "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf"
+        compressed = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
+        u = Wallet(uncompressed)
+        c = Wallet(compressed)
+        self.assertEqual(u.get_address(), "1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm")
+        self.assertEqual(c.get_address(), "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH")
+        self.assertEqual(len(bytes.fromhex(u.get_public_key_as_hexstr())), 65)
+        self.assertEqual(len(bytes.fromhex(c.get_public_key_as_hexstr())), 33)
+        self.assertEqual(u.to_wif(), uncompressed)
+        self.assertEqual(c.to_wif(), compressed)
+
     def test_sign_tx(self):
         funding_tx = "0100000001baa9ec5094816f5686371e701b3a4dcadc93df44d151496a58089018706b865c000000006b483045022100b53c9ab501032a626050651fb785967e1bdf03bca0cb17cb4f2c75a45a56d17d0220292a27ce9001efb9c41ab9a06ecaaefad91138e94d4407ee14952456274357a24121024f8d67f0a5ec11e72cc0f2fa5c272b69fd448b933f92a912210f5a35a8eb2d6affffffff0276198900000000001976a914661657ba0a6b276bb5cb313257af5cc416450c0888ac64000000000000001976a9147d981c463355c618e9666044315ef1ffc523e87088ac00000000"
         fund_tx = Tx.parse(bytes.fromhex(funding_tx))

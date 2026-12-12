@@ -226,9 +226,9 @@ Wallet class has the following methods:
 * `sign_tx_sighash(self, index: int, input_tx: Tx, tx: Tx, sighash_type: int) -> Tx` - Sign with explicit sighash flags. Use `SIGHASH.ALL_FORKID_CHRONICLE` for Chronicle (OTDA) spends — see [Chronicle-Python.md](Chronicle-Python.md#signing-with-otda-chronicle-sighash)
 * `sign_tx_sighash_flags_checksig_index(self, index: int, input_tx: Tx, tx: Tx, sighash_type: int, checksig_index: int) -> Tx` - as `sign_tx_sighash` with checksig_index
 * `get_locking_script(self) -> Script` - Returns a locking script based on the public key
-* `get_public_key_as_hexstr(self) -> String` - Return the public key as a hex string
+* `get_public_key_as_hexstr(self) -> String` - Return the public key as a hex string: 33 bytes compressed, or 65 for a wallet made from an uncompressed WIF (the address is derived from this key)
 * `get_address(self) -> String` - Return the address based on the public key
-* `to_wif(self) -> String` - Return the private key in WIF format
+* `to_wif(self) -> String` - Return the private key in WIF format, compressed or uncompressed as the wallet's key is (a wallet made from an uncompressed WIF returns that WIF)
 * `get_network(self) -> String` - Returns the current network associated with this keypair
 * `to_int(self) -> Integer` - Returns the scaler value of the private key as a python integer
 * `to_hex(self) -> String` - Returns the scaler value of the private key as a string in hex format
@@ -239,8 +239,8 @@ Wallet class has the following methods:
 * `Wallet.from_int(network, integer) -> Wallet` - Given a network identifier and a scaler value as an integer, return a keypair in Wallet format
 
 The library provides some additional helper functions to handle keys in different formats. 
-* `wif_to_bytes(wif: string) -> bytes` - Given a key in WIF format, it returns a byte array of the scalar value of the private key
-* `bytes_to_wif(key_bytes, network) -> String` - Given a byte array and a network identifier, returns the WIF format for the private key
+* `wif_to_bytes(wif: string) -> bytes` - Given a key in WIF format (compressed or uncompressed), it returns a byte array of the scalar value of the private key
+* `bytes_to_wif(key_bytes, network) -> String` - Given a byte array and a network identifier, returns the compressed WIF format for the private key
 * `wif_from_pw_nonce(password, nonce, optional<network>) -> WIF` - Given a password, nonce (strings) return a WIF format for the private key. The default for the network is BSV_Mainnet. For a testnet format, please use BSv_Testnet
 * `create_wallet_from_pem_file -> Wallet` - Given a path to PEM format file, return a keypair in Wallet format
 * `create_pem_from_wallet -> String` - Given a Wallet, returns a PEM (pkcs8) formatted string of the private key

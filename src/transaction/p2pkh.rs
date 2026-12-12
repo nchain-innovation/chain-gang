@@ -15,8 +15,9 @@ pub fn create_lock_script(address: &Hash160) -> Script {
     script
 }
 
-/// Creates a sigscript to sign a p2pkh transaction
-pub fn create_unlock_script(sig: &[u8], public_key: &[u8; 33]) -> Script {
+/// Creates a sigscript to sign a p2pkh transaction. `public_key` is the
+/// SEC1 key the address commits to: 33 bytes compressed or 65 uncompressed.
+pub fn create_unlock_script(sig: &[u8], public_key: &[u8]) -> Script {
     let mut unlock_script = Script::new();
     unlock_script.append_data(sig);
     unlock_script.append_data(public_key);
