@@ -169,6 +169,27 @@ class WalletTest(unittest.TestCase):
         test_pem = create_pem_from_wallet(w)
         self.assertEqual(pem, test_pem)
 
+    def test_pem_round_trip_keeps_leading_zero_bytes(self):
+        # Keys whose first byte is zero (about one in 256) used to lose it on
+        # import and be rejected as not 32 bytes long
+        for hexkey in ["00" + "11" * 31, "0000" + "22" * 30, "00" * 31 + "01"]:
+            w = Wallet.from_hexstr("BSV_Mainnet", hexkey)
+            back = create_wallet_from_pem_bytes(create_pem_from_wallet(w).encode(), "BSV_Mainnet")
+            self.assertEqual(back.to_hex(), hexkey)
+            self.assertEqual(back.get_address(), w.get_address())
+
+    def test_pem_refuses_an_uncompressed_wallet(self):
+        # PEM cannot record compression, and the wallet read back would have
+        # the compressed key's address (#276)
+        uncompressed = Wallet("5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf")
+        self.assertFalse(uncompressed.is_compressed())
+        with self.assertRaises(ValueError):
+            create_pem_from_wallet(uncompressed)
+        compressed = Wallet("KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn")
+        self.assertTrue(compressed.is_compressed())
+        back = create_wallet_from_pem_bytes(create_pem_from_wallet(compressed).encode(), "BSV_Mainnet")
+        self.assertEqual(back.get_address(), compressed.get_address())
+
     def test_create_wallet_from_int(self):
         w = Wallet.from_int("BSV_Testnet", 110943977574299588079135027069764758606913326570652510108968462252246438125737)
         self.assertEqual(w.get_address(), "mg7k4cWKZAH6dHFAk4GPjuWFvmFZBHKf7s")

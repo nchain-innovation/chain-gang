@@ -230,6 +230,7 @@ Wallet class has the following methods:
 * `get_address(self) -> String` - Return the address based on the public key
 * `to_wif(self) -> String` - Return the private key in WIF format, compressed or uncompressed as the wallet's key is (a wallet made from an uncompressed WIF returns that WIF)
 * `get_network(self) -> String` - Returns the current network associated with this keypair
+* `is_compressed(self) -> bool` - Whether the public key, and so the address, is compressed. False only for a wallet made from an uncompressed WIF
 * `to_int(self) -> Integer` - Returns the scaler value of the private key as a python integer
 * `to_hex(self) -> String` - Returns the scaler value of the private key as a string in hex format
 
@@ -242,8 +243,8 @@ The library provides some additional helper functions to handle keys in differen
 * `wif_to_bytes(wif: string) -> bytes` - Given a key in WIF format (compressed or uncompressed), it returns a byte array of the scalar value of the private key
 * `bytes_to_wif(key_bytes, network) -> String` - Given a byte array and a network identifier, returns the compressed WIF format for the private key
 * `wif_from_pw_nonce(password, nonce, optional<network>) -> WIF` - Given a password, nonce (strings) return a WIF format for the private key. The default for the network is BSV_Mainnet. For a testnet format, please use BSv_Testnet
-* `create_wallet_from_pem_file -> Wallet` - Given a path to PEM format file, return a keypair in Wallet format
-* `create_pem_from_wallet -> String` - Given a Wallet, returns a PEM (pkcs8) formatted string of the private key
+* `create_wallet_from_pem_file -> Wallet` - Given a path to PEM format file, return a keypair in Wallet format (always compressed)
+* `create_pem_from_wallet -> String` - Given a Wallet, returns a PEM (pkcs8) formatted string of the private key. Raises `ValueError` for an uncompressed wallet: PEM does not record compression, and the wallet read back would have a different address
 
 
 ![Bitcoin Keys](diagrams/keys.png)

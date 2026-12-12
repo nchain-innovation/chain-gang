@@ -281,6 +281,12 @@ impl PyWallet {
         format!("{}", self.wallet.network)
     }
 
+    /// Whether the public key, and so the address, is the compressed form.
+    /// False only for a wallet made from an uncompressed WIF.
+    fn is_compressed(&self) -> bool {
+        self.wallet.compressed
+    }
+
     fn to_int(&self, py: Python<'_>) -> PyResult<Py<PyInt>> {
         // `int.from_bytes(key, "big")`. Under the stable ABI the wheels are built
         // for there is no C call that makes a 256-bit int, and this is what PyO3's
