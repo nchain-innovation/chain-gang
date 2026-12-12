@@ -41,12 +41,14 @@ impl MerkleBlock {
             return Err(ChainGangError::BadData("No transactions".to_string()));
         }
 
-        let mut preorder_node = 0;
+        // Node counts are u64, not usize: a tree over u32::MAX transactions has
+        // about 2^33 nodes, which a 32-bit usize cannot hold
+        let mut preorder_node: u64 = 0;
         let mut flag_bits_used = 0;
         let mut hashes_used = 0;
         let mut matches = Vec::new();
         let tree_depth = tree_depth(self.total_transactions);
-        let mut row_len = self.total_transactions as usize;
+        let mut row_len = u64::from(self.total_transactions);
         let mut total_nodes = row_len;
         while row_len > 1 {
             row_len = row_len.div_ceil(2);
@@ -88,17 +90,17 @@ impl MerkleBlock {
     #[allow(clippy::too_many_arguments)]
     fn traverse(
         &self,
-        preorder_node: &mut usize,
+        preorder_node: &mut u64,
         flag_bits_used: &mut usize,
         hashes_used: &mut usize,
         depth: usize,
         tree_depth: usize,
-        total_nodes: usize,
+        total_nodes: u64,
         matches: &mut Vec<Hash256>,
     ) -> Result<Hash256, ChainGangError> {
         let flag = self.consume_flag(flag_bits_used)?;
         if flag == 0 {
-            *preorder_node += (1 << (tree_depth - depth + 1)) - 1;
+            *preorder_node += (1u64 << (tree_depth - depth + 1)) - 1;
             let hash = self.consume_hash(hashes_used)?;
             Ok(hash)
         } else if depth == tree_depth {
@@ -673,6 +675,74 @@ mod tests {
         }
         // The generator must reach both outcomes for the comparison to mean anything
         assert!(accepted > 1000, "only {accepted} accepted");
+    }
+
+    #[test]
+    fn validate_agrees_with_node_on_damaged_trees() {
+        // Valid trees of up to 130 transactions, each damaged in up to three
+        // random ways, so that deep trees are compared near the boundary
+        // between accepted and rejected
+        let mut state = 0xd1b5_4a32_d192_ed03;
+        let (mut accepted, mut rejected) = (0, 0);
+        for _ in 0..4_000 {
+            let n = (next_random(&mut state) % 130 + 1) as u32;
+            let txids: Vec<Hash256> = (0..n).map(txid).collect();
+            let matched: Vec<bool> = (0..n)
+                .map(|_| next_random(&mut state).is_multiple_of(4))
+                .collect();
+            let (mut bits, mut hashes) = (Vec::new(), Vec::new());
+            node_build(
+                n,
+                node_height(n),
+                0,
+                &txids,
+                &matched,
+                &mut bits,
+                &mut hashes,
+            );
+            let mut flags = pack_bits(&bits);
+            for _ in 0..next_random(&mut state) % 4 {
+                let r = next_random(&mut state);
+                match r % 6 {
+                    0 if !flags.is_empty() => {
+                        let i = (r >> 8) as usize % (flags.len() * 8);
+                        flags[i / 8] ^= 1 << (i % 8);
+                    }
+                    1 if !hashes.is_empty() => {
+                        hashes.remove((r >> 8) as usize % hashes.len());
+                    }
+                    2 if !hashes.is_empty() => {
+                        let i = (r >> 8) as usize % hashes.len();
+                        hashes.insert(i, hashes[i]);
+                    }
+                    3 if hashes.len() > 1 => {
+                        let i = (r >> 8) as usize % (hashes.len() - 1);
+                        hashes.swap(i, i + 1);
+                    }
+                    4 => flags.push((r >> 8) as u8),
+                    _ => {
+                        flags.pop();
+                    }
+                }
+            }
+            let mb = MerkleBlock {
+                header: header_with_root(Hash256([0xee; 32])),
+                total_transactions: n,
+                hashes,
+                flags,
+            };
+            let node = node_extract_matches(&mb);
+            if node.is_some() {
+                accepted += 1;
+            } else {
+                rejected += 1;
+            }
+            assert_eq!(mb.extract_matches().ok(), node, "{mb:?}");
+        }
+        assert!(
+            accepted > 800 && rejected > 800,
+            "{accepted} accepted, {rejected} rejected"
+        );
     }
 
     fn hash(a: &Hash256, b: &Hash256) -> Hash256 {
