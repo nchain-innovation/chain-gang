@@ -2,8 +2,10 @@
 
 use crate::util::{Bits, ChainGangError};
 use hmac::Hmac;
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use pbkdf2::pbkdf2;
 use sha2::{Digest, Sha256, Sha512};
+use std::borrow::Cow;
 use std::str;
 
 type HmacSha512 = Hmac<Sha512>;
@@ -14,17 +16,36 @@ pub const BIP39_PBKDF2_ITERATIONS: u32 = 2048;
 /// PBKDF2 salt prefix for BIP-39 (`mnemonic` + passphrase).
 pub const BIP39_SALT_PREFIX: &str = "mnemonic";
 
-/// Splits a mnemonic phrase into normalized words.
+/// The word counts BIP-39 allows: 128 to 256 bits of entropy in steps of 32,
+/// plus one checksum bit per 32, in 11-bit words.
+pub const BIP39_WORD_COUNTS: [usize; 5] = [12, 15, 18, 21, 24];
+
+/// NFKD-normalises `text`, as BIP-39 requires of the mnemonic and the
+/// passphrase. The published wordlists are stored in NFKD, so this also lets
+/// composed input (as most keyboards type it) match them.
+fn nfkd(text: &str) -> Cow<'_, str> {
+    DecomposingNormalizerBorrowed::new_nfkd().normalize(text)
+}
+
+/// Splits a mnemonic phrase into NFKD-normalised words, on any whitespace
+/// (including the ideographic space used between Japanese words).
 pub fn mnemonic_parse(mnemonic: &str) -> Vec<String> {
-    mnemonic
+    nfkd(mnemonic)
         .split_whitespace()
         .map(|word| word.to_string())
         .collect()
 }
 
-/// Derives a BIP-39 seed (64 bytes) from a mnemonic sentence and optional passphrase.
+/// Derives a BIP-39 seed (64 bytes) from a mnemonic sentence and optional
+/// passphrase.
+///
+/// Both are NFKD-normalised first, as BIP-39 specifies. The sentence is
+/// otherwise hashed as given, without validation; use
+/// [`mnemonic_to_seed_validated`] to check the words and ignore differences
+/// in whitespace.
 pub fn mnemonic_to_seed(mnemonic: &str, passphrase: &str) -> [u8; 64] {
-    let salt = format!("{}{}", BIP39_SALT_PREFIX, passphrase);
+    let mnemonic = nfkd(mnemonic);
+    let salt = format!("{}{}", BIP39_SALT_PREFIX, nfkd(passphrase));
     let mut seed = [0u8; 64];
     pbkdf2::<HmacSha512>(
         mnemonic.as_bytes(),
@@ -37,6 +58,10 @@ pub fn mnemonic_to_seed(mnemonic: &str, passphrase: &str) -> [u8; 64] {
 }
 
 /// Validates a mnemonic against a word list and returns the BIP-39 seed.
+///
+/// The seed is derived from the validated words joined by single spaces, so
+/// leading, trailing or repeated whitespace (or tabs, newlines or ideographic
+/// spaces between words) does not change it.
 pub fn mnemonic_to_seed_validated(
     mnemonic: &str,
     passphrase: &str,
@@ -44,7 +69,7 @@ pub fn mnemonic_to_seed_validated(
 ) -> Result<[u8; 64], ChainGangError> {
     let words = mnemonic_parse(mnemonic);
     mnemonic_decode(&words, word_list)?;
-    Ok(mnemonic_to_seed(mnemonic, passphrase))
+    Ok(mnemonic_to_seed(&words.join(" "), passphrase))
 }
 
 /// Wordlist language
@@ -108,18 +133,31 @@ pub fn mnemonic_encode(data: &[u8], word_list: &[String]) -> Vec<String> {
     words
 }
 
-/// Decodes a neumonic into data using BIP-39
+/// Decodes a mnemonic into data using BIP-39.
+///
+/// The mnemonic must have 12, 15, 18, 21 or 24 words. Each word is
+/// NFKD-normalised before it is looked up, so `word_list` must be in NFKD, as
+/// the lists from [`load_wordlist`] are.
 pub fn mnemonic_decode(
     mnemonic: &[String],
     word_list: &[String],
 ) -> Result<Vec<u8>, ChainGangError> {
+    // Other lengths do not carry whole bytes of entropy, and for one or two
+    // words the checksum is zero bits long, so anything would pass.
+    if !BIP39_WORD_COUNTS.contains(&mnemonic.len()) {
+        return Err(ChainGangError::BadArgument(format!(
+            "Mnemonic has {} words; BIP-39 allows 12, 15, 18, 21 or 24",
+            mnemonic.len()
+        )));
+    }
     let mut bits = Bits::with_capacity(mnemonic.len() * 11);
     for word in mnemonic {
         // A linear search, not `binary_search`: the BIP-39 lists are in their
         // published order, and the Chinese, Japanese, Spanish and French ones
         // are not in byte order (#275). 2048 short comparisons per word is
         // cheap next to the PBKDF2 that follows when deriving a seed.
-        let value = match word_list.iter().position(|w| w == word) {
+        let normalised = nfkd(word);
+        let value = match word_list.iter().position(|w| *w == normalised) {
             Some(value) => value,
             None => return Err(ChainGangError::BadArgument(format!("Bad word: {word}"))),
         };
@@ -181,7 +219,8 @@ mod tests {
     fn invalid() {
         let wordlist = load_wordlist(Wordlist::English);
         assert!(mnemonic_encode(&[], &wordlist).is_empty());
-        assert!(mnemonic_decode(&[], &wordlist).unwrap().is_empty());
+        // An empty mnemonic is not a BIP-39 length (#283)
+        assert!(mnemonic_decode(&[], &wordlist).is_err());
 
         let mut data = Vec::new();
         for i in 0..16 {
