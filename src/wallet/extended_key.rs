@@ -6,7 +6,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha512;
 
 use k256::elliptic_curve::{ff::PrimeField, PublicKey};
-use k256::{NonZeroScalar, ProjectivePoint, Scalar, Secp256k1, SecretKey};
+use k256::{FieldBytes, NonZeroScalar, ProjectivePoint, Scalar, Secp256k1, SecretKey};
 use std::fmt;
 use std::io;
 use std::io::{Cursor, Read, Write};
@@ -510,18 +510,24 @@ fn invalid_child_key() -> ChainGangError {
 /// Any value below the curve order is a valid tweak, zero included; a value of
 /// `n` or more makes the child invalid.
 fn parse_child_tweak(il: &[u8]) -> Result<Scalar, ChainGangError> {
-    let bytes: [u8; 32] = il
-        .try_into()
-        .map_err(|_| ChainGangError::BadArgument("Child tweak must be 32 bytes".to_string()))?;
-    Option::<Scalar>::from(Scalar::from_repr(bytes.into())).ok_or_else(invalid_child_key)
+    if il.len() != 32 {
+        return Err(ChainGangError::BadArgument(
+            "Child tweak must be 32 bytes".to_string(),
+        ));
+    }
+    let mut repr = Zeroizing::new(FieldBytes::default());
+    repr.copy_from_slice(il);
+    Option::<Scalar>::from(Scalar::from_repr(*repr)).ok_or_else(invalid_child_key)
 }
 
 /// BIP-32 private child key: `IL + k_par (mod n)`, invalid when it is zero.
 fn child_secret_key(il: &[u8], parent: &SecretKey) -> Result<SecretKey, ChainGangError> {
     let mut tweak = parse_child_tweak(il)?;
-    let mut child = tweak + *parent.to_nonzero_scalar();
+    let mut parent_scalar = parent.to_nonzero_scalar();
+    let mut child = tweak + *parent_scalar;
     let child_key = Option::<NonZeroScalar>::from(NonZeroScalar::new(child)).map(SecretKey::from);
     tweak.zeroize();
+    parent_scalar.zeroize();
     child.zeroize();
     child_key.ok_or_else(invalid_child_key)
 }
@@ -571,7 +577,8 @@ impl fmt::Debug for ExtendedKey {
 
 impl PartialEq for ExtendedKey {
     fn eq(&self, other: &ExtendedKey) -> bool {
-        self.0.to_vec() == other.0.to_vec()
+        // Compare in place: copies of the bytes would not be wiped
+        self.0 == other.0
     }
 }
 
@@ -1143,6 +1150,17 @@ mod tests {
         // and nothing is freed
         unsafe { std::mem::ManuallyDrop::drop(&mut k) };
         assert_eq!(k.0, [0; EXTENDED_KEY_LEN]);
+    }
+
+    #[test]
+    fn hash_and_hmac_state_is_wiped_on_drop() {
+        // Fails to compile if the sha2 "zeroize" feature is dropped. HmacSha512
+        // holds two SHA-512 cores, which wipe themselves on drop, and a block
+        // buffer, which digest's "zeroize" feature (enabled by hmac's) wipes.
+        fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+        wiped_on_drop::<Sha512>();
+        wiped_on_drop::<<Sha512 as sha2::digest::block_api::CoreProxy>::Core>();
+        wiped_on_drop::<ExtendedKey>();
     }
 
     #[test]
