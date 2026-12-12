@@ -1,12 +1,15 @@
-use crate::messages::{Message, Ping, Version, NODE_BITCOIN_CASH, NODE_NETWORK};
+use crate::messages::{
+    commands, Message, MessageHeader, Ping, Version, MAX_PAYLOAD_SIZE, NODE_BITCOIN_CASH,
+    NODE_NETWORK,
+};
 use crate::network::Network;
 use crate::peer::atomic_reader::{read_message, AtomicReader};
 use crate::util::rx::{Observable, Observer, Single, Subject};
-use crate::util::{secs_since, ChainGangError};
+use crate::util::{secs_since, ChainGangError, Serializable};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -396,7 +399,7 @@ impl Peer {
         our_version.write(&mut tcp_stream, magic)?;
 
         // Read their version
-        let msg = Message::read(&mut tcp_stream, magic)?;
+        let msg = read_handshake_message(&mut tcp_stream, magic, commands::VERSION, "version")?;
         debug!("{self:?} Read {msg:#?}");
         let their_version = match msg {
             Message::Version(version) => version,
@@ -414,7 +417,8 @@ impl Peer {
         *self.version.lock().unwrap() = Some(their_version);
 
         // Read their verack
-        let their_verack = Message::read(&mut tcp_stream, magic)?;
+        let their_verack =
+            read_handshake_message(&mut tcp_stream, magic, commands::VERACK, "verack")?;
         debug!("{self:?} Read {their_verack:#?}");
         match their_verack {
             Message::Verack => {}
@@ -499,6 +503,44 @@ impl Drop for Peer {
     }
 }
 
+/// Reads the handshake message `expected`, named `what` in errors.
+///
+/// The socket has a read timeout during the handshake. `Message::read` turns a
+/// timeout part-way through a payload into `Message::Partial`, which the
+/// handshake used to report as "Unexpected command"; this reports it as the
+/// timeout it is. Another command is rejected by name, before its payload is
+/// read.
+fn read_handshake_message(
+    reader: &mut dyn Read,
+    magic: [u8; 4],
+    expected: [u8; 12],
+    what: &str,
+) -> Result<Message, ChainGangError> {
+    let header = MessageHeader::read(reader)?;
+    header.validate(magic, MAX_PAYLOAD_SIZE)?;
+    if header.command != expected {
+        let got = String::from_utf8_lossy(&header.command);
+        return Err(ChainGangError::BadData(format!(
+            "Expected {what} during the handshake, got {:?}",
+            got.trim_end_matches('\0')
+        )));
+    }
+    match Message::read_partial(reader, &header) {
+        Err(ChainGangError::IoError(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Err(ChainGangError::IoError(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Timed out part-way through the peer's {what} message"),
+            )))
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +551,92 @@ mod tests {
         let ids: Vec<PeerId> = (0..1000).map(|_| PeerId::new()).collect();
         assert_eq!(ids.iter().copied().collect::<HashSet<_>>().len(), ids.len());
         assert!(ids.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    const MAGIC: [u8; 4] = [0xe3, 0xe1, 0xf3, 0xe8];
+
+    /// Hands out `data` up to `stall_at`, then times out as a socket with a
+    /// read timeout does.
+    struct Stalls {
+        data: Vec<u8>,
+        pos: usize,
+        stall_at: usize,
+    }
+
+    impl Read for Stalls {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.stall_at {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "timeout"));
+            }
+            let n = out.len().min(self.stall_at - self.pos);
+            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    fn wire(message: Message) -> Vec<u8> {
+        let mut v = Vec::new();
+        message.write(&mut v, MAGIC).unwrap();
+        v
+    }
+
+    fn read(
+        data: Vec<u8>,
+        stall_at: usize,
+        expected: [u8; 12],
+        what: &str,
+    ) -> Result<Message, ChainGangError> {
+        let mut r = Stalls {
+            data,
+            pos: 0,
+            stall_at,
+        };
+        read_handshake_message(&mut r, MAGIC, expected, what)
+    }
+
+    #[test]
+    fn handshake_reads_the_expected_messages() {
+        let version = Version {
+            version: crate::messages::PROTOCOL_VERSION,
+            user_agent: "/test/".to_string(),
+            ..Default::default()
+        };
+        let v = wire(Message::Version(version.clone()));
+        let n = v.len();
+        let got = read(v, n, commands::VERSION, "version").unwrap();
+        assert!(matches!(got, Message::Version(ref got) if *got == version));
+        let v = wire(Message::Verack);
+        let n = v.len();
+        assert!(matches!(
+            read(v, n, commands::VERACK, "verack").unwrap(),
+            Message::Verack
+        ));
+    }
+
+    #[test]
+    fn handshake_reports_a_stalled_payload_as_a_timeout() {
+        let v = wire(Message::Version(Version::default()));
+        let half = MessageHeader::SIZE + (v.len() - MessageHeader::SIZE) / 2;
+        match read(v, half, commands::VERSION, "version") {
+            Err(ChainGangError::IoError(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                assert!(e.to_string().contains("version"), "{e}");
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handshake_names_an_unexpected_command() {
+        let v = wire(Message::Ping(Ping { nonce: 1 }));
+        let n = v.len();
+        match read(v, n, commands::VERSION, "version") {
+            Err(ChainGangError::BadData(msg)) => {
+                assert!(msg.contains("version") && msg.contains("ping"), "{msg}");
+            }
+            other => panic!("expected BadData, got {other:?}"),
+        }
     }
 
     #[test]
