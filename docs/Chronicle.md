@@ -16,6 +16,8 @@ The released node's defaults are mainnet **943,816**, testnet **1,713,168**, STN
 
 Use `chronicle::ChronicleValidationContext` with `Tx::validate_with_chronicle_context`. It contains the spending `block_height`, configured `activation_height`, complete `utxo_heights: &HashMap<OutPoint, u64>`, and optional `script_num_policy_limit`. Pass existing Genesis/FORKID selection and pre-Genesis output metadata separately. `consensus_only=true` ignores the numeric policy limit.
 
+`with_stack_memory_limits(policy, consensus)` sets the limit on the memory a script's stacks use, in bytes, counted as the node counts it: each item on the main or alt stack is its length plus 32 bytes. `None` keeps the node's default for that mode: 100 MB in policy mode (`-maxstackmemoryusagepolicy`), no limit with `consensus_only=true` (`-maxstackmemoryusageconsensus`). There is no limit before Genesis. Other script evaluation takes its limits from `Checker::max_stack_memory_usage`, which has the same defaults.
+
 Missing output creation heights and heights later than the spending block are errors. A same-block output may have the spending height. `Block::validate_with_chronicle_context` forwards this context and checks that its spending height matches the supplied block height; the caller must include creation metadata for spent same-block outputs too. Existing block validation responsibilities and limitations are unchanged.
 
 The actual transaction version is preserved for OP_VER and signature hashing. Disabling Chronicle does not rewrite the serialized version, and does not reject a transaction solely because its version is 2.

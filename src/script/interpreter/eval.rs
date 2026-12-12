@@ -11,6 +11,7 @@ use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use ripemd::{Digest, Ripemd160};
 
+use super::memory::{StackMemory, STACK_ELEMENT_OVERHEAD};
 use super::multisig::check_multisig;
 use super::push::{
     check_canonical_push, check_pregenesis_push_size, check_stack_size, next_op, next_op_cursor,
@@ -19,7 +20,8 @@ use super::push::{
 use super::rules::{
     count_pregenesis_op, enforces_policy_rules, max_script_num_length,
     max_script_num_result_length, peek_locktime_operand, pop_bigint_for_eval, pop_bool_for_if,
-    pop_size_operand, substr_error, tx_enforces_malleability_rules, verif_branch_exec,
+    pop_size_operand, stack_memory_limit, substr_error, tx_enforces_malleability_rules,
+    verif_branch_exec,
 };
 use super::script_code::{checksig_script_code, multisig_script_code, TwoPhaseEvalContext};
 use super::{
@@ -41,9 +43,45 @@ pub fn core_eval<T: Checker>(
     alt_stack_param: Option<Stack>,
     two_phase: Option<&TwoPhaseEvalContext>,
 ) -> Result<(Stack, Stack, Option<usize>), ChainGangError> {
+    core_eval_with_memory_baseline(
+        script,
+        checker,
+        flags,
+        start_at,
+        break_at,
+        stack_param,
+        alt_stack_param,
+        two_phase,
+        0,
+    )
+}
+
+/// [`core_eval`], counting `memory_baseline` bytes of stack memory on top of
+/// the stacks it starts with.
+///
+/// The node runs the unlocking and locking scripts on one stack object, and
+/// an item the unlocking script leaves on its alt stack stays in that stack's
+/// memory count while the locking script runs, though the item itself is
+/// gone. The baseline carries that count.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn core_eval_with_memory_baseline<T: Checker>(
+    script: &[u8],
+    checker: &mut T,
+    flags: u32,
+    start_at: Option<usize>,
+    break_at: Option<usize>,
+    stack_param: Option<Stack>,
+    alt_stack_param: Option<Stack>,
+    two_phase: Option<&TwoPhaseEvalContext>,
+    memory_baseline: u64,
+) -> Result<(Stack, Stack, Option<usize>), ChainGangError> {
     let mut stack: Stack = stack_param.unwrap_or_else(|| Vec::with_capacity(STACK_CAPACITY));
     let mut alt_stack: Stack =
         alt_stack_param.unwrap_or_else(|| Vec::with_capacity(ALT_STACK_CAPACITY));
+    // The node's stack memory limit, if this evaluation has one
+    let mut memory = stack_memory_limit(checker, flags)
+        .map(|limit| StackMemory::new(limit, memory_baseline, &stack, &alt_stack))
+        .transpose()?;
 
     // The node's policy rules, decided once: the transaction version cannot
     // change during evaluation.
@@ -140,6 +178,18 @@ pub fn core_eval<T: Checker>(
             })?;
             continue;
         }
+        let memory_mark = memory.as_ref().map(|memory| {
+            // OP_ROLL changes the stack as deep as its operand reaches. If the
+            // operand cannot be read, the opcode fails, or the whole stack is
+            // counted again.
+            let roll_depth = (opcode == OP_ROLL).then(|| {
+                stack
+                    .last()
+                    .and_then(|top| decode_bigint(&mut top.clone()).to_usize())
+                    .unwrap_or(usize::MAX)
+            });
+            memory.mark(&stack, &alt_stack, roll_depth)
+        });
         match opcode {
             OP_0 => stack.push(encode_num(0)?),
             OP_1NEGATE => stack.push(encode_num(-1)?),
@@ -744,6 +794,12 @@ pub fn core_eval<T: Checker>(
             }
             OP_NUM2BIN => {
                 check_stack_size(2, &stack)?;
+                // Usage once both operands are popped, for the check before
+                // the result is allocated
+                let operands_usage = stack[stack.len() - 2..]
+                    .iter()
+                    .map(|item| item.len() as u64 + STACK_ELEMENT_OVERHEAD)
+                    .sum::<u64>();
                 let size = pop_bigint_for_eval(&mut stack, max_num_len, policy)?;
                 // Before Genesis the node caps the size at its 520-byte element
                 // limit, and after it at i32::MAX. chain-gang capped it at the
@@ -769,6 +825,14 @@ pub fn core_eval<T: Checker>(
                 if n.len() > size {
                     let msg = "OP_NUM2BIN failed, number does not fit the size".to_string();
                     return Err(ChainGangError::ScriptError(msg));
+                }
+                if let Some(memory) = &memory {
+                    // As the node's `padRight`, which counts the padding
+                    // before it allocates. A size up to i32::MAX would
+                    // otherwise allocate 2 GB here.
+                    let result =
+                        memory.total() - operands_usage + (size as u64 + STACK_ELEMENT_OVERHEAD);
+                    memory.check_total(result)?;
                 }
                 if n.len() < size {
                     // The sign moves from the number's last byte to the new
@@ -989,6 +1053,9 @@ pub fn core_eval<T: Checker>(
                 let msg = format!("Bad opcode: {}, index {}", script[i], i);
                 return Err(ChainGangError::ScriptError(msg));
             }
+        }
+        if let (Some(memory), Some(mark)) = (memory.as_mut(), memory_mark) {
+            memory.update(mark, &stack, &alt_stack)?;
         }
         if pregenesis && stack.len() + alt_stack.len() > MAX_STACK_ELEMENTS_PREGENESIS {
             return Err(ChainGangError::ScriptError(format!(

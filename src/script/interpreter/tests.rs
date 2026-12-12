@@ -2016,3 +2016,362 @@ fn post_genesis_num2bin_size_reaches_i32_max() {
     let err = eval_consensus(&over).unwrap_err();
     assert!(err.to_string().contains("out of range"), "{err}");
 }
+
+// ---- Stack memory limit (#298) ----
+
+/// A checker with chosen stack memory limits, and no signatures
+struct MemoryLimitChecker {
+    policy: u64,
+    consensus: u64,
+    version: i32,
+}
+
+impl MemoryLimitChecker {
+    fn policy(limit: u64) -> Self {
+        MemoryLimitChecker {
+            policy: limit,
+            consensus: u64::MAX,
+            version: 1,
+        }
+    }
+}
+
+impl Checker for MemoryLimitChecker {
+    fn max_stack_memory_usage(&self, consensus: bool) -> u64 {
+        if consensus {
+            self.consensus
+        } else {
+            self.policy
+        }
+    }
+    fn check_sig(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> Result<bool, ChainGangError> {
+        Ok(false)
+    }
+    fn check_locktime(&self, _: i64) -> Result<bool, ChainGangError> {
+        Ok(true)
+    }
+    fn check_sequence(&self, _: i64) -> Result<bool, ChainGangError> {
+        Ok(true)
+    }
+    fn tx_version(&self) -> Result<i32, ChainGangError> {
+        Ok(self.version)
+    }
+}
+
+/// A minimal push of `data`
+fn push_data(data: &[u8]) -> Vec<u8> {
+    let mut v = match data.len() {
+        n if n < OP_PUSHDATA1 as usize => vec![n as u8],
+        n if n <= 0xff => vec![OP_PUSHDATA1, n as u8],
+        n => {
+            let mut v = vec![OP_PUSHDATA2];
+            v.extend_from_slice(&(n as u16).to_le_bytes());
+            v
+        }
+    };
+    v.extend_from_slice(data);
+    v
+}
+
+fn run_with_limit(
+    script: &[u8],
+    checker: &mut MemoryLimitChecker,
+    flags: u32,
+) -> Result<(), ChainGangError> {
+    core_eval(script, checker, flags, None, None, None, None, None).map(|_| ())
+}
+
+fn is_memory_error(result: Result<(), ChainGangError>) -> bool {
+    matches!(result, Err(ref e) if e.to_string().contains("Stack memory usage"))
+}
+
+#[test]
+fn stack_memory_counts_length_plus_32() {
+    // One item of 68 bytes uses exactly 100
+    let mut c = MemoryLimitChecker::policy(100);
+    assert!(run_with_limit(&push_data(&[1; 68]), &mut c, NO_FLAGS).is_ok());
+    assert!(is_memory_error(run_with_limit(
+        &push_data(&[1; 69]),
+        &mut c,
+        NO_FLAGS
+    )));
+    // An empty item still costs 32: three fit in 100, four do not
+    assert!(run_with_limit(&[OP_0, OP_0, OP_0], &mut c, NO_FLAGS).is_ok());
+    assert!(is_memory_error(run_with_limit(
+        &[OP_0, OP_0, OP_0, OP_0],
+        &mut c,
+        NO_FLAGS
+    )));
+}
+
+#[test]
+fn stack_memory_counts_both_stacks_together() {
+    // 68 on the alt stack and 32 on the main stack make 100
+    let mut c = MemoryLimitChecker::policy(100);
+    let mut script = push_data(&[1; 36]);
+    script.extend([OP_TOALTSTACK, OP_0]);
+    assert!(run_with_limit(&script, &mut c, NO_FLAGS).is_ok());
+    script.pop();
+    script.push(OP_1);
+    assert!(is_memory_error(run_with_limit(&script, &mut c, NO_FLAGS)));
+    // Moving an item between the stacks changes nothing
+    let mut script = push_data(&[1; 68]);
+    script.extend([OP_TOALTSTACK, OP_FROMALTSTACK, OP_TOALTSTACK]);
+    assert!(run_with_limit(&script, &mut c, NO_FLAGS).is_ok());
+}
+
+#[test]
+fn stack_memory_num2bin_counts_its_result() {
+    // `OP_0 <size> OP_NUM2BIN` leaves one item of `size` bytes: the node pops
+    // the size first, then pads, so the result alone counts
+    let mut c = MemoryLimitChecker::policy(100);
+    assert!(run_with_limit(&[OP_0, OP_PUSH + 1, 68, OP_NUM2BIN], &mut c, NO_FLAGS).is_ok());
+    assert!(is_memory_error(run_with_limit(
+        &[OP_0, OP_PUSH + 1, 69, OP_NUM2BIN],
+        &mut c,
+        NO_FLAGS
+    )));
+}
+
+#[test]
+fn stack_memory_policy_default_stops_a_2gb_num2bin() {
+    // Without a limit this asks for 2 GB in one opcode (#297). The node's
+    // default policy limit, 100 MB, fails it before anything is allocated.
+    let mut script = vec![OP_0];
+    script.extend(push_data(&encode_num(i32::MAX as i64).unwrap()));
+    script.push(OP_NUM2BIN);
+    let mut c = MockChecker::new();
+    let err = eval(&script, &mut c, NO_FLAGS).unwrap_err();
+    assert!(err.to_string().contains("Stack memory usage"), "{err}");
+    // 100 MB less the item's overhead is the largest that fits
+    let fits = DEFAULT_STACK_MEMORY_USAGE_POLICY - STACK_ELEMENT_OVERHEAD;
+    let mut script = vec![OP_1];
+    script.extend(push_data(&encode_num(fits as i64).unwrap()));
+    script.push(OP_NUM2BIN);
+    assert!(eval(&script, &mut c, NO_FLAGS).is_ok());
+    script[0] = OP_1;
+    let over = encode_num(fits as i64 + 1).unwrap();
+    let mut script = vec![OP_1];
+    script.extend(push_data(&over));
+    script.push(OP_NUM2BIN);
+    assert!(eval(&script, &mut c, NO_FLAGS).is_err());
+}
+
+#[test]
+fn stack_memory_policy_default_stops_dup_cat_doubling() {
+    // The issue's other example: OP_1 then OP_DUP OP_CAT doubles the item.
+    // After 26 rounds it is 64 MB; the 27th OP_DUP would make 128 MB.
+    let mut c = MockChecker::new();
+    let rounds = |n: usize| {
+        let mut script = vec![OP_1];
+        for _ in 0..n {
+            script.extend([OP_DUP, OP_CAT]);
+        }
+        script
+    };
+    assert!(eval(&rounds(26), &mut c, NO_FLAGS).is_ok());
+    let err = eval(&rounds(27), &mut c, NO_FLAGS).unwrap_err();
+    assert!(err.to_string().contains("Stack memory usage"), "{err}");
+}
+
+#[test]
+fn stack_memory_limit_follows_the_mode() {
+    let over = push_data(&[1; 69]);
+    // Consensus mode uses the consensus limit, by default none
+    let mut c = MemoryLimitChecker::policy(100);
+    assert!(run_with_limit(&over, &mut c, CONSENSUS_ONLY).is_ok());
+    c.consensus = 100;
+    assert!(is_memory_error(run_with_limit(
+        &over,
+        &mut c,
+        CONSENSUS_ONLY
+    )));
+    // No limit before Genesis, as in the node, whatever the checker says
+    let mut c = MemoryLimitChecker::policy(100);
+    assert!(run_with_limit(&over, &mut c, PREGENESIS_RULES).is_ok());
+    // The policy limit applies to malleable transactions too: the node's
+    // mempool limits every script
+    let mut c = MemoryLimitChecker::policy(100);
+    c.version = 2;
+    assert!(is_memory_error(run_with_limit(&over, &mut c, NO_FLAGS)));
+    // Without a configured limit, the default trait method is the node's
+    let c = crate::script::TransactionlessChecker {};
+    assert_eq!(c.max_stack_memory_usage(false), 100_000_000);
+    assert_eq!(c.max_stack_memory_usage(true), u64::MAX);
+}
+
+#[test]
+fn stack_memory_counts_the_unlocking_scripts_alt_stack_in_the_lock_phase() {
+    // The node keeps one stack object for both scripts, and the alt stack's
+    // items stay in its count after the unlocking script ends. Unlock leaves
+    // 68 bytes on the alt stack and [01] (33) on the main stack: 101.
+    let mut unlock = push_data(&[1; 36]);
+    unlock.extend([OP_TOALTSTACK, OP_1]);
+    let lock = |n: usize| {
+        let mut lock = push_data(&vec![1; n]);
+        lock.push(OP_DROP);
+        lock
+    };
+    let mut c = MemoryLimitChecker::policy(200);
+    c.version = 2;
+    // 101 + 67 + 32 = 200
+    assert!(eval_two_phase(&unlock, &lock(67), &mut c, NO_FLAGS).is_ok());
+    assert!(eval_two_phase(&unlock, &lock(68), &mut c, NO_FLAGS).is_err());
+    assert!(eval_unlock_then_lock(&unlock, &lock(67), &mut c, NO_FLAGS).is_ok());
+    assert!(eval_unlock_then_lock(&unlock, &lock(68), &mut c, NO_FLAGS).is_err());
+    // Without the leftover, 68 fits
+    let mut c2 = MemoryLimitChecker::policy(200);
+    c2.version = 2;
+    assert!(eval_two_phase(&[OP_1], &lock(68), &mut c2, NO_FLAGS).is_ok());
+}
+
+/// One random instruction, with its operands where it needs them
+fn random_instruction(state: &mut u64) -> Vec<u8> {
+    let mut next = || {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    };
+    let r = next();
+    let small = (next() % 6) as u8;
+    match r % 35 {
+        0..=5 => {
+            let len = [0usize, 1, 3, 20, 75, 90][small as usize];
+            push_data(&vec![(next() % 255 + 1) as u8; len])
+        }
+        6 => vec![OP_1 + small],
+        7 => vec![OP_1 + small, OP_PICK],
+        8 => vec![OP_1 + small, OP_ROLL],
+        9 => vec![OP_0, OP_ROLL],
+        10 => vec![OP_1 + small, OP_SPLIT],
+        11 => vec![OP_PUSH + 1, 10 + small * 9, OP_NUM2BIN],
+        12 => vec![OP_DUP],
+        13 => vec![OP_2DUP],
+        14 => vec![OP_3DUP],
+        15 => vec![OP_OVER],
+        16 => vec![OP_2OVER],
+        17 => vec![OP_ROT],
+        18 => vec![OP_2ROT],
+        19 => vec![OP_SWAP],
+        20 => vec![OP_2SWAP],
+        21 => vec![OP_NIP],
+        22 => vec![OP_TUCK],
+        23 => vec![OP_DROP],
+        24 => vec![OP_2DROP],
+        25 => vec![OP_CAT],
+        26 => vec![OP_TOALTSTACK],
+        27 => vec![OP_FROMALTSTACK],
+        28 => vec![OP_SIZE],
+        29 => vec![OP_DEPTH],
+        30 => vec![OP_SHA256],
+        31 => vec![OP_BIN2NUM],
+        32 => vec![OP_IFDUP],
+        33 => vec![OP_INVERT],
+        _ => {
+            // A 0-of-n multisig: it pops n + 3 items, deeper than any other
+            // opcode reaches, and pushes one
+            let mut v = vec![OP_0, OP_0];
+            for _ in 0..small + 4 {
+                v.extend(push_data(&[2; 33]));
+            }
+            v.extend([OP_1 + small + 3, OP_CHECKMULTISIG]);
+            v
+        }
+    }
+}
+
+#[test]
+fn stack_memory_matches_a_full_recount_after_every_opcode() {
+    // Random scripts, stepped one instruction at a time with `break_at` and
+    // no limit, with both stacks counted from scratch at each step. A limit
+    // must then fail the script exactly when some step goes over it.
+    let full_count = |stack: &Stack, alt: &Stack| -> u64 {
+        stack
+            .iter()
+            .chain(alt.iter())
+            .map(|item| item.len() as u64 + STACK_ELEMENT_OVERHEAD)
+            .sum()
+    };
+    let mut state = 0x853c_49e6_748f_ea9b;
+    let mut scripts_checked = 0;
+    let mut longest = 0;
+    for _ in 0..400 {
+        // Build up a script while each new instruction still runs
+        let mut script = Vec::new();
+        for _ in 0..40 {
+            let instruction = random_instruction(&mut state);
+            let mut candidate = script.clone();
+            candidate.extend(&instruction);
+            let mut unlimited = MemoryLimitChecker::policy(u64::MAX);
+            match core_eval(
+                &candidate,
+                &mut unlimited,
+                CONSENSUS_ONLY,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ) {
+                Ok(_) => script = candidate,
+                Err(_) => continue,
+            }
+        }
+        // Usage after every opcode, operand pushes included
+        let mut usages = vec![0];
+        let mut i = 0;
+        while i < script.len() {
+            i = crate::script::next_op(i, &script);
+            let mut unlimited = MemoryLimitChecker::policy(u64::MAX);
+            let (stack, alt, _) = core_eval(
+                &script,
+                &mut unlimited,
+                CONSENSUS_ONLY,
+                None,
+                Some(i),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            usages.push(full_count(&stack, &alt));
+        }
+        longest = longest.max(usages.len());
+        let peak = *usages.iter().max().unwrap();
+        let mut limits = vec![peak, peak.saturating_sub(1)];
+        limits.extend(usages.iter().copied());
+        limits.extend(usages.iter().map(|u| u.saturating_sub(1)));
+        for limit in limits {
+            let mut c = MemoryLimitChecker::policy(u64::MAX);
+            c.consensus = limit;
+            let result = core_eval(
+                &script,
+                &mut c,
+                CONSENSUS_ONLY,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .map(|_| ());
+            if peak <= limit {
+                assert!(
+                    result.is_ok(),
+                    "limit {limit}, peak {peak}, {}",
+                    hex::encode(&script)
+                );
+            } else {
+                assert!(
+                    is_memory_error(result),
+                    "limit {limit}, peak {peak}, {}",
+                    hex::encode(&script)
+                );
+            }
+        }
+        scripts_checked += 1;
+    }
+    assert_eq!(scripts_checked, 400);
+    assert!(longest > 20, "scripts too short: {longest}");
+}

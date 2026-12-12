@@ -126,6 +126,26 @@ pub trait Checker {
         None
     }
 
+    /// Most memory the main and alt stacks may use together after Genesis, in
+    /// bytes, counted as the node's `LimitedStack` counts it: each item's
+    /// length plus [`STACK_ELEMENT_OVERHEAD`]. `consensus` is true under
+    /// [`CONSENSUS_ONLY`]. `u64::MAX` means no limit.
+    ///
+    /// The default is the node's: [`DEFAULT_STACK_MEMORY_USAGE_POLICY`]
+    /// (100 MB) in policy mode, and no limit in consensus mode. Before Genesis
+    /// there is no limit, whatever this returns.
+    ///
+    /// [`STACK_ELEMENT_OVERHEAD`]: crate::script::STACK_ELEMENT_OVERHEAD
+    /// [`CONSENSUS_ONLY`]: crate::script::CONSENSUS_ONLY
+    /// [`DEFAULT_STACK_MEMORY_USAGE_POLICY`]: crate::script::DEFAULT_STACK_MEMORY_USAGE_POLICY
+    fn max_stack_memory_usage(&self, consensus: bool) -> u64 {
+        if consensus {
+            crate::script::DEFAULT_STACK_MEMORY_USAGE_CONSENSUS
+        } else {
+            crate::script::DEFAULT_STACK_MEMORY_USAGE_POLICY
+        }
+    }
+
     /// Checks that a signature and public key validate within a script
     ///
     /// `script` is the script code the interpreter built for this check: from
@@ -473,6 +493,8 @@ pub(crate) struct ContextualTransactionChecker<'a> {
     pub active: bool,
     pub post_chronicle_utxo: bool,
     pub number_policy_limit: Option<usize>,
+    pub stack_memory_policy_limit: Option<u64>,
+    pub stack_memory_consensus_limit: Option<u64>,
 }
 impl Checker for ContextualTransactionChecker<'_> {
     fn chronicle_active(&self) -> bool {
@@ -483,6 +505,14 @@ impl Checker for ContextualTransactionChecker<'_> {
     }
     fn script_num_policy_limit(&self) -> Option<usize> {
         self.number_policy_limit
+    }
+    fn max_stack_memory_usage(&self, consensus: bool) -> u64 {
+        let configured = if consensus {
+            self.stack_memory_consensus_limit
+        } else {
+            self.stack_memory_policy_limit
+        };
+        configured.unwrap_or_else(|| self.inner.max_stack_memory_usage(consensus))
     }
     fn tx_version(&self) -> Result<i32, ChainGangError> {
         Ok(self.inner.tx.version as i32)

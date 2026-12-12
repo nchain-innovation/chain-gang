@@ -385,7 +385,11 @@ impl PyTx {
     /// ``discourage_upgradable_nops`` selects that policy independently. ``None``
     /// follows the node: upgradable NOPs are rejected in policy mode and allowed
     /// with ``consensus_only``.
-    #[pyo3(signature = (utxos, block_height, activation_height, utxo_heights, consensus_only=false, script_num_policy_limit=None, pregenesis_outpoints=None, discourage_upgradable_nops=None))]
+    /// ``stack_memory_policy_limit`` and ``stack_memory_consensus_limit`` set the
+    /// limit on the memory a script's stacks use, in bytes, as the node counts
+    /// it. ``None`` keeps the node's defaults: 100 MB in policy mode, no limit
+    /// with ``consensus_only``.
+    #[pyo3(signature = (utxos, block_height, activation_height, utxo_heights, consensus_only=false, script_num_policy_limit=None, pregenesis_outpoints=None, discourage_upgradable_nops=None, stack_memory_policy_limit=None, stack_memory_consensus_limit=None))]
     #[allow(clippy::too_many_arguments)]
     fn validate_with_chronicle_context(
         &self,
@@ -397,6 +401,8 @@ impl PyTx {
         script_num_policy_limit: Option<usize>,
         pregenesis_outpoints: Option<Vec<(String, u32)>>,
         discourage_upgradable_nops: Option<bool>,
+        stack_memory_policy_limit: Option<u64>,
+        stack_memory_consensus_limit: Option<u64>,
     ) -> PyResult<()> {
         let tx = self.as_tx()?;
         let processed = build_processed_utxos(&tx, &utxos)?;
@@ -427,7 +433,8 @@ impl PyTx {
             activation_height,
             &heights,
             script_num_policy_limit,
-        );
+        )
+        .with_stack_memory_limits(stack_memory_policy_limit, stack_memory_consensus_limit);
         match discourage_upgradable_nops {
             Some(discourage) => tx.validate_with_chronicle_context_and_nop_policy(
                 true,
