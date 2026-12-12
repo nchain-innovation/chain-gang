@@ -129,6 +129,22 @@ impl Block {
         self.validate_contextual(height, network, utxos, pregenesis_outputs, Some(context))
     }
 
+    /// Checks everything [`Block::validate`] checks except the proof of work
+    ///
+    /// For a block that is not mined yet, such as a template a miner builds:
+    /// the node validates its own templates the same way (`CreateNewBlock`
+    /// calls `TestBlockValidity` with the proof-of-work check off). A block
+    /// received from a peer should go through [`Block::validate`].
+    pub fn validate_unmined(
+        &self,
+        height: i32,
+        network: Network,
+        utxos: &LinkedHashMap<OutPoint, TxOut>,
+        pregenesis_outputs: &HashSet<OutPoint>,
+    ) -> Result<(), ChainGangError> {
+        self.validate_body(height, network, utxos, pregenesis_outputs, None)
+    }
+
     fn validate_contextual(
         &self,
         height: i32,
@@ -155,7 +171,7 @@ impl Block {
         }
 
         let hashes: Vec<Hash256> = self.txns.iter().map(|tx| tx.hash()).collect();
-        let (root, mutated) = merkle_root_and_mutation(hashes.clone());
+        let (root, mutated) = merkle_root_and_mutation(&hashes);
         if root != self.header.merkle_root {
             return Err(bad("Bad merkle root"));
         }
@@ -216,17 +232,33 @@ impl Block {
             )));
         }
 
-        // The other transactions: not coinbases, within the size limit, and
-        // spending each outpoint once, never from this block's coinbase or
-        // from a transaction later in the block.
-        let position: HashMap<&Hash256, usize> =
-            hashes.iter().enumerate().map(|(i, h)| (h, i)).collect();
-        let mut spent = HashSet::new();
-        for (i, txn) in self.txns.iter().enumerate().skip(1) {
+        // The other transactions on their own, as the node's
+        // CheckRegularTransaction in CheckBlock: not coinbases, within the
+        // size limit, and no outpoint twice in one transaction.
+        for txn in self.txns.iter().skip(1) {
             if txn.coinbase() {
                 return Err(bad("A coinbase that is not first (bad-tx-coinbase)"));
             }
             check_size(txn)?;
+            let mut own = HashSet::with_capacity(txn.inputs.len());
+            if !txn
+                .inputs
+                .iter()
+                .all(|input| own.insert(&input.prev_output))
+            {
+                return Err(bad(
+                    "Input spent twice in one transaction (bad-txns-inputs-duplicate)",
+                ));
+            }
+        }
+
+        // Spends within the block, as ConnectBlock finds them: each outpoint
+        // once, never from this block's coinbase or from a transaction later
+        // in the block.
+        let position: HashMap<&Hash256, usize> =
+            hashes.iter().enumerate().map(|(i, h)| (h, i)).collect();
+        let mut spent = HashSet::new();
+        for (i, txn) in self.txns.iter().enumerate().skip(1) {
             for input in txn.inputs.iter() {
                 let prev = &input.prev_output;
                 if prev.hash == hashes[0] {
@@ -295,8 +327,12 @@ impl Block {
     }
 
     /// Calculates the merkle root from the transactions
+    ///
+    /// A block with no transactions has the zero hash as its root, as in the
+    /// node's `BlockMerkleRoot`.
     pub fn merkle_root(&self) -> Hash256 {
-        merkle_root_and_mutation(self.txns.iter().map(|tx| tx.hash()).collect()).0
+        let hashes: Vec<Hash256> = self.txns.iter().map(|tx| tx.hash()).collect();
+        merkle_root_and_mutation(&hashes).0
     }
 }
 
@@ -324,33 +360,42 @@ fn coinbase_value_out(coinbase: &Tx) -> Result<i128, ChainGangError> {
     Ok(total)
 }
 
-/// The merkle root of `hashes`, and whether two identical hashes were paired
+/// The merkle root of `leaves`, and whether two identical hashes were paired
 /// at any level, as the node's `BlockMerkleRoot` reports `mutated`. An odd
 /// hash paired with itself is the tree's normal rule and is not a mutation.
-fn merkle_root_and_mutation(mut row: Vec<Hash256>) -> (Hash256, bool) {
-    if row.is_empty() {
-        return (Hash256::default(), false);
+/// No leaves give the zero hash.
+fn merkle_root_and_mutation(leaves: &[Hash256]) -> (Hash256, bool) {
+    fn next_level(row: &[Hash256], mutated: &mut bool) -> Vec<Hash256> {
+        row.chunks(2)
+            .map(|pair| {
+                let (h1, h2) = match pair {
+                    [h1, h2] => {
+                        *mutated |= h1 == h2;
+                        (h1, h2)
+                    }
+                    [h1] => (h1, h1),
+                    _ => unreachable!("chunks(2) yields one or two hashes"),
+                };
+                let mut h = [0u8; 64];
+                h[..32].copy_from_slice(&h1.0);
+                h[32..].copy_from_slice(&h2.0);
+                sha256d(&h)
+            })
+            .collect()
     }
+
     let mut mutated = false;
-    while row.len() > 1 {
-        let mut next = Vec::with_capacity(row.len().div_ceil(2));
-        for pair in row.chunks(2) {
-            let (h1, h2) = match pair {
-                [h1, h2] => {
-                    mutated |= h1 == h2;
-                    (h1, h2)
-                }
-                [h1] => (h1, h1),
-                _ => unreachable!("chunks(2) yields one or two hashes"),
-            };
-            let mut h = Vec::with_capacity(64);
-            h.extend_from_slice(&h1.0);
-            h.extend_from_slice(&h2.0);
-            next.push(sha256d(&h));
+    match leaves {
+        [] => (Hash256::default(), false),
+        [root] => (*root, false),
+        _ => {
+            let mut row = next_level(leaves, &mut mutated);
+            while row.len() > 1 {
+                row = next_level(&row, &mut mutated);
+            }
+            (row[0], mutated)
         }
-        row = next;
     }
-    (row[0], mutated)
 }
 
 impl Serializable<Block> for Block {
@@ -508,27 +553,25 @@ mod tests {
         let block = block_containing(spend);
 
         // A test cannot mine a header at mainnet difficulty, so this checks
-        // everything but the proof of work.
+        // everything but the proof of work, as a miner checks a template.
         assert!(
             block
-                .validate_body(
+                .validate_unmined(
                     CHRONICLE_ACTIVATION_MAINNET as i32,
                     Network::BSV_Mainnet,
                     &utxos,
-                    &HashSet::new(),
-                    None
+                    &HashSet::new()
                 )
                 .is_ok(),
             "Chronicle rules should apply at the activation height"
         );
         assert!(
             block
-                .validate_body(
+                .validate_unmined(
                     CHRONICLE_ACTIVATION_MAINNET as i32 - 1,
                     Network::BSV_Mainnet,
                     &utxos,
-                    &HashSet::new(),
-                    None
+                    &HashSet::new()
                 )
                 .is_err(),
             "the block below activation used to pass, because the height never \
@@ -702,21 +745,20 @@ mod tests {
         let height = 100_000;
         let at_limit = block_containing(sized(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS));
         at_limit
-            .validate_body(height, Network::BSV_Mainnet, &utxos, &none, None)
+            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
             .unwrap();
         let over = block_containing(sized(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS + 1));
         let err = over
-            .validate_body(height, Network::BSV_Mainnet, &utxos, &none, None)
+            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
             .unwrap_err()
             .to_string();
         assert!(err.contains("bad-txns-oversize"), "{err}");
         // From Genesis the same transaction is fine.
-        over.validate_body(
+        over.validate_unmined(
             crate::util::GENESIS_UPGRADE_HEIGHT_MAINNET,
             Network::BSV_Mainnet,
             &utxos,
             &none,
-            None,
         )
         .unwrap();
     }
@@ -739,12 +781,11 @@ mod tests {
         rich.txns[0].outputs[0].satoshis += 1;
         rich.header.merkle_root = rich.merkle_root();
         let err = rich
-            .validate_body(
+            .validate_unmined(
                 1,
                 Network::BSV_Mainnet,
                 &LinkedHashMap::new(),
                 &HashSet::new(),
-                None,
             )
             .unwrap_err()
             .to_string();

@@ -360,3 +360,62 @@ fn a_large_transaction_is_allowed_after_genesis() {
     big.outputs[0].lock_script = Script(vec![OP_1; 2_000_000]);
     check(&blk(vec![coinbase(0), big]), &utxos).unwrap();
 }
+
+#[test]
+fn an_unmined_block_passes_validate_unmined_but_not_validate() {
+    let mut utxos = Utxos::new();
+    let a = spend(1, &mut utxos);
+    let mut template = blk(vec![coinbase(0), a.clone()]);
+    while template.header.check_proof_of_work(NET).is_ok() {
+        template.header.nonce += 1;
+    }
+    assert_rejects(&template, &utxos, "high-hash");
+    template
+        .validate_unmined(HEIGHT, NET, &utxos, &HashSet::new())
+        .unwrap();
+    // Everything else is still checked.
+    let mut greedy = blk(vec![coinbase(1_000_000_000_000), a]);
+    greedy.header.nonce = template.header.nonce;
+    let err = greedy
+        .validate_unmined(HEIGHT, NET, &utxos, &HashSet::new())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bad-cb-amount"), "{err}");
+}
+
+#[test]
+fn an_input_twice_in_one_transaction_is_a_duplicate_not_a_double_spend() {
+    let mut utxos = Utxos::new();
+    let mut a = spend(1, &mut utxos);
+    a.inputs.push(a.inputs[0].clone());
+    assert_rejects(
+        &blk(vec![coinbase(0), a.clone()]),
+        &utxos,
+        "bad-txns-inputs-duplicate",
+    );
+    // The node checks each transaction on its own (CheckBlock) before the
+    // spends between them (ConnectBlock), so the duplicate is reported even
+    // when an earlier transaction spends a later one.
+    let parent = spend(2, &mut utxos);
+    let child = spend_outpoint(
+        OutPoint {
+            hash: parent.hash(),
+            index: 0,
+        },
+        800,
+    );
+    assert_rejects(
+        &blk(vec![coinbase(0), child, parent, a]),
+        &utxos,
+        "bad-txns-inputs-duplicate",
+    );
+}
+
+#[test]
+fn an_empty_block_has_the_zero_merkle_root() {
+    let b = Block {
+        header: BlockHeader::default(),
+        txns: vec![],
+    };
+    assert_eq!(b.merkle_root(), Hash256([0; 32]));
+}
