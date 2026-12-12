@@ -182,7 +182,8 @@ impl Wallet {
             ));
         }
         let network = key.network()?;
-        let private_key = SigningKey::from_slice(&key.private_key()?)?;
+        let private_key_bytes = zeroize::Zeroizing::new(key.private_key()?);
+        let private_key = SigningKey::from_slice(&*private_key_bytes)?;
         let public_key = *private_key.verifying_key();
         Ok(Wallet {
             private_key,

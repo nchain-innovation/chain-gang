@@ -8,6 +8,7 @@ use crate::wallet::extended_key::{
 };
 use crate::wallet::mnemonic::mnemonic_to_seed_validated;
 use crate::wallet::wallet::Wallet;
+use zeroize::Zeroizing;
 
 /// BSV mainnet coin type per SLIP-44.
 pub const BSV_COIN_TYPE: u32 = 236;
@@ -26,7 +27,9 @@ pub fn bip44_path(coin_type: u32, account: u32, external: bool, index: u32) -> S
 }
 
 /// HD wallet rooted at a BIP-32 master extended **private** key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The master key is wiped when the wallet is dropped (see [`ExtendedKey`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HdWallet {
     master: ExtendedKey,
 }
@@ -58,13 +61,13 @@ impl HdWallet {
         passphrase: &str,
         word_list: &[String],
     ) -> Result<Self, ChainGangError> {
-        let seed = mnemonic_to_seed_validated(mnemonic, passphrase, word_list)?;
-        Self::from_seed(network, &seed)
+        let seed = Zeroizing::new(mnemonic_to_seed_validated(mnemonic, passphrase, word_list)?);
+        Self::from_seed(network, &*seed)
     }
 
     /// Master extended private key (`m`).
     pub fn master(&self) -> ExtendedKey {
-        self.master
+        self.master.clone()
     }
 
     /// Network encoded in the master extended key.
@@ -151,17 +154,31 @@ mod tests {
     }
 
     #[test]
+    fn hd_wallet_is_wiped_when_dropped() {
+        let hd = HdWallet::from_seed(Network::BSV_Mainnet, &test_seed()).unwrap();
+        assert_ne!(hd.master.0, [0; 78]);
+        let mut hd = std::mem::ManuallyDrop::new(hd);
+        // SAFETY: after the drop only the master key's bytes are read, through
+        // the ManuallyDrop that still owns them; nothing is freed
+        unsafe { std::mem::ManuallyDrop::drop(&mut hd) };
+        assert_eq!(hd.master.0, [0; 78]);
+    }
+
+    #[test]
     fn from_master_validates_the_key() {
         let master = HdWallet::from_seed(Network::BSV_Mainnet, &test_seed())
             .unwrap()
             .master();
-        assert_eq!(HdWallet::from_master(master).unwrap().master(), master);
+        assert_eq!(
+            HdWallet::from_master(master.clone()).unwrap().master(),
+            master
+        );
         // Depth 0 with a parent fingerprint
-        let mut k = master;
+        let mut k = master.clone();
         k.0[5] = 1;
         assert!(HdWallet::from_master(k).is_err());
         // Private key 0
-        let mut k = master;
+        let mut k = master.clone();
         k.0[46..].fill(0);
         assert!(HdWallet::from_master(k).is_err());
         // A child key is accepted

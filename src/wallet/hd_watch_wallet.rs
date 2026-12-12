@@ -21,7 +21,7 @@ pub fn watch_bip44_path(external: bool, index: u32) -> String {
 }
 
 /// Watch-only HD wallet rooted at an extended **public** key (typically account-level `xpub`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HdWatchWallet {
     master: ExtendedKey,
 }
@@ -47,7 +47,7 @@ impl HdWatchWallet {
 
     /// Returns the master extended public key backing this wallet.
     pub fn master(&self) -> ExtendedKey {
-        self.master
+        self.master.clone()
     }
 
     /// Returns the network of the master extended public key.
@@ -148,13 +148,13 @@ mod tests {
             .unwrap()
             .extended_public_key()
             .unwrap();
-        assert!(HdWatchWallet::from_master(account_xpub).is_ok());
+        assert!(HdWatchWallet::from_master(account_xpub.clone()).is_ok());
         // x = 0 is not on the curve
-        let mut k = account_xpub;
+        let mut k = account_xpub.clone();
         k.0[46..].fill(0);
         assert!(HdWatchWallet::from_master(k).is_err());
         // Key prefix 0x04
-        let mut k = account_xpub;
+        let mut k = account_xpub.clone();
         k.0[45] = 0x04;
         assert!(HdWatchWallet::from_master(k).is_err());
         // Depth 0 with a non-zero index
