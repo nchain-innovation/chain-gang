@@ -46,23 +46,30 @@ impl BlockHeader {
     /// Checks the header as the node's `CheckBlockHeader` and the timestamp
     /// part of `ContextualCheckBlockHeader`
     ///
+    /// In the node's order:
     /// - The proof of work: [`BlockHeader::check_proof_of_work`] for
-    ///   `network`, on the header's own hash.
+    ///   `network`, on the header's own hash (`high-hash`).
     /// - The timestamp must be later than the median time past: the median
     ///   timestamp of the last 11 of `prev_headers` (fewer if fewer are
     ///   given), which should be in chain order and end with this header's
-    ///   parent (`time-too-old`).
+    ///   parent (`time-too-old`). With no `prev_headers` there is no median
+    ///   and the timestamp is not checked, which is right only for a genesis
+    ///   header.
     ///
     /// Not checked, because they need more than these arguments: that `bits`
     /// is the target the chain requires (`bad-diffbits`, which needs the
     /// difficulty adjustment rules), that the timestamp is no more than two
-    /// hours ahead of network time (`time-too-new`), and that `prev_hash`
-    /// links to `prev_headers`.
+    /// hours ahead of network time (`time-too-new`), that the version is at
+    /// least 2, 3 or 4 from the BIP34, BIP66 and BIP65 heights
+    /// (`bad-version`, which needs the height), that the header is not on a
+    /// fork older than the last checkpoint, and that `prev_hash` links to
+    /// `prev_headers`.
     pub fn validate(
         &self,
         network: Network,
         prev_headers: &[BlockHeader],
     ) -> Result<(), ChainGangError> {
+        self.check_proof_of_work(network)?;
         if let Some(median) = median_time_past(prev_headers) {
             if self.timestamp <= median {
                 return Err(ChainGangError::BadData(format!(
@@ -71,7 +78,7 @@ impl BlockHeader {
                 )));
             }
         }
-        self.check_proof_of_work(network)
+        Ok(())
     }
 
     /// Checks the header's proof of work, as the node's `CheckProofOfWork`

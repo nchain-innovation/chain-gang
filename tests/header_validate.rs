@@ -129,3 +129,20 @@ fn the_target_may_not_be_easier_than_the_networks_limit() {
         );
     }
 }
+
+#[test]
+fn proof_of_work_is_checked_before_the_timestamp() {
+    // A header failing both is reported as the node reports it: high-hash,
+    // from CheckBlockHeader, which runs before ContextualCheckBlockHeader.
+    let mut h = regtest_header(900);
+    h.bits = 0x03000001;
+    let e = err(&h, Network::BSV_Regtest, &history(11));
+    assert!(e.contains("high-hash"), "{e}");
+}
+
+#[test]
+fn with_no_previous_headers_the_timestamp_is_not_checked() {
+    regtest_header(0)
+        .validate(Network::BSV_Regtest, &[])
+        .unwrap();
+}
