@@ -556,7 +556,11 @@ impl PartialEq for ExtendedKey {
 
 impl Eq for ExtendedKey {}
 
-/// Derives a key using the BIP-32 and BIP-44 shortened key notation
+/// Derives a key using the BIP-32 and BIP-44 shortened key notation.
+///
+/// A path starting with `m` derives private keys and needs an extended private
+/// key. A path starting with `M` derives public keys from either kind: on an
+/// extended private key, `M` alone returns its extended public key.
 pub fn derive_extended_key(
     master: &ExtendedKey,
     path: &str,

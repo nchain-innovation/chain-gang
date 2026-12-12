@@ -11,11 +11,13 @@ Python class reference: [Python-API.md](Python-API.md#hdwallet). Rust API: `chai
 | Seed | 64-byte output of BIP-39 PBKDF2 (or any ≥16-byte seed for BIP-32 master) |
 | `xprv` / `xpub` | Base58 extended private / public keys |
 | Path `m/...` | Private derivation from master `xprv` (hardened steps allowed) |
-| Path `M/...` | Public derivation from `xpub` (no hardened children) |
+| Path `M/...` | Public derivation from an `xpub`, or from an `xprv`'s public key (no hardened children). `M` alone on an `xprv` gives its `xpub` |
 | `HdWallet` | Full wallet — derive signing keys and addresses |
 | `HdWatchWallet` | Watch-only from account-level `xpub` — addresses only |
 
 Invalid BIP-32 child indices are skipped automatically (next index is tried per the spec).
+
+Decoding an `xprv`/`xpub`, and building an `HdWallet` or `HdWatchWallet` from an extended key, checks the key as BIP-32 requires: a known version, a private key in `[1, n-1]` with a `0x00` prefix, a public key on the curve, and a zero parent fingerprint and index at depth 0. Invalid keys are rejected.
 
 ## Rust
 
