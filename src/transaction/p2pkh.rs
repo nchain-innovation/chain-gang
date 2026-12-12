@@ -33,11 +33,26 @@ pub fn check_lock_script(lock_script: &[u8]) -> bool {
         && lock_script[24] == OP_CHECKSIG
 }
 
+/// Shortest signature push, sighash byte included, that the node's
+/// `IsValidSignatureEncoding` accepts.
+const MIN_SIG_PUSH: u8 = 9;
+
+/// Longest signature push, sighash byte included, that the node's
+/// `IsValidSignatureEncoding` accepts.
+const MAX_SIG_PUSH: u8 = 73;
+
 /// Returns whether the unlock_script is p2pkh
+///
+/// That is, a direct push of 9 to 73 bytes for the signature, the lengths the
+/// node accepts for a DER signature and its sighash byte, then a direct push
+/// of a 33 or 65-byte public key, and nothing else. The bytes are not parsed:
+/// this checks the script's shape, not that the signature is well formed. It
+/// used to require a 71 to 73-byte signature, which rejected the roughly one
+/// valid signature in 150 to 200 whose `r` or `s` has a leading zero byte
+/// (#281).
 pub fn check_unlock_script(unlock_script: &[u8]) -> bool {
     if unlock_script.is_empty()
-        || unlock_script[0] < OP_PUSH + 71
-        || unlock_script[0] > OP_PUSH + 73
+        || !(OP_PUSH + MIN_SIG_PUSH..=OP_PUSH + MAX_SIG_PUSH).contains(&unlock_script[0])
     {
         return false;
     }
@@ -122,6 +137,15 @@ mod tests {
         sig73pkh65.append_data(&[0; 73]);
         sig73pkh65.append_data(&[0; 65]);
         assert!(check_unlock_script(&sig73pkh65.0));
+
+        // The node's DER length range, sighash byte included.
+        for (sig_len, expected) in [(8, false), (9, true), (70, true), (73, true), (74, false)] {
+            let mut script = Script::new();
+            script.append_data(&vec![0x30; sig_len]);
+            script.append_data(&[2; 33]);
+            assert_eq!(check_unlock_script(&script.0), expected, "{sig_len}");
+            assert_eq!(extract_pubkey(&script.0).is_ok(), expected, "{sig_len}");
+        }
 
         let mut sig72pkh30 = Script::new();
         sig72pkh30.append_data(&[0; 72]);
