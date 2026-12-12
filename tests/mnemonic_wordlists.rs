@@ -27,7 +27,7 @@ fn assert_every_word_decodes_to_its_index(name: &str, list: &[String]) {
         let mut entropy = [0u8; 16];
         entropy[0] = (index >> 3) as u8;
         entropy[1] = ((index & 7) as u8) << 5;
-        let words = mnemonic_encode(&entropy, list);
+        let words = mnemonic_encode(&entropy, list).unwrap();
         assert_eq!(&words[0], word, "{name}: encode put the wrong word first");
         let decoded = mnemonic_decode(&words, list)
             .unwrap_or_else(|e| panic!("{name}: word {index} ({word:?}) failed: {e:?}"));
@@ -60,7 +60,7 @@ fn generated_mnemonics_round_trip_in_every_language() {
                         (x >> 24) as u8
                     })
                     .collect();
-                let words = mnemonic_encode(&entropy, &list);
+                let words = mnemonic_encode(&entropy, &list).unwrap();
                 let decoded = mnemonic_decode(&words, &list)
                     .unwrap_or_else(|e| panic!("{name}, {len} bytes: {e:?}"));
                 assert_eq!(decoded, entropy, "{name}, {len} bytes");
@@ -73,7 +73,7 @@ fn generated_mnemonics_round_trip_in_every_language() {
 fn a_word_from_another_list_is_still_rejected() {
     let english = load_wordlist(Wordlist::English);
     let spanish = load_wordlist(Wordlist::Spanish);
-    let mut words = mnemonic_encode(&[0u8; 16], &english);
+    let mut words = mnemonic_encode(&[0u8; 16], &english).unwrap();
     // "ábaco" is Spanish word 0 and not an English word
     words[0] = spanish[0].clone();
     // The lookup must reject it. A lookup that mapped it to some other index

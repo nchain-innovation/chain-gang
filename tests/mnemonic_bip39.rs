@@ -14,7 +14,7 @@
 use chain_gang::util::ChainGangError;
 use chain_gang::wallet::{
     load_wordlist, mnemonic_decode, mnemonic_encode, mnemonic_parse, mnemonic_to_seed,
-    mnemonic_to_seed_validated, Wordlist,
+    mnemonic_to_seed_validated, Wordlist, BIP39_ENTROPY_LENGTHS, BIP39_WORD_COUNTS,
 };
 
 const ABANDON_12: &str =
@@ -115,7 +115,7 @@ fn only_bip39_word_counts_are_accepted() {
     // Every BIP-39 length round-trips
     for bytes in [16usize, 20, 24, 28, 32] {
         let entropy = vec![0x5au8; bytes];
-        let words = mnemonic_encode(&entropy, &list);
+        let words = mnemonic_encode(&entropy, &list).unwrap();
         assert_eq!(words.len(), bytes * 3 / 4);
         assert_eq!(mnemonic_decode(&words, &list).unwrap(), entropy);
     }
@@ -136,4 +136,30 @@ fn whitespace_does_not_change_the_validated_seed() {
         let seed = mnemonic_to_seed_validated(&variant, "", &list).unwrap();
         assert_eq!(seed, single, "{variant:?}");
     }
+}
+
+#[test]
+fn encode_rejects_entropy_that_would_not_decode_back() {
+    let list = load_wordlist(Wordlist::English);
+    // 15 bytes used to give 12 words that decode as 16 bytes plus a 4-bit
+    // checksum; when the checksum happened to match, decoding returned data
+    // that was not what had been encoded.
+    for bytes in [0usize, 1, 4, 8, 12, 15, 17, 31, 33, 64] {
+        let msg = bad_argument(mnemonic_encode(&vec![7u8; bytes], &list));
+        assert!(msg.contains("16, 20, 24, 28 or 32"), "{bytes} bytes: {msg}");
+    }
+    // Every allowed length gives the matching word count and decodes back
+    for (bytes, count) in BIP39_ENTROPY_LENGTHS.into_iter().zip(BIP39_WORD_COUNTS) {
+        let entropy = vec![7u8; bytes];
+        let words = mnemonic_encode(&entropy, &list).unwrap();
+        assert_eq!(words.len(), count);
+        assert_eq!(mnemonic_decode(&words, &list).unwrap(), entropy);
+    }
+}
+
+#[test]
+fn encode_rejects_a_word_list_that_is_not_2048_words() {
+    let list = load_wordlist(Wordlist::English);
+    let msg = bad_argument(mnemonic_encode(&[0u8; 16], &list[..1024]));
+    assert!(msg.contains("2048"), "{msg}");
 }
