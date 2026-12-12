@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 pub struct Streamack {
     /// ID to use to identify this new association
     pub association_id: Vec<u8>,
-    /// Enumeration to identify the type of this new stream (1 - 4)
+    /// Enumeration to identify the type of this new stream (1 - 5)
     pub stream_type: u8,
 }
 
@@ -112,5 +112,20 @@ mod tests {
             ..m.clone()
         };
         assert!(m3.validate().is_err());
+    }
+
+    /// DATA4, stream type 5, is a stream type the node accepts (#282).
+    #[test]
+    fn data4_is_a_supported_stream_type() {
+        let m = Streamack {
+            association_id: vec![0; 17],
+            stream_type: 5,
+        };
+        assert!(m.validate().is_ok());
+        let m = Streamack {
+            stream_type: 6,
+            ..m
+        };
+        assert!(m.validate().is_err());
     }
 }
