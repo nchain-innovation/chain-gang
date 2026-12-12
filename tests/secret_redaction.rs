@@ -5,7 +5,10 @@
 
 use chain_gang::network::Network;
 use chain_gang::wallet::base58_checksum::{decode_base58_checksum, encode_base58_checksum};
-use chain_gang::wallet::{master_extended_key_from_seed, ExtendedKey, HdWallet, Wallet};
+use chain_gang::wallet::{
+    load_wordlist, master_extended_key_from_seed, mnemonic_decode, mnemonic_parse, ExtendedKey,
+    HdWallet, Wallet, Wordlist,
+};
 
 /// BIP-32 test vector 1's seed.
 const SEED: &str = "000102030405060708090a0b0c0d0e0f";
@@ -100,4 +103,46 @@ fn extended_key_decode_errors_do_not_echo_the_input() {
     bad_char.replace_range(40..41, "0");
     let err = ExtendedKey::decode(&bad_char).unwrap_err().to_string();
     assert_no_secret(&err, &encoded, "ExtendedKey::decode error");
+}
+
+#[test]
+fn base58_errors_do_not_quote_the_invalid_character() {
+    // bs58's own error names the character it rejected. In a WIF or xprv
+    // that is usually a mistyped key character, so it must not be echoed.
+    // 'O' is not in the Base58 alphabet and does not occur in the messages.
+    let (wif, _) = wif();
+    let mut bad_wif = wif.clone();
+    bad_wif.replace_range(20..21, "O");
+    let encoded = master().encode();
+    let mut bad_xprv = encoded.clone();
+    bad_xprv.replace_range(40..41, "O");
+
+    for err in [
+        decode_base58_checksum(&bad_wif).unwrap_err().to_string(),
+        Wallet::from_wif(&bad_wif).unwrap_err().to_string(),
+        ExtendedKey::decode(&bad_xprv).unwrap_err().to_string(),
+    ] {
+        assert!(!err.contains('O'), "error quotes the bad character: {err}");
+    }
+}
+
+#[test]
+fn mnemonic_errors_do_not_echo_the_word() {
+    let word_list = load_wordlist(Wordlist::English);
+    // BIP-39's all-"abandon" vector, with word 3 misspelt.
+    let mut words = vec!["abandon"; 11];
+    words.push("about");
+    words[2] = "abandn";
+    let mnemonic = words.join(" ");
+
+    let err = mnemonic_decode(&mnemonic_parse(&mnemonic), &word_list)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("abandn"), "error echoes the word: {err}");
+    assert!(err.contains('3'), "error should give the position: {err}");
+
+    let err = HdWallet::from_mnemonic(Network::BSV_Mainnet, &mnemonic, "", &word_list)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("abandn"), "error echoes the word: {err}");
 }
