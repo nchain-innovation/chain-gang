@@ -281,6 +281,21 @@ impl Tx {
             }
         }
 
+        // Each outpoint may be spent once. Otherwise its value is counted once
+        // per input below, and two inputs spending the same output can fund
+        // twice its value. The node rejects this in CheckTransaction as
+        // bad-txns-inputs-duplicate, in consensus and policy alike (#273).
+        let mut spent = HashSet::with_capacity(self.inputs.len());
+        for tx_in in self.inputs.iter() {
+            if !spent.insert(&tx_in.prev_output) {
+                return Err(ChainGangError::BadData(format!(
+                    "Duplicate input (bad-txns-inputs-duplicate): {}:{}",
+                    tx_in.prev_output.hash.encode(),
+                    tx_in.prev_output.index
+                )));
+            }
+        }
+
         // Check that all inputs are in the utxo set and are in legal money range
         let mut total_in = 0;
         for tx_in in self.inputs.iter() {
