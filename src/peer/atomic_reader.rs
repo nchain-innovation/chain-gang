@@ -1,110 +1,103 @@
 use std::io;
 use std::io::Read;
 
-use crate::messages::Message;
-use crate::util::ChainGangError;
+use crate::messages::{Message, MessageHeader, MAX_PAYLOAD_SIZE};
+use crate::util::{ChainGangError, Serializable};
 
-/// Largest slice handed to a single socket `read`: POSIX `read` takes at most
-/// `INT_MAX` bytes.
-const MAX_BUFFER_SIZE_USIZE: usize = 2147483647;
+/// Most bytes asked of the socket in one read.
+const SCRATCH_LEN: usize = 64 * 1024;
 
-/// Makes reading a P2P message all-or-nothing.
+/// Reads P2P messages all-or-nothing, keeping a message's bytes across
+/// timeouts.
 ///
-/// Every byte read since the last [`commit`](Self::commit) is kept. If a read
-/// times out part-way through a message, [`rewind`](Self::rewind) replays
-/// those bytes, so the message is parsed again from its first byte and
-/// nothing already taken from the socket is lost.
-///
-/// Reads themselves behave like the inner reader's: a short read returns the
-/// bytes that arrived. Callers such as `read_to_end` make many reads per
-/// field, and an error from any of them must not cost the bytes the earlier
-/// ones returned (#272). The journal holds only the current message, and it
-/// grows with the bytes that arrive, not with a declared length (#164).
+/// Bytes are appended to one buffer as they arrive. A timeout leaves them
+/// there, and the next [`read_message`] carries on where it stopped, so
+/// nothing already taken from the socket is lost (#272). Once the header has
+/// been parsed it is set aside and the buffer holds only the payload, which is
+/// handed to [`Message::from_payload`] without a copy. The buffer grows with
+/// the bytes that arrive, never with a declared length (#164).
 pub struct AtomicReader<'a> {
-    /// Bytes read from `reader` since the last commit.
-    journal: Vec<u8>,
-    /// How much of `journal` has been handed out since the last commit or
-    /// rewind.
-    pos: usize,
+    /// The current message's header, once all of it has arrived.
+    header: Option<MessageHeader>,
+    /// The header's bytes until it is complete, then the payload's.
+    buf: Vec<u8>,
+    /// Each socket read lands here, and only the bytes that arrived are
+    /// appended to `buf`.
+    scratch: Box<[u8]>,
     reader: &'a mut dyn Read,
 }
 
 impl<'a> AtomicReader<'a> {
     pub fn new(reader: &'a mut dyn Read) -> AtomicReader<'a> {
         AtomicReader {
-            journal: Vec::new(),
-            pos: 0,
+            header: None,
+            buf: Vec::new(),
+            scratch: vec![0; SCRATCH_LEN].into_boxed_slice(),
             reader,
         }
     }
 
-    /// Drops the bytes handed out so far: the message they belong to is done.
-    /// Bytes already read but not yet handed out stay for the next message.
-    pub fn commit(&mut self) {
-        self.journal.drain(..self.pos);
-        self.pos = 0;
+    /// Reads until `buf` holds `n` bytes, never past them.
+    fn fill(&mut self, n: usize) -> io::Result<()> {
+        while self.buf.len() < n {
+            let want = (n - self.buf.len()).min(SCRATCH_LEN);
+            match self.reader.read(&mut self.scratch[..want]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::NotConnected, "Disconnected")),
+                Ok(k) => self.buf.extend_from_slice(&self.scratch[..k]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
-    /// Replays everything since the last commit on the following reads.
-    pub fn rewind(&mut self) {
-        self.pos = 0;
+    /// Reads the next message's header and payload, or `Ok(None)` if the
+    /// reader timed out first. The payload is the buffer itself, handed over.
+    fn read_frame(
+        &mut self,
+        magic: [u8; 4],
+    ) -> Result<Option<(MessageHeader, Vec<u8>)>, ChainGangError> {
+        if self.header.is_none() {
+            if let Err(e) = self.fill(MessageHeader::SIZE) {
+                return timeout_or_error(e);
+            }
+            let header = MessageHeader::read(&mut &self.buf[..])?;
+            header.validate(magic, MAX_PAYLOAD_SIZE)?;
+            Message::check_payload_size(&header)?;
+            self.buf.clear();
+            self.header = Some(header);
+        }
+        let size = self.header.as_ref().map_or(0, |h| h.payload_size as usize);
+        if let Err(e) = self.fill(size) {
+            return timeout_or_error(e);
+        }
+        match self.header.take() {
+            Some(header) => Ok(Some((header, std::mem::take(&mut self.buf)))),
+            None => Ok(None),
+        }
     }
 }
 
-impl Read for AtomicReader<'_> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        // Replay journalled bytes first.
-        let journalled = self.journal.len() - self.pos;
-        if journalled > 0 {
-            let n = journalled.min(out.len());
-            out[..n].copy_from_slice(&self.journal[self.pos..self.pos + n]);
-            self.pos += n;
-            return Ok(n);
-        }
-        let want = out.len().min(MAX_BUFFER_SIZE_USIZE);
-        let n = self.reader.read(&mut out[..want])?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "Disconnected"));
-        }
-        self.journal.extend_from_slice(&out[..n]);
-        self.pos += n;
-        Ok(n)
+/// A timeout means "nothing yet, try again": TimedOut or WouldBlock,
+/// depending on the platform. Anything else ends the connection.
+fn timeout_or_error<T>(e: io::Error) -> Result<Option<T>, ChainGangError> {
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Ok(None),
+        _ => Err(e.into()),
     }
-}
-
-/// True for the errors a socket uses for "nothing yet, try again": TimedOut
-/// or WouldBlock, depending on the platform.
-fn is_timeout(e: &ChainGangError) -> bool {
-    matches!(e, ChainGangError::IoError(e)
-        if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock)
 }
 
 /// Reads the next whole message, or `Ok(None)` if the reader timed out first.
 ///
-/// After a timeout, call again: the message is re-read from its first byte,
-/// including the bytes that arrived before the timeout.
+/// After a timeout, call again: reading resumes where it stopped, and the
+/// bytes that arrived before the timeout are kept.
 pub fn read_message(
     reader: &mut AtomicReader,
     magic: [u8; 4],
 ) -> Result<Option<Message>, ChainGangError> {
-    match Message::read(reader, magic) {
-        // A timeout in the payload. Only part of the message has arrived.
-        Ok(Message::Partial(_)) => {
-            reader.rewind();
-            Ok(None)
-        }
-        Ok(message) => {
-            reader.commit();
-            Ok(Some(message))
-        }
-        Err(e) if is_timeout(&e) => {
-            reader.rewind();
-            Ok(None)
-        }
-        Err(e) => Err(e),
+    match reader.read_frame(magic)? {
+        Some((header, payload)) => Message::from_payload(&header, payload).map(Some),
+        None => Ok(None),
     }
 }
 
@@ -117,27 +110,6 @@ mod test {
     use std::io::Cursor;
 
     const MAGIC: [u8; 4] = [0xe3, 0xe1, 0xf3, 0xe8];
-
-    #[test]
-    fn reads_pass_through_and_are_replayed_after_rewind() {
-        let data: Vec<u8> = (0..10).collect();
-        let mut c = Cursor::new(&data);
-        let mut r = AtomicReader::new(&mut c);
-        let mut o = [0; 4];
-        assert_eq!(r.read(&mut o).unwrap(), 4);
-        assert_eq!(o, [0, 1, 2, 3]);
-        r.rewind();
-        let mut o = [0; 6];
-        assert_eq!(r.read(&mut o).unwrap(), 4, "replay first");
-        assert_eq!(o[..4], [0, 1, 2, 3]);
-        assert_eq!(r.read(&mut o).unwrap(), 6);
-        assert_eq!(o, [4, 5, 6, 7, 8, 9]);
-        r.commit();
-        assert!(r.journal.is_empty());
-        r.rewind();
-        let err = r.read(&mut o).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
-    }
 
     /// Socket model: bytes arrive in installments, and a read with nothing
     /// buffered times out once before the next installment arrives. Reads
@@ -314,7 +286,7 @@ mod test {
     }
 
     #[test]
-    fn journal_is_emptied_after_each_message() {
+    fn buffer_holds_only_the_current_message() {
         let mut wire = Vec::new();
         for nonce in 0..3 {
             Message::Ping(Ping { nonce })
@@ -326,12 +298,65 @@ mod test {
         for nonce in 0..3 {
             let m = read_message(&mut reader, MAGIC).unwrap().unwrap();
             assert!(matches!(m, Message::Ping(p) if p.nonce == nonce));
-            assert_eq!(reader.pos, 0);
+            assert!(reader.header.is_none());
+            assert!(reader.buf.is_empty());
+        }
+    }
+
+    /// The payload is the reader's own buffer, handed over: the reader keeps
+    /// no second copy while the message is parsed.
+    #[test]
+    fn payload_is_handed_over_not_copied() {
+        let tx = tx_with_script(100_000);
+        let mut wire = Vec::new();
+        Message::Tx(tx).write(&mut wire, MAGIC).unwrap();
+        let total = wire.len();
+        let mut sock = Installments::new(wire, vec![total / 2, total], 1460);
+        let mut reader = AtomicReader::new(&mut sock);
+        let frame = loop {
+            if let Some(frame) = reader.read_frame(MAGIC).unwrap() {
+                break frame;
+            }
+        };
+        assert_eq!(frame.1.len(), total - MessageHeader::SIZE);
+        assert_eq!(reader.buf.capacity(), 0, "the reader kept its buffer");
+    }
+
+    /// A header may declare a payload of up to 4 GB for a block. The buffer
+    /// must grow with the bytes that arrive, not with that (#164).
+    #[test]
+    fn declared_size_does_not_size_the_buffer() {
+        let header = MessageHeader {
+            magic: MAGIC,
+            command: crate::messages::commands::BLOCK,
+            payload_size: u32::MAX,
+            checksum: [0; 4],
+        };
+        let mut wire = Vec::new();
+        header.write(&mut wire).unwrap();
+        wire.extend_from_slice(&[0; 1000]);
+        let arrived = wire.len();
+        let mut sock = Installments::new(wire, vec![arrived], usize::MAX);
+        let mut reader = AtomicReader::new(&mut sock);
+        // The installment arrives, then the stream ends.
+        let mut result = Ok(None);
+        for _ in 0..10 {
+            result = reader.read_frame(MAGIC);
+            if !matches!(result, Ok(None)) {
+                break;
+            }
             assert!(
-                reader.journal.len() < 64,
-                "only unread bytes may stay: {}",
-                reader.journal.len()
+                reader.buf.capacity() < 64 * 1024,
+                "{}",
+                reader.buf.capacity()
             );
         }
+        assert_eq!(reader.buf.len(), 1000);
+        assert!(
+            reader.buf.capacity() < 64 * 1024,
+            "{}",
+            reader.buf.capacity()
+        );
+        assert!(result.is_err(), "the stream ended part-way through");
     }
 }
