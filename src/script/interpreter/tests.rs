@@ -1993,9 +1993,11 @@ fn post_genesis_index_operands_take_the_script_number_limit() {
     assert!(err.to_string().contains("out of range"), "{err}");
 }
 
-/// After Genesis the node lets OP_NUM2BIN's size reach i32::MAX in every era,
-/// not the script number limit chain-gang applied: the size is an operand,
-/// and only a number used as a number again is held to that limit (#280).
+/// After Genesis the node lets OP_NUM2BIN's size reach i32::MAX. chain-gang
+/// capped it at the script number limit, which rejected sizes past 750,000
+/// bytes on a pre-Chronicle output (#280); a post-Chronicle output already
+/// allowed 32,000,000. The size is an operand: only a number used as a
+/// number again is held to that limit.
 #[test]
 fn post_genesis_num2bin_size_reaches_i32_max() {
     let num2bin = |size: i64| push_then(&encode_num(size).unwrap(), &[OP_NUM2BIN]);
