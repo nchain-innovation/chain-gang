@@ -46,7 +46,7 @@ k256 = { version = "0.14.0", features = ["alloc", "arithmetic", "digest", "ecdsa
 hmac = "0.13.0"
 # BIP-39 NFKD normalisation. Already in the tree through url -> idna with
 # this feature, so it adds no crate to the build.
-icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 bs58 = "0.5.1"
 pbkdf2 = { version = "0.13.0", features = ["hmac", "sha2"] }
 
