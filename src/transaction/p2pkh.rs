@@ -245,6 +245,22 @@ mod tests {
                 key[..10].to_vec(),
             ]
             .concat(),
+            // A key push that declares more bytes than the script has, where
+            // the bytes that are there have a valid key length: 65 declared
+            // with 33 present, and 66 declared with 65 present.
+            [vec![70], sig.to_vec(), vec![65], key.to_vec()].concat(),
+            [
+                pushdata(OP_PUSHDATA1, &sig),
+                vec![OP_PUSHDATA1, 65],
+                key.to_vec(),
+            ]
+            .concat(),
+            [
+                pushdata(OP_PUSHDATA1, &sig),
+                vec![OP_PUSHDATA1, 66],
+                [4; 65].to_vec(),
+            ]
+            .concat(),
             // A PUSHDATA length field cut short.
             [pushdata(OP_PUSHDATA1, &sig), vec![OP_PUSHDATA2, 33]].concat(),
             // Signature or key of the wrong length.
