@@ -2,7 +2,7 @@
 """
 
 import unittest
-from tx_engine import Wallet, hash160, Tx, TxIn, TxOut, Script, create_wallet_from_pem_bytes, create_pem_from_wallet
+from tx_engine import Wallet, address_to_public_key_hash, hash160, Tx, TxIn, TxOut, Script, create_wallet_from_pem_bytes, create_pem_from_wallet
 
 
 SIGHASH_ALL = 0x01
@@ -207,6 +207,20 @@ class WalletTest(unittest.TestCase):
             Wallet.from_bytes("BSV_Mainnet", bytes(32))
         with self.assertRaises(ValueError):
             Wallet.from_hexstr("BSV_Mainnet", "00" * 32)
+
+    def test_key_errors_do_not_echo_the_key(self):
+        """ A mistyped key or a WIF in the wrong place must not reach the error text (#286). """
+        key = "f54810e800d14e8b2f978ddb839ce9594ddc1459ee300d0c3b9990a70d3220a9"
+        bad = key[:20] + "g" + key[21:]
+        with self.assertRaises(ValueError) as cm:
+            Wallet.from_hexstr("BSV_Mainnet", bad)
+        self.assertNotIn("'g'", str(cm.exception))
+        self.assertIn("position 20", str(cm.exception))
+
+        wif = Wallet.from_hexstr("BSV_Mainnet", key).to_wif()
+        with self.assertRaises(ValueError) as cm:
+            address_to_public_key_hash(wif)
+        self.assertNotIn(wif, str(cm.exception))
 
     def test_wallet_to_hex(self):
         w = Wallet("cVoVmd5zY69LEevwGa5iq1Ba3oBc6J8xxUqdKuJCtuFWUJJngPPP")

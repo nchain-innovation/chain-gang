@@ -8,26 +8,45 @@ pub fn short_double_sha256_checksum(data: &[u8]) -> Vec<u8> {
     sha256d(data).0[..CHECKSUM_LEN].to_vec()
 }
 
+/// Describes a Base58 decode failure without quoting the input.
+///
+/// `bs58`'s own error carries the offending character, and the input may be a
+/// WIF or an xprv, so give its position only (#286).
+pub(crate) fn base58_decode_error(e: bs58::decode::Error) -> ChainGangError {
+    let msg = match e {
+        bs58::decode::Error::InvalidCharacter { index, .. } => {
+            format!("Invalid Base58 character at position {index}")
+        }
+        bs58::decode::Error::NonAsciiCharacter { index } => {
+            format!("Non-ASCII character at position {index}")
+        }
+        _ => "Invalid Base58 value".to_string(),
+    };
+    ChainGangError::Base58Error(msg)
+}
+
 /// Given the string return the checked base58 value
+///
+/// Errors never quote `input`: it can be a WIF private key, and error text
+/// ends up in logs (#286).
 pub fn decode_base58_checksum(input: &str) -> Result<Vec<u8>, ChainGangError> {
     let decoded: Vec<u8> = bs58::decode(input)
         .into_vec()
-        .map_err(|e| ChainGangError::Base58Error(format!("{e:?}")))?;
+        .map_err(base58_decode_error)?;
     // A value shorter than the checksum cannot be split into payload and
     // checksum at all, so reject it rather than subtracting past zero.
     let split = decoded.len().checked_sub(CHECKSUM_LEN).ok_or_else(|| {
         ChainGangError::BadData(format!(
-            "Base58 value '{input}' decodes to {} bytes, too short to carry a {CHECKSUM_LEN}-byte checksum.",
+            "Base58 value decodes to {} bytes, too short to carry a {CHECKSUM_LEN}-byte checksum.",
             decoded.len()
         ))
     })?;
     let (shortened, decoded_checksum) = decoded.split_at(split);
     let hash_checksum: Vec<u8> = short_double_sha256_checksum(shortened);
     if hash_checksum != decoded_checksum {
-        let err_msg = format!(
-            "Decoded checksum {decoded_checksum:x?} derived from '{input}' is not equal to hash checksum {hash_checksum:x?}."
-        );
-        Err(ChainGangError::BadData(err_msg))
+        Err(ChainGangError::BadData(
+            "Base58Check checksum does not match the decoded value.".to_string(),
+        ))
     } else {
         Ok(shortened.to_vec())
     }
