@@ -135,7 +135,10 @@ pub use self::version::{
 pub use self::authch::Authch;
 pub use self::blocktxn::Blocktxn;
 pub use self::cmpctblock::{Cmpctblock, PrefilledTransaction};
-pub use self::createstrm::{Createstrm, MAX_SUPPORTED_STREAM_TYPE, MIN_SUPPORTED_STREAM_TYPE};
+pub use self::createstrm::{
+    Createstrm, ASSOCIATION_ID_TYPE_UUID, MAX_SUPPORTED_STREAM_TYPE, MIN_SUPPORTED_STREAM_TYPE,
+    UUID_ASSOCIATION_ID_LENGTH,
+};
 pub use self::getblocktxn::Getblocktxn;
 pub use self::protoconf::Protoconf;
 pub use self::streamack::Streamack;
