@@ -61,7 +61,7 @@ used = hd.scan_external_addresses(account=0, gap_limit=20, is_used=lambda a: a i
 
 | Function | Purpose |
 |----------|---------|
-| `mnemonic_to_seed(mnemonic, passphrase)` | 64-byte seed (does not validate words) |
+| `mnemonic_to_seed(mnemonic, passphrase)` | 64-byte seed. NFKD-normalises both arguments as BIP-39 requires, but does not validate words and keeps whitespace as given |
 | `derive_extended_key(xprv, path)` | Derive `xprv` along `m/...` path |
 | `bip32_path`, `bip44_path` | Build standard paths |
 | `watch_bip32_path`, `watch_bip44_path` | Paths relative to account `xpub` |
