@@ -115,11 +115,15 @@ pub fn mnemonic_decode(
 ) -> Result<Vec<u8>, ChainGangError> {
     let mut bits = Bits::with_capacity(mnemonic.len() * 11);
     for (position, word) in mnemonic.iter().enumerate() {
-        let value = match word_list.binary_search(word) {
-            Ok(value) => value,
+        // A linear search, not `binary_search`: the BIP-39 lists are in their
+        // published order, and the Chinese, Japanese, Spanish and French ones
+        // are not in byte order (#275). 2048 short comparisons per word is
+        // cheap next to the PBKDF2 that follows when deriving a seed.
+        let value = match word_list.iter().position(|w| w == word) {
+            Some(value) => value,
             // Give the position, not the word: an unknown word is usually a
             // misspelt seed word, and error text ends up in logs (#286).
-            Err(_) => {
+            None => {
                 return Err(ChainGangError::BadArgument(format!(
                     "Word {} of the mnemonic is not in the word list",
                     position + 1
