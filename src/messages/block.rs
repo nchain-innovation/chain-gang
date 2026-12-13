@@ -1,4 +1,4 @@
-use crate::messages::{BlockHeader, OutPoint, Payload, Tx, TxOut};
+use crate::messages::{BlockHeader, OutPoint, Payload, Tx, TxOut, MAX_SATOSHIS};
 use crate::network::Network;
 use crate::util::{
     bounded_capacity, sha256d, var_int, ChainGangError, Hash256, Serializable,
@@ -6,10 +6,28 @@ use crate::util::{
     GENESIS_UPGRADE_HEIGHT_MAINNET, GENESIS_UPGRADE_HEIGHT_TESTNET,
 };
 use linked_hash_map::LinkedHashMap;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::io::{Read, Write};
+
+/// Smallest coinbase scriptSig, in bytes, as the node's `CheckCoinbase`
+pub const MIN_COINBASE_SCRIPTSIG_SIZE: usize = 2;
+
+/// Largest coinbase scriptSig, in bytes (the node's `MAX_COINBASE_SCRIPTSIG_SIZE`)
+pub const MAX_COINBASE_SCRIPTSIG_SIZE: usize = 100;
+
+/// Largest transaction, in bytes, before Genesis (the node's
+/// `MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS`)
+pub const MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS: usize = 1_000_000;
+
+/// Largest transaction, in bytes, from Genesis (the node's
+/// `MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS`)
+pub const MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS: usize = 1_000_000_000;
+
+fn bad(msg: impl Into<String>) -> ChainGangError {
+    ChainGangError::BadData(msg.into())
+}
 
 /// Block of transactions
 #[derive(Default, PartialEq, Eq, Hash, Clone)]
@@ -53,9 +71,38 @@ impl Block {
         Ok(outputs)
     }
 
-    /// Checks the Merkle root, coinbase presence and transactions against supplied outputs.
-    /// Callers must check transaction finality separately. For a time-based
-    /// `nLockTime` under BIP113, that check needs the previous block's median time past.
+    /// Checks the block as the node's `CheckBlock` and the parts of
+    /// `ConnectBlock` that the supplied outputs allow:
+    /// - the header's proof of work against the network's limit
+    ///   ([`BlockHeader::check_proof_of_work`]);
+    /// - the merkle root, and that no transactions were repeated without
+    ///   changing it (CVE-2012-2459);
+    /// - a coinbase first and only first, with a scriptSig of 2 to 100 bytes
+    ///   and outputs in the money range;
+    /// - each transaction's size against the era's consensus limit;
+    /// - no outpoint spent twice in the block, no spend of an output created
+    ///   later in the block, and no spend of this block's coinbase;
+    /// - each other transaction against the supplied outputs, under consensus
+    ///   rules;
+    /// - the coinbase paying no more than the subsidy plus the fees.
+    ///
+    /// `utxos` must hold every output the block spends, including those
+    /// created earlier in the same block.
+    ///
+    /// The bracketed reject reason in an error is the node's. Errors from the
+    /// transaction checks ([`Tx::validate`] and its variants) carry none.
+    /// When a block has more than one fault the reason may differ from the
+    /// node's: the spends within the block are checked before each
+    /// transaction's own checks, where the node checks each transaction first
+    /// (`CheckBlock`) and the spends later (`ConnectBlock`). Both reject.
+    ///
+    /// Not checked, because they need more than these arguments: the header's
+    /// place in the chain (previous block, difficulty adjustment, timestamp),
+    /// the block size limit (node configuration), pre-Genesis sigop limits,
+    /// the BIP34 height in the coinbase, coinbase maturity for outputs from
+    /// earlier blocks, and transaction finality. For a time-based `nLockTime`
+    /// under BIP113, the finality check needs the previous block's median
+    /// time past.
     pub fn validate(
         &self,
         height: i32,
@@ -81,12 +128,38 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: &crate::chronicle::ChronicleValidationContext<'_>,
     ) -> Result<(), ChainGangError> {
-        if u64::try_from(height).ok() != Some(context.block_height) {
-            return Err(ChainGangError::BadArgument(
-                "block height differs from Chronicle context".to_string(),
-            ));
-        }
+        check_context_height(height, context)?;
         self.validate_contextual(height, network, utxos, pregenesis_outputs, Some(context))
+    }
+
+    /// Checks everything [`Block::validate`] checks except the proof of work
+    ///
+    /// For a block that is not mined yet, such as a template a miner builds:
+    /// the node validates its own templates the same way (`CreateNewBlock`
+    /// calls `TestBlockValidity` with the proof-of-work check off). A block
+    /// received from a peer should go through [`Block::validate`].
+    pub fn validate_unmined(
+        &self,
+        height: i32,
+        network: Network,
+        utxos: &LinkedHashMap<OutPoint, TxOut>,
+        pregenesis_outputs: &HashSet<OutPoint>,
+    ) -> Result<(), ChainGangError> {
+        self.validate_body(height, network, utxos, pregenesis_outputs, None)
+    }
+
+    /// [`Block::validate_with_chronicle_context`] without the proof of work,
+    /// for a block that is not mined yet (see [`Block::validate_unmined`])
+    pub fn validate_unmined_with_chronicle_context(
+        &self,
+        height: i32,
+        network: Network,
+        utxos: &LinkedHashMap<OutPoint, TxOut>,
+        pregenesis_outputs: &HashSet<OutPoint>,
+        context: &crate::chronicle::ChronicleValidationContext<'_>,
+    ) -> Result<(), ChainGangError> {
+        check_context_height(height, context)?;
+        self.validate_body(height, network, utxos, pregenesis_outputs, Some(context))
     }
 
     fn validate_contextual(
@@ -97,15 +170,34 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
     ) -> Result<(), ChainGangError> {
+        self.header.check_proof_of_work(network)?;
+        self.validate_body(height, network, utxos, pregenesis_outputs, context)
+    }
+
+    /// Everything [`Block::validate`] checks except the proof of work
+    fn validate_body(
+        &self,
+        height: i32,
+        network: Network,
+        utxos: &LinkedHashMap<OutPoint, TxOut>,
+        pregenesis_outputs: &HashSet<OutPoint>,
+        context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
+    ) -> Result<(), ChainGangError> {
+        // In the node's order: the merkle root (zero for no transactions),
+        // then the transaction count.
+        let hashes: Vec<Hash256> = self.txns.iter().map(|tx| tx.hash()).collect();
+        let (root, mutated) = merkle_root_and_mutation(&hashes);
+        if root != self.header.merkle_root {
+            return Err(bad("Bad merkle root (bad-txnmrklroot)"));
+        }
+        // CVE-2012-2459: repeated transactions that leave the root unchanged
+        if mutated {
+            return Err(bad("Duplicate transaction (bad-txns-duplicate)"));
+        }
         if self.txns.is_empty() {
-            return Err(ChainGangError::BadData("Txn count is zero".to_string()));
+            return Err(bad("Txn count is zero (bad-cb-missing)"));
         }
 
-        if self.merkle_root() != self.header.merkle_root {
-            return Err(ChainGangError::BadData("Bad merkle root".to_string()));
-        }
-
-        let mut has_coinbase = false;
         let require_sighash_forkid = match network {
             Network::BSV_Mainnet | Network::BCH_Mainnet => {
                 height >= BITCOIN_CASH_FORK_HEIGHT_MAINNET
@@ -129,71 +221,211 @@ impl Block {
             | Network::BCH_Mainnet
             | Network::BCH_Testnet => false,
         };
+        let max_tx_size = if use_genesis_rules {
+            MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS
+        } else {
+            MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS
+        };
+        let check_size = |tx: &Tx| {
+            if tx.size() > max_tx_size {
+                return Err(bad(format!(
+                    "Transaction of {} bytes exceeds {max_tx_size} (bad-txns-oversize)",
+                    tx.size()
+                )));
+            }
+            Ok(())
+        };
+
+        // The coinbase: first, and checked as the node's CheckCoinbase
+        let coinbase = &self.txns[0];
+        if !coinbase.coinbase() {
+            return Err(bad("First transaction is not a coinbase (bad-cb-missing)"));
+        }
+        check_size(coinbase)?;
+        let coinbase_out = coinbase_value_out(coinbase)?;
+        let script_len = coinbase.inputs[0].unlock_script.0.len();
+        if !(MIN_COINBASE_SCRIPTSIG_SIZE..=MAX_COINBASE_SCRIPTSIG_SIZE).contains(&script_len) {
+            return Err(bad(format!(
+                "Coinbase scriptSig of {script_len} bytes (bad-cb-length)"
+            )));
+        }
+
+        // The other transactions on their own, as the node's
+        // CheckRegularTransaction in CheckBlock: not coinbases, within the
+        // size limit, and no outpoint twice in one transaction.
+        for txn in self.txns.iter().skip(1) {
+            if txn.coinbase() {
+                return Err(bad("A coinbase that is not first (bad-tx-coinbase)"));
+            }
+            check_size(txn)?;
+            let mut own = HashSet::with_capacity(txn.inputs.len());
+            if !txn
+                .inputs
+                .iter()
+                .all(|input| own.insert(&input.prev_output))
+            {
+                return Err(bad(
+                    "Input spent twice in one transaction (bad-txns-inputs-duplicate)",
+                ));
+            }
+        }
+
+        // Spends within the block, as ConnectBlock finds them: each outpoint
+        // once, never from this block's coinbase or from a transaction later
+        // in the block.
+        let position: HashMap<&Hash256, usize> =
+            hashes.iter().enumerate().map(|(i, h)| (h, i)).collect();
+        let mut spent = HashSet::new();
+        for (i, txn) in self.txns.iter().enumerate().skip(1) {
+            for input in txn.inputs.iter() {
+                let prev = &input.prev_output;
+                if prev.hash == hashes[0] {
+                    return Err(bad(
+                        "Spends this block's coinbase (bad-txns-premature-spend-of-coinbase)",
+                    ));
+                }
+                if position.get(&prev.hash).is_some_and(|&j| j >= i) {
+                    return Err(bad("Spends an output created later in the block \
+                         (bad-txns-inputs-missingorspent)"));
+                }
+                if !spent.insert(prev) {
+                    return Err(bad("Input double spent (bad-txns-inputs-missingorspent)"));
+                }
+            }
+        }
+
         // Chronicle is gated on the same height this function already uses for
         // the fork and Genesis rules. Without it, block validation applied
         // Chronicle rules to any version > 1 transaction whatever the height.
         // A negative height has no meaning on a chain, so treat it as 0, which
         // is pre-activation for all released-node defaults.
         let block_height = u64::try_from(height).unwrap_or(0);
-        for txn in self.txns.iter() {
-            if !txn.coinbase() {
-                // A block is held to consensus, not to the node's mempool policy.
-                if let Some(context) = context {
-                    txn.validate_with_chronicle_context(
-                        require_sighash_forkid,
-                        use_genesis_rules,
-                        utxos,
-                        pregenesis_outputs,
-                        context,
-                        true,
-                    )?;
-                } else {
-                    txn.validate_at_height_consensus(
-                        require_sighash_forkid,
-                        use_genesis_rules,
-                        utxos,
-                        pregenesis_outputs,
-                        block_height,
-                        network,
-                    )?;
-                }
-            } else if has_coinbase {
-                return Err(ChainGangError::BadData("Multiple coinbases".to_string()));
+        let mut fees: i128 = 0;
+        for txn in self.txns.iter().skip(1) {
+            // A block is held to consensus, not to the node's mempool policy.
+            if let Some(context) = context {
+                txn.validate_with_chronicle_context(
+                    require_sighash_forkid,
+                    use_genesis_rules,
+                    utxos,
+                    pregenesis_outputs,
+                    context,
+                    true,
+                )?;
             } else {
-                has_coinbase = true;
+                txn.validate_at_height_consensus(
+                    require_sighash_forkid,
+                    use_genesis_rules,
+                    utxos,
+                    pregenesis_outputs,
+                    block_height,
+                    network,
+                )?;
+            }
+            // The transaction checks above found every input in utxos.
+            for input in txn.inputs.iter() {
+                if let Some(out) = utxos.get(&input.prev_output) {
+                    fees += i128::from(out.satoshis);
+                }
+            }
+            for out in txn.outputs.iter() {
+                fees -= i128::from(out.satoshis);
             }
         }
-        if !has_coinbase {
-            return Err(ChainGangError::BadData("No coinbase".to_string()));
+
+        let reward = i128::from(network.block_subsidy(height)) + fees;
+        if coinbase_out > reward {
+            return Err(bad(format!(
+                "Coinbase pays {coinbase_out}, more than the subsidy and fees of {reward} \
+                 (bad-cb-amount)"
+            )));
         }
 
         Ok(())
     }
 
     /// Calculates the merkle root from the transactions
-    fn merkle_root(&self) -> Hash256 {
-        let mut row = VecDeque::new();
-        for tx in self.txns.iter() {
-            row.push_back(tx.hash());
+    ///
+    /// A block with no transactions has the zero hash as its root, as in the
+    /// node's `BlockMerkleRoot`.
+    pub fn merkle_root(&self) -> Hash256 {
+        let hashes: Vec<Hash256> = self.txns.iter().map(|tx| tx.hash()).collect();
+        merkle_root_and_mutation(&hashes).0
+    }
+}
+
+/// The Chronicle context must be for the block's own height
+fn check_context_height(
+    height: i32,
+    context: &crate::chronicle::ChronicleValidationContext<'_>,
+) -> Result<(), ChainGangError> {
+    if u64::try_from(height).ok() != Some(context.block_height) {
+        return Err(ChainGangError::BadArgument(
+            "block height differs from Chronicle context".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The coinbase's total output, with each output and the running total in
+/// the money range, as the node's `CheckTransactionCommon`
+fn coinbase_value_out(coinbase: &Tx) -> Result<i128, ChainGangError> {
+    if coinbase.outputs.is_empty() {
+        return Err(bad("Coinbase has no outputs (bad-txns-vout-empty)"));
+    }
+    let mut total: i128 = 0;
+    for out in coinbase.outputs.iter() {
+        if out.satoshis < 0 {
+            return Err(bad("Coinbase output negative (bad-txns-vout-negative)"));
         }
-        while row.len() > 1 {
-            let mut n = row.len();
-            while n > 0 {
-                n -= 1;
-                let h1 = row.pop_front().unwrap();
-                let h2 = if n == 0 {
-                    h1
-                } else {
-                    n -= 1;
-                    row.pop_front().unwrap()
+        if out.satoshis > MAX_SATOSHIS {
+            return Err(bad("Coinbase output too large (bad-txns-vout-toolarge)"));
+        }
+        total += i128::from(out.satoshis);
+        if total > i128::from(MAX_SATOSHIS) {
+            return Err(bad(
+                "Coinbase output total too large (bad-txns-txouttotal-toolarge)",
+            ));
+        }
+    }
+    Ok(total)
+}
+
+/// The merkle root of `leaves`, and whether two identical hashes were paired
+/// at any level, as the node's `BlockMerkleRoot` reports `mutated`. An odd
+/// hash paired with itself is the tree's normal rule and is not a mutation.
+/// No leaves give the zero hash.
+fn merkle_root_and_mutation(leaves: &[Hash256]) -> (Hash256, bool) {
+    fn next_level(row: &[Hash256], mutated: &mut bool) -> Vec<Hash256> {
+        row.chunks(2)
+            .map(|pair| {
+                let (h1, h2) = match pair {
+                    [h1, h2] => {
+                        *mutated |= h1 == h2;
+                        (h1, h2)
+                    }
+                    [h1] => (h1, h1),
+                    _ => unreachable!("chunks(2) yields one or two hashes"),
                 };
-                let mut h = Vec::with_capacity(64);
-                h1.write(&mut h).unwrap();
-                h2.write(&mut h).unwrap();
-                row.push_back(sha256d(&h));
+                let mut h = [0u8; 64];
+                h[..32].copy_from_slice(&h1.0);
+                h[32..].copy_from_slice(&h2.0);
+                sha256d(&h)
+            })
+            .collect()
+    }
+
+    let mut mutated = false;
+    match leaves {
+        [] => (Hash256::default(), false),
+        [root] => (*root, false),
+        _ => {
+            let mut row = next_level(leaves, &mut mutated);
+            while row.len() > 1 {
+                row = next_level(&row, &mut mutated);
             }
+            (row[0], mutated)
         }
-        row.pop_front().unwrap()
     }
 }
 
@@ -265,7 +497,8 @@ mod tests {
     use crate::messages::{COINBASE_OUTPOINT_HASH, COINBASE_OUTPOINT_INDEX};
     use crate::script::op_codes::{OP_2, OP_3, OP_5, OP_ADD, OP_EQUAL};
 
-    /// A coinbase, so the block passes the has-a-coinbase check
+    /// A coinbase paying nothing, so the block passes the coinbase checks at
+    /// any height
     fn coinbase() -> Tx {
         Tx {
             version: 1,
@@ -278,14 +511,15 @@ mod tests {
                 sequence: 0xffffffff,
             }],
             outputs: vec![TxOut {
-                satoshis: 5_000_000_000,
+                satoshis: 0,
                 lock_script: Script(vec![]),
             }],
             lock_time: 0,
         }
     }
 
-    /// A block containing `spend`, with the merkle root its contents imply
+    /// A block containing `spend`, with the merkle root its contents imply,
+    /// mined to regtest's proof-of-work limit
     fn block_containing(spend: Tx) -> Block {
         let mut block = Block {
             header: BlockHeader {
@@ -299,7 +533,62 @@ mod tests {
             txns: vec![coinbase(), spend],
         };
         block.header.merkle_root = block.merkle_root();
-        block
+        // About half of all hashes meet regtest's limit; give up rather than
+        // loop for ever if the check is broken.
+        for _ in 0..1_000 {
+            if block
+                .header
+                .check_proof_of_work(Network::BSV_Regtest)
+                .is_ok()
+            {
+                return block;
+            }
+            block.header.nonce += 1;
+        }
+        panic!("no nonce in 1000 tries meets the target");
+    }
+
+    #[test]
+    fn the_size_limits_are_the_nodes() {
+        // consensus.h: MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS (1 MB) and
+        // _AFTER_GENESIS (1 GB), decimal, and MAX_COINBASE_SCRIPTSIG_SIZE.
+        assert_eq!(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS, 1_000_000);
+        assert_eq!(MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS, 1_000_000_000);
+        assert_eq!(MIN_COINBASE_SCRIPTSIG_SIZE, 2);
+        assert_eq!(MAX_COINBASE_SCRIPTSIG_SIZE, 100);
+    }
+
+    /// The coinbase is held to the same size limit as the other transactions.
+    #[test]
+    fn a_coinbase_over_1_mb_is_rejected_before_genesis() {
+        let sized = |size: usize| {
+            let mut cb = coinbase();
+            cb.outputs[0].lock_script = Script(vec![0; size]);
+            let overhead = cb.size() - size;
+            cb.outputs[0].lock_script = Script(vec![0; size - overhead]);
+            assert_eq!(cb.size(), size);
+            let mut block = Block {
+                header: BlockHeader::default(),
+                txns: vec![cb],
+            };
+            block.header.merkle_root = block.merkle_root();
+            block
+        };
+        let none = HashSet::new();
+        let utxos = LinkedHashMap::new();
+        let height = 100_000;
+        sized(1_000_000)
+            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
+            .unwrap();
+        let over = sized(1_000_001);
+        let err = over
+            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bad-txns-oversize"), "{err}");
+        // Regtest runs Genesis rules: the same coinbase is fine.
+        over.validate_unmined(1_000, Network::BSV_Regtest, &utxos, &none)
+            .unwrap();
     }
 
     #[test]
@@ -342,9 +631,11 @@ mod tests {
         };
         let block = block_containing(spend);
 
+        // A test cannot mine a header at mainnet difficulty, so this checks
+        // everything but the proof of work, as a miner checks a template.
         assert!(
             block
-                .validate(
+                .validate_unmined(
                     CHRONICLE_ACTIVATION_MAINNET as i32,
                     Network::BSV_Mainnet,
                     &utxos,
@@ -355,7 +646,7 @@ mod tests {
         );
         assert!(
             block
-                .validate(
+                .validate_unmined(
                     CHRONICLE_ACTIVATION_MAINNET as i32 - 1,
                     Network::BSV_Mainnet,
                     &utxos,
@@ -389,6 +680,17 @@ mod tests {
             lock_time: 0,
         };
         let block = block_containing(spend);
+        let mut unmined = block.clone();
+        for _ in 0..1_000 {
+            if unmined
+                .header
+                .check_proof_of_work(Network::BSV_Regtest)
+                .is_err()
+            {
+                break;
+            }
+            unmined.header.nonce += 1;
+        }
         let mut utxos = LinkedHashMap::new();
         utxos.insert(
             point.clone(),
@@ -414,6 +716,42 @@ mod tests {
             );
             assert!(block
                 .validate_with_chronicle_context(
+                    201,
+                    Network::BSV_Regtest,
+                    &utxos,
+                    &HashSet::new(),
+                    &context
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("block height differs"));
+            // The unmined variant selects the same rules, and checks the
+            // height, but not the proof of work.
+            assert!(unmined
+                .validate_with_chronicle_context(
+                    200,
+                    Network::BSV_Regtest,
+                    &utxos,
+                    &HashSet::new(),
+                    &context
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("high-hash"));
+            assert_eq!(
+                unmined
+                    .validate_unmined_with_chronicle_context(
+                        200,
+                        Network::BSV_Regtest,
+                        &utxos,
+                        &HashSet::new(),
+                        &context
+                    )
+                    .is_ok(),
+                expected
+            );
+            assert!(unmined
+                .validate_unmined_with_chronicle_context(
                     201,
                     Network::BSV_Regtest,
                     &utxos,
@@ -491,6 +829,94 @@ mod tests {
     use crate::util::Hash256;
     use hex;
     use std::io::Cursor;
+
+    /// Before Genesis a transaction may be at most 1 MB (`bad-txns-oversize`).
+    /// A test cannot mine a mainnet header, so this checks the block body.
+    #[test]
+    fn a_transaction_over_1_mb_is_rejected_before_genesis() {
+        use crate::script::op_codes::OP_1;
+        let point = OutPoint {
+            hash: Hash256([7; 32]),
+            index: 0,
+        };
+        let mut utxos = LinkedHashMap::new();
+        utxos.insert(
+            point.clone(),
+            TxOut {
+                satoshis: 1_000,
+                lock_script: Script(vec![OP_1]),
+            },
+        );
+        let sized = |size: usize| {
+            let mut tx = Tx {
+                version: 1,
+                inputs: vec![TxIn {
+                    prev_output: point.clone(),
+                    unlock_script: Script::new(),
+                    sequence: 0xffffffff,
+                }],
+                outputs: vec![TxOut {
+                    satoshis: 900,
+                    lock_script: Script(vec![OP_1; size]),
+                }],
+                lock_time: 0,
+            };
+            // Shrink the script by the rest of the transaction's bytes.
+            let overhead = tx.size() - size;
+            tx.outputs[0].lock_script = Script(vec![OP_1; size - overhead]);
+            assert_eq!(tx.size(), size);
+            tx
+        };
+        let none = HashSet::new();
+        let height = 100_000;
+        let at_limit = block_containing(sized(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS));
+        at_limit
+            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
+            .unwrap();
+        let over = block_containing(sized(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS + 1));
+        let err = over
+            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bad-txns-oversize"), "{err}");
+        // From Genesis the same transaction is fine.
+        over.validate_unmined(
+            crate::util::GENESIS_UPGRADE_HEIGHT_MAINNET,
+            Network::BSV_Mainnet,
+            &utxos,
+            &none,
+        )
+        .unwrap();
+    }
+
+    /// Mainnet block 1, which spends nothing, is valid at height 1.
+    #[test]
+    fn mainnet_block_1_is_valid() {
+        let b = hex::decode("010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e61bc6649ffff001d01e362990101000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0704ffff001d0104ffffffff0100f2052a0100000043410496b538e853519c726a2c91e61ec11600ae1390813a627c66fb8be7947be63c52da7589379515d4e0a604f8141781e62294721166bf621e73a82cbf2342c858eeac00000000").unwrap();
+        let block = Block::read(&mut Cursor::new(&b)).unwrap();
+        block
+            .validate(
+                1,
+                Network::BSV_Mainnet,
+                &LinkedHashMap::new(),
+                &HashSet::new(),
+            )
+            .unwrap();
+        // One satoshi more in the coinbase is too much.
+        let mut rich = block.clone();
+        rich.txns[0].outputs[0].satoshis += 1;
+        rich.header.merkle_root = rich.merkle_root();
+        let err = rich
+            .validate_unmined(
+                1,
+                Network::BSV_Mainnet,
+                &LinkedHashMap::new(),
+                &HashSet::new(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bad-cb-amount"), "{err}");
+    }
 
     #[test]
     fn read_bytes() {

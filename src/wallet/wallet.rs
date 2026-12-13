@@ -13,7 +13,7 @@ use crate::{
         sighash::{sighash, sighash_checksig_index, uses_constant_digest, SigHashCache},
     },
     util::{hash160, ChainGangError, Hash256},
-    wallet::base58_checksum::{decode_base58_checksum, encode_base58_checksum},
+    wallet::base58_checksum::{decode_base58_checksum_zeroizing, encode_base58_checksum},
 };
 
 /// WIF version byte prefix for mainnet private keys.
@@ -24,12 +24,19 @@ pub const TEST_PRIVATE_KEY: u8 = 0xef;
 const MAIN_PUBKEY_HASH: u8 = 0x00;
 const TEST_PUBKEY_HASH: u8 = 0x6f;
 
-/// Decodes a WIF string into its network and signing key.
-pub fn wif_to_network_and_private_key(wif: &str) -> Result<(Network, SigningKey), ChainGangError> {
-    let decode = decode_base58_checksum(wif)?;
-    // Get first byte
-    let prefix: u8 = *decode
-        .first()
+/// Decodes a WIF string into its network, signing key and whether the key's
+/// public key is compressed.
+///
+/// As in the node (`CBitcoinSecret::IsValid`), the payload after the version
+/// byte must be 32 bytes (an uncompressed key) or 33 ending in `0x01` (a
+/// compressed one). Anything else is rejected, rather than, as before,
+/// shorter payloads being left-padded into a different key.
+pub fn decode_wif(wif: &str) -> Result<(Network, SigningKey, bool), ChainGangError> {
+    // The decoded bytes, and the key slice taken from them, are wiped when
+    // dropped
+    let decode = decode_base58_checksum_zeroizing(wif)?;
+    let (&prefix, payload) = decode
+        .split_first()
         .ok_or(ChainGangError::BadData("Invalid wif length".to_string()))?;
     let network: Network = match prefix {
         MAIN_PRIVATE_KEY => Network::BSV_Mainnet,
@@ -40,17 +47,25 @@ pub fn wif_to_network_and_private_key(wif: &str) -> Result<(Network, SigningKey)
             )));
         }
     };
-    // Remove prefix byte and, if present, compression flag.
-    let last_byte: u8 = *decode
-        .last()
-        .ok_or(ChainGangError::BadData("Invalid wif length".to_string()))?;
-    let compressed: bool = wif.len() == 52 && last_byte == 1u8;
-    let private_key_as_bytes: Vec<u8> = if compressed {
-        decode[1..decode.len() - 1].to_vec()
-    } else {
-        decode[1..].to_vec()
+    let (key_bytes, compressed) = match payload {
+        [key @ .., 1] if key.len() == 32 => (key, true),
+        key if key.len() == 32 => (key, false),
+        _ => {
+            return Err(ChainGangError::BadData(
+                "Invalid wif: the key must be 32 bytes, or 33 ending in 0x01".to_string(),
+            ))
+        }
     };
-    let private_key = SigningKey::from_slice(&private_key_as_bytes)?;
+    let private_key = SigningKey::from_slice(key_bytes)?;
+    Ok((network, private_key, compressed))
+}
+
+/// Decodes a WIF string into its network and signing key.
+///
+/// Drops whether the key is compressed; use [`decode_wif`] or
+/// [`Wallet::from_wif`] where the public key or address matters.
+pub fn wif_to_network_and_private_key(wif: &str) -> Result<(Network, SigningKey), ChainGangError> {
+    let (network, private_key, _) = decode_wif(wif)?;
     Ok((network, private_key))
 }
 
@@ -148,27 +163,36 @@ pub struct Wallet {
     pub public_key: VerifyingKey,
     /// The network this key belongs to.
     pub network: Network,
+    /// Whether the public key is serialised compressed (33 bytes) or
+    /// uncompressed (65). It decides the address, the locking script and the
+    /// key pushed when signing. A WIF records it; keys from anywhere else are
+    /// compressed.
+    pub compressed: bool,
 }
 
 impl Wallet {
     /// Creates a wallet from a WIF-encoded private key.
     pub fn from_wif(wif_key: &str) -> Result<Self, ChainGangError> {
-        let (network, private_key) = wif_to_network_and_private_key(wif_key)?;
+        let (network, private_key, compressed) = decode_wif(wif_key)?;
         let public_key = *private_key.verifying_key();
 
         Ok(Wallet {
             private_key,
             public_key,
             network,
+            compressed,
         })
     }
 
-    /// Creates a wallet from an existing key pair and network.
+    /// Creates a wallet from an existing key pair and network, with a
+    /// compressed public key. Set [`Wallet::compressed`] to `false` for an
+    /// uncompressed one.
     pub fn new(private_key: SigningKey, public_key: VerifyingKey, network: Network) -> Self {
         Wallet {
             private_key,
             public_key,
             network,
+            compressed: true,
         }
     }
 
@@ -182,21 +206,36 @@ impl Wallet {
             ));
         }
         let network = key.network()?;
-        let private_key = SigningKey::from_slice(&key.private_key()?)?;
+        let private_key_bytes = zeroize::Zeroizing::new(key.private_key()?);
+        let private_key = SigningKey::from_slice(&*private_key_bytes)?;
         let public_key = *private_key.verifying_key();
+        // BIP-32 keys are always compressed
         Ok(Wallet {
             private_key,
             public_key,
             network,
+            compressed: true,
         })
     }
 
     /// Returns the P2PKH address for this wallet's public key.
     pub fn get_address(&self) -> Result<String, ChainGangError> {
-        public_key_to_address(&self.public_key_serialize(), self.network)
+        public_key_to_address(&self.public_key_bytes(), self.network)
     }
 
-    /// Returns the 33-byte compressed SEC1 encoding of the public key.
+    /// Returns the SEC1 encoding of the public key that this wallet's address,
+    /// locking script and signatures use: 33 bytes if [`Wallet::compressed`],
+    /// otherwise 65.
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        self.public_key
+            .to_sec1_point(self.compressed)
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// Returns the 33-byte compressed SEC1 encoding of the public key,
+    /// whatever [`Wallet::compressed`] says. For the key this wallet's address
+    /// uses, call [`Wallet::public_key_bytes`].
     pub fn public_key_serialize(&self) -> [u8; 33] {
         let vk_bytes = self.public_key.to_sec1_bytes();
         let vk_vec = vk_bytes.to_vec();
@@ -205,14 +244,12 @@ impl Wallet {
 
     /// Returns the P2PKH locking script for this wallet's public key.
     pub fn get_locking_script(&self) -> Script {
-        let serial = self.public_key_serialize();
-        p2pkh_script(&hash160(&serial).0)
+        p2pkh_script(&hash160(&self.public_key_bytes()).0)
     }
 
     /// Builds a P2PKH unlocking script from `signature` and this wallet's public key.
     pub fn create_unlock_script(&self, signature: &[u8]) -> Script {
-        let public_key = self.public_key_serialize();
-        create_unlock_script(signature, &public_key)
+        create_unlock_script(signature, &self.public_key_bytes())
     }
 
     /// Signs a precomputed sighash with this wallet's private key.
@@ -230,7 +267,8 @@ impl Wallet {
         sighash_flags: u8,
     ) -> Result<Vec<u8>, ChainGangError> {
         // Get private key
-        let private_key_as_bytes: [u8; 32] = self.private_key.to_bytes().into();
+        let private_key_as_bytes: zeroize::Zeroizing<[u8; 32]> =
+            zeroize::Zeroizing::new(self.private_key.to_bytes().into());
         let signature = generate_signature(&private_key_as_bytes, &sighash, sighash_flags)?;
         Ok(signature)
     }
