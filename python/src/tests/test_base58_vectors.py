@@ -48,15 +48,21 @@ class Base58KeysValidTest(unittest.TestCase):
                 self.assertEqual(wif_to_bytes(encoded), bytes.fromhex(payload))
                 self.assertEqual(Wallet(encoded).get_network(), network)
 
-    def test_compressed_private_keys_encode_back(self):
-        # bytes_to_wif and Wallet.to_wif always produce the compressed form
+    def test_private_keys_encode_back(self):
+        # Wallet.to_wif keeps the wallet's compression flag, so every vector
+        # round-trips; bytes_to_wif always produces the compressed form
         for encoded, payload, meta in self.rows:
-            if not (meta["isPrivkey"] and meta["isCompressed"]):
+            if not meta["isPrivkey"]:
                 continue
             network = "BSV_Testnet" if meta["isTestnet"] else "BSV_Mainnet"
             with self.subTest(wif=encoded):
-                self.assertEqual(bytes_to_wif(bytes.fromhex(payload), network), encoded)
-                self.assertEqual(Wallet(encoded).to_wif(), encoded)
+                wallet = Wallet(encoded)
+                self.assertEqual(wallet.to_wif(), encoded)
+                self.assertEqual(wallet.is_compressed(), meta["isCompressed"])
+                key_len = 33 if meta["isCompressed"] else 65
+                self.assertEqual(len(bytes.fromhex(wallet.get_public_key_as_hexstr())), key_len)
+                if meta["isCompressed"]:
+                    self.assertEqual(bytes_to_wif(bytes.fromhex(payload), network), encoded)
 
 
 class Base58KeysInvalidTest(unittest.TestCase):
