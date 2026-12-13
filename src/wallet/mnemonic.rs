@@ -151,9 +151,9 @@ pub fn mnemonic_encode(data: &[u8], word_list: &[String]) -> Result<Vec<String>,
 
 /// Decodes a mnemonic into data using BIP-39.
 ///
-/// The mnemonic must have 12, 15, 18, 21 or 24 words. Each word is
-/// NFKD-normalised before it is looked up, so `word_list` must be in NFKD, as
-/// the lists from [`load_wordlist`] are.
+/// The mnemonic must have 12, 15, 18, 21 or 24 words and `word_list` must
+/// have 2048 words. Each word is NFKD-normalised before it is looked up, so
+/// `word_list` must be in NFKD, as the lists from [`load_wordlist`] are.
 pub fn mnemonic_decode(
     mnemonic: &[String],
     word_list: &[String],
@@ -164,6 +164,13 @@ pub fn mnemonic_decode(
         return Err(ChainGangError::BadArgument(format!(
             "Mnemonic has {} words; BIP-39 allows 12, 15, 18, 21 or 24",
             mnemonic.len()
+        )));
+    }
+    // Each word carries 11 bits, so an index of 2048 or more would not fit.
+    if word_list.len() != 2048 {
+        return Err(ChainGangError::BadArgument(format!(
+            "Word list has {} words; BIP-39 lists have 2048",
+            word_list.len()
         )));
     }
     let mut bits = Bits::with_capacity(mnemonic.len() * 11);

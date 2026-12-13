@@ -163,3 +163,20 @@ fn encode_rejects_a_word_list_that_is_not_2048_words() {
     let msg = bad_argument(mnemonic_encode(&[0u8; 16], &list[..1024]));
     assert!(msg.contains("2048"), "{msg}");
 }
+
+#[test]
+fn decode_rejects_a_word_list_that_is_not_2048_words() {
+    // Every word of ABANDON_12 is among the first four of the list, so without
+    // the length check a shorter or longer list would decode it.
+    let list = load_wordlist(Wordlist::English);
+    let words = mnemonic_parse(ABANDON_12);
+    assert_eq!(mnemonic_decode(&words, &list).unwrap(), vec![0u8; 16]);
+
+    let msg = bad_argument(mnemonic_decode(&words, &list[..1024]));
+    assert!(msg.contains("2048"), "{msg}");
+
+    let mut longer = list.clone();
+    longer.push("extra".to_string());
+    let msg = bad_argument(mnemonic_decode(&words, &longer));
+    assert!(msg.contains("2048"), "{msg}");
+}
