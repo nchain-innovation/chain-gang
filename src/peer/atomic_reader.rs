@@ -398,7 +398,7 @@ mod test {
     #[test]
     fn oversize_payload_is_rejected_from_the_header_alone() {
         let size = MAX_PAYLOAD_SIZE + 1;
-        let wire = header_only(crate::messages::commands::TX, MAGIC, size);
+        let wire = header_only(crate::messages::commands::PING, MAGIC, size);
         match first_result(wire) {
             Err(ChainGangError::BadData(m)) => assert!(m.contains("size"), "{m}"),
             other => panic!("expected Bad size, got {other:?}"),

@@ -259,7 +259,8 @@ impl Message {
         header: &MessageHeader,
     ) -> Result<Self, ChainGangError> {
         Self::check_payload_size(header)?;
-        // payload_size is unbounded for BLOCK, so the buffer grows with the
+        // payload_size may be up to u32::MAX for block-like commands and
+        // 1 GB for tx (see MessageHeader::max_payload_size), so the buffer grows with the
         // bytes that arrive rather than being sized from it (#164).
         let payload = read_exact_vec(reader, u64::from(header.payload_size), "message payload")?;
         Self::from_payload(header, payload)
