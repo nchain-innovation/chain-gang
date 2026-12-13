@@ -174,7 +174,7 @@ pub fn mnemonic_decode(
         )));
     }
     let mut bits = Bits::with_capacity(mnemonic.len() * 11);
-    for word in mnemonic {
+    for (position, word) in mnemonic.iter().enumerate() {
         // A linear search, not `binary_search`: the BIP-39 lists are in their
         // published order, and the Chinese, Japanese, Spanish and French ones
         // are not in byte order (#275). 2048 short comparisons per word is
@@ -182,7 +182,14 @@ pub fn mnemonic_decode(
         let normalised = nfkd(word);
         let value = match word_list.iter().position(|w| *w == normalised) {
             Some(value) => value,
-            None => return Err(ChainGangError::BadArgument(format!("Bad word: {word}"))),
+            // Give the position, not the word: an unknown word is usually a
+            // misspelt seed word, and error text ends up in logs (#286).
+            None => {
+                return Err(ChainGangError::BadArgument(format!(
+                    "Word {} of the mnemonic is not in the word list",
+                    position + 1
+                )))
+            }
         };
         let word_bits = Bits::from_slice(&[(value >> 3) as u8, ((value & 7) as u8) << 5], 11);
         bits.append(&word_bits);

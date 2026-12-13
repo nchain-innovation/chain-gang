@@ -96,19 +96,37 @@ pub fn network_and_private_key_to_wif(
     Ok(bytes_to_wif(&private_key.to_bytes(), prefix))
 }
 
+/// Hex-decodes a private key without quoting it in the error.
+///
+/// `hex`'s own error names the invalid character, which here is a character
+/// of the key, so give its position only (#286).
+fn private_key_from_hex(hexstr: &str) -> Result<Vec<u8>, ChainGangError> {
+    hex::decode(hexstr).map_err(|e| {
+        ChainGangError::BadData(match e {
+            hex::FromHexError::InvalidHexCharacter { index, .. } => {
+                format!("Invalid hex character at position {index}")
+            }
+            e => e.to_string(),
+        })
+    })
+}
+
 /// Decodes a base58 address to the 20-byte hash it carries.
 ///
 /// Takes no network, so accepts a P2PKH or P2SH address for mainnet or testnet
 /// (regtest and STN share testnet's version bytes). Anything else with a valid
 /// checksum, such as a WIF private key, is an error rather than a "hash" of the
 /// wrong length that would build an unspendable locking script.
+///
+/// Errors never quote `address`: a WIF or xprv passed here by mistake would
+/// otherwise end up in the error text (#286).
 pub fn address_to_public_key_hash(address: &str) -> Result<Vec<u8>, ChainGangError> {
     let decoded = decode_base58_checksum(address)?;
     let (version, hash) = match decoded.split_first() {
         Some((version, hash)) if hash.len() == 20 => (*version, hash),
         _ => {
             return Err(ChainGangError::BadData(format!(
-                "Address '{address}' decodes to {} bytes, not a version byte and a 20-byte hash.",
+                "Address decodes to {} bytes, not a version byte and a 20-byte hash.",
                 decoded.len()
             )))
         }
@@ -118,7 +136,7 @@ pub fn address_to_public_key_hash(address: &str) -> Result<Vec<u8>, ChainGangErr
         .any(|n| version == n.addr_pubkeyhash_flag() || version == n.addr_script_flag());
     if !is_address_version {
         return Err(ChainGangError::BadData(format!(
-            "Address '{address}' has version byte {version:#04x}, which is not a P2PKH or P2SH address version."
+            "Address has version byte {version:#04x}, which is not a P2PKH or P2SH address version."
         )));
     }
     Ok(hash.to_vec())
@@ -307,8 +325,10 @@ impl PyWallet {
 
     #[classmethod]
     fn from_hexstr(_cls: &Bound<'_, PyType>, network: &str, hexstr: &str) -> PyResult<Self> {
-        let key_bytes = hex::decode(hexstr).map_err(|e| ChainGangError::BadData(e.to_string()))?;
-        Ok(wallet_from_key_bytes(network, &key_bytes)?)
+        Ok(wallet_from_key_bytes(
+            network,
+            &private_key_from_hex(hexstr)?,
+        )?)
     }
 
     #[classmethod]
@@ -373,6 +393,34 @@ mod tests {
         let mut payload = vec![0x01];
         payload.extend_from_slice(&[0x5a; 20]);
         assert!(address_to_public_key_hash(&encode_base58_checksum(&payload)).is_err());
+    }
+
+    #[test]
+    fn address_to_public_key_hash_errors_do_not_echo_the_input() {
+        // A WIF passed where an address is expected: wrong length
+        let wif = bytes_to_wif(&[0x42u8; 32], MAIN_PRIVATE_KEY);
+        let err = address_to_public_key_hash(&wif).unwrap_err().to_string();
+        assert!(!err.contains(&wif), "error echoes the input: {err}");
+        assert!(err.contains("34 bytes"), "{err}");
+        // Right length, wrong version byte
+        let mut payload = vec![0x01];
+        payload.extend_from_slice(&[0x5a; 20]);
+        let input = encode_base58_checksum(&payload);
+        let err = address_to_public_key_hash(&input).unwrap_err().to_string();
+        assert!(!err.contains(&input), "error echoes the input: {err}");
+        assert!(err.contains("0x01"), "{err}");
+    }
+
+    #[test]
+    fn private_key_hex_errors_do_not_quote_the_character() {
+        let mut hexstr = "42".repeat(32);
+        hexstr.replace_range(20..21, "g");
+        let err = private_key_from_hex(&hexstr).unwrap_err().to_string();
+        assert!(!err.contains('g'), "error quotes the bad character: {err}");
+        assert!(err.contains("position 20"), "{err}");
+        // An odd length says nothing about the key's characters
+        assert!(private_key_from_hex("abc").is_err());
+        assert_eq!(private_key_from_hex(&"42".repeat(32)).unwrap(), [0x42; 32]);
     }
     use crate::util::hash160;
     use k256::SecretKey;

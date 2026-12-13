@@ -116,6 +116,8 @@ pub use self::reject::{
     REJECT_INVALID, REJECT_MALFORMED, REJECT_NONSTANDARD, REJECT_OBSOLETE,
 };
 pub use self::send_cmpct::SendCmpct;
+#[cfg(feature = "interface")]
+pub(crate) use self::tx::money_range;
 pub use self::tx::{Tx, MAX_SATOSHIS};
 pub use self::tx_in::TxIn;
 pub use self::tx_out::TxOut;

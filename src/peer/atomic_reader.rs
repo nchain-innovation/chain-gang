@@ -1,139 +1,416 @@
 use std::io;
 use std::io::Read;
 
-const MAX_BUFFER_SIZE_USIZE: usize = 2147483647;
+use crate::messages::{Message, MessageHeader, MAX_PAYLOAD_SIZE};
+use crate::util::{ChainGangError, Serializable};
 
-/// Wraps a reader so reads become all-or-nothing
+/// Most bytes asked of the socket in one read.
+const SCRATCH_LEN: usize = 64 * 1024;
+
+/// Reads P2P messages all-or-nothing, keeping a message's bytes across
+/// timeouts.
+///
+/// Bytes are appended to one buffer as they arrive. A timeout leaves them
+/// there, and the next [`read_message`] carries on where it stopped, so
+/// nothing already taken from the socket is lost (#272). Once the header has
+/// been parsed it is set aside and the buffer holds only the payload, which is
+/// handed to [`Message::from_payload`] without a copy. The buffer grows with
+/// the bytes that arrive, never with a declared length (#164).
 pub struct AtomicReader<'a> {
+    /// The current message's header, once all of it has arrived.
+    header: Option<MessageHeader>,
+    /// The header's bytes until it is complete, then the payload's.
     buf: Vec<u8>,
+    /// Each socket read lands here, and only the bytes that arrived are
+    /// appended to `buf`.
+    scratch: Box<[u8]>,
     reader: &'a mut dyn Read,
 }
 
 impl<'a> AtomicReader<'a> {
     pub fn new(reader: &'a mut dyn Read) -> AtomicReader<'a> {
-        let buf = Vec::new();
-        AtomicReader { buf, reader }
+        AtomicReader {
+            header: None,
+            buf: Vec::new(),
+            scratch: vec![0; SCRATCH_LEN].into_boxed_slice(),
+            reader,
+        }
+    }
+
+    /// Reads until `buf` holds `n` bytes, never past them.
+    fn fill(&mut self, n: usize) -> io::Result<()> {
+        while self.buf.len() < n {
+            let want = (n - self.buf.len()).min(SCRATCH_LEN);
+            match self.reader.read(&mut self.scratch[..want]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::NotConnected, "Disconnected")),
+                Ok(k) => self.buf.extend_from_slice(&self.scratch[..k]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the next message's header and payload, or `Ok(None)` if the
+    /// reader timed out first. The payload is the buffer itself, handed over.
+    fn read_frame(
+        &mut self,
+        magic: [u8; 4],
+    ) -> Result<Option<(MessageHeader, Vec<u8>)>, ChainGangError> {
+        if self.header.is_none() {
+            if let Err(e) = self.fill(MessageHeader::SIZE) {
+                return timeout_or_error(e);
+            }
+            let header = MessageHeader::read(&mut &self.buf[..])?;
+            header.validate(magic, MAX_PAYLOAD_SIZE)?;
+            Message::check_payload_size(&header)?;
+            self.buf.clear();
+            self.header = Some(header);
+        }
+        let size = self.header.as_ref().map_or(0, |h| h.payload_size as usize);
+        if let Err(e) = self.fill(size) {
+            return timeout_or_error(e);
+        }
+        match self.header.take() {
+            Some(header) => Ok(Some((header, std::mem::take(&mut self.buf)))),
+            None => Ok(None),
+        }
     }
 }
 
-impl Read for AtomicReader<'_> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let buf_len = self.buf.len();
-        let out_len = out.len();
-        if buf_len >= out_len {
-            // If we have enough in the buffer already, use it
-            out.clone_from_slice(&self.buf[0..out_len]);
-            self.buf = self.buf[out_len..].to_vec();
-            Ok(out_len)
-        } else if buf_len > 0 {
-            // Copy what we have and try to read the rest
-            out[0..buf_len].clone_from_slice(&self.buf[0..]);
+/// A timeout means "nothing yet, try again": TimedOut or WouldBlock,
+/// depending on the platform. Anything else ends the connection.
+fn timeout_or_error<T>(e: io::Error) -> Result<Option<T>, ChainGangError> {
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Ok(None),
+        _ => Err(e.into()),
+    }
+}
 
-            // Check the size of this read
-            let size = if (out_len - buf_len) > MAX_BUFFER_SIZE_USIZE {
-                self.reader
-                    .read(&mut out[buf_len..buf_len + MAX_BUFFER_SIZE_USIZE])?
-            } else {
-                self.reader.read(&mut out[buf_len..])?
-            };
-
-            if size == 0 {
-                Err(io::Error::new(io::ErrorKind::NotConnected, "Disconnected"))
-            } else if buf_len + size < out_len {
-                // Didn't read enough. Put what we read into the buffer.
-                self.buf.extend_from_slice(&out[buf_len..buf_len + size]);
-                Err(io::Error::new(io::ErrorKind::TimedOut, "Incomplete read"))
-            } else {
-                // Read enough. Clear the buffer and return.
-                self.buf = Vec::new();
-                Ok(out_len)
-            }
-        } else {
-            // Check the size of this read
-            let size = if out_len > MAX_BUFFER_SIZE_USIZE {
-                self.reader.read(&mut out[0..MAX_BUFFER_SIZE_USIZE])?
-            } else {
-                self.reader.read(&mut out[0..])?
-            };
-
-            if size == 0 {
-                Err(io::Error::new(io::ErrorKind::NotConnected, "Disconnected"))
-            } else if size < out_len {
-                // Didn't read enough. Put what we read into the buffer.
-                self.buf.extend_from_slice(&out[0..size]);
-                Err(io::Error::new(io::ErrorKind::TimedOut, "Incomplete read"))
-            } else {
-                // Read enough. Return.
-                Ok(out_len)
-            }
-        }
+/// Reads the next whole message, or `Ok(None)` if the reader timed out first.
+///
+/// After a timeout, call again: reading resumes where it stopped, and the
+/// bytes that arrived before the timeout are kept.
+pub fn read_message(
+    reader: &mut AtomicReader,
+    magic: [u8; 4],
+) -> Result<Option<Message>, ChainGangError> {
+    match reader.read_frame(magic)? {
+        Some((header, payload)) => Message::from_payload(&header, payload).map(Some),
+        None => Ok(None),
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::messages::{OutPoint, Ping, Tx, TxIn, TxOut};
+    use crate::script::Script;
+    use crate::util::Hash256;
     use std::io::Cursor;
 
+    const MAGIC: [u8; 4] = [0xe3, 0xe1, 0xf3, 0xe8];
+
+    /// Socket model: bytes arrive in installments, and a read with nothing
+    /// buffered times out once before the next installment arrives. Reads
+    /// return at most `max_read` bytes, as a socket returns what it has.
+    struct Installments {
+        data: Vec<u8>,
+        pos: usize,
+        arrived: usize,
+        schedule: Vec<usize>,
+        next: usize,
+        max_read: usize,
+    }
+
+    impl Installments {
+        fn new(data: Vec<u8>, schedule: Vec<usize>, max_read: usize) -> Self {
+            Installments {
+                data,
+                pos: 0,
+                arrived: 0,
+                schedule,
+                next: 0,
+                max_read,
+            }
+        }
+    }
+
+    impl Read for Installments {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.pos < self.arrived {
+                let n = out.len().min(self.arrived - self.pos).min(self.max_read);
+                out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if self.next < self.schedule.len() {
+                self.arrived = self.schedule[self.next];
+                self.next += 1;
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "timeout"));
+            }
+            Ok(0)
+        }
+    }
+
+    fn tx_with_script(script_len: usize) -> Tx {
+        Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_output: OutPoint {
+                    hash: Hash256([1; 32]),
+                    index: 0,
+                },
+                unlock_script: Script::new(),
+                sequence: u32::MAX,
+            }],
+            outputs: vec![TxOut {
+                satoshis: 0,
+                lock_script: Script(vec![0x6a; script_len]),
+            }],
+            lock_time: 0,
+        }
+    }
+
+    /// Reads every message off `wire`, as the peer loop does, and returns them.
+    fn read_all(wire: Vec<u8>, schedule: Vec<usize>, max_read: usize) -> Vec<Message> {
+        let mut sock = Installments::new(wire, schedule, max_read);
+        let mut reader = AtomicReader::new(&mut sock);
+        let mut messages = Vec::new();
+        loop {
+            match read_message(&mut reader, MAGIC) {
+                Ok(Some(m)) => messages.push(m),
+                Ok(None) => continue,
+                Err(ChainGangError::IoError(e)) if e.kind() == io::ErrorKind::NotConnected => {
+                    return messages
+                }
+                Err(e) => panic!("stream lost sync: {e:?}"),
+            }
+        }
+    }
+
+    /// The case from #272: a payload delivered in installments used to be
+    /// lost, and the stream desynchronised.
     #[test]
-    fn read() {
-        let mut o = [0; 10];
+    fn payload_split_across_reads_is_not_lost() {
+        for script_len in [200usize, 5_000, 100_000, 1_000_000] {
+            let tx = tx_with_script(script_len);
+            let mut wire = Vec::new();
+            Message::Tx(tx.clone()).write(&mut wire, MAGIC).unwrap();
+            // A second message after it shows the stream stays in step.
+            Message::Ping(Ping { nonce: 7 })
+                .write(&mut wire, MAGIC)
+                .unwrap();
+            let total = wire.len();
+            let first = total - 32;
+            let h = 24;
+            let segments: Vec<usize> = (1..)
+                .map(|i| (i * 1460).min(total))
+                .take_while(|&x| x < total)
+                .chain([total])
+                .collect();
+            let cases: Vec<(&str, Vec<usize>)> = vec![
+                ("all at once", vec![total]),
+                ("inside the header", vec![10, total]),
+                ("10 bytes into the payload", vec![h + 10, total]),
+                (
+                    "1,000 bytes into the payload",
+                    vec![h + 1_000.min(first - h - 1), total],
+                ),
+                ("half way", vec![h + (first - h) / 2, total]),
+                ("one byte short", vec![first - 1, total]),
+                ("between the messages", vec![first, total]),
+                ("1,460-byte segments", segments),
+            ];
+            for (label, schedule) in cases {
+                // Tiny reads on the large messages only add run time.
+                let reads: &[usize] = if script_len > 10_000 {
+                    &[usize::MAX, 1460]
+                } else {
+                    &[usize::MAX, 1460, 7]
+                };
+                for &max_read in reads {
+                    let got = read_all(wire.clone(), schedule.clone(), max_read);
+                    let what =
+                        format!("{script_len}-byte script, split {label}, reads of {max_read}");
+                    assert_eq!(got.len(), 2, "{what}");
+                    assert!(matches!(&got[0], Message::Tx(t) if *t == tx), "{what}");
+                    assert!(
+                        matches!(&got[1], Message::Ping(p) if p.nonce == 7),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
 
-        // Success: Read expected
-        let v = vec![0; 10];
-        let mut c = Cursor::new(&v);
-        let mut r = AtomicReader::new(&mut c);
-        assert!(r.read(&mut o).is_ok());
+    /// Over a real socket set up as the peer loop's is (blocking, no read
+    /// timeout), a large message sent in pieces arrives in short reads. The
+    /// old reader turned each short read into a timeout and lost the payload.
+    #[test]
+    fn large_message_over_a_blocking_socket() {
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::Duration;
 
-        // Success: Read less than expected
-        let v = vec![0; 12];
-        let mut c = Cursor::new(&v);
-        let mut r = AtomicReader::new(&mut c);
-        assert!(r.read(&mut o).is_ok());
+        let tx = tx_with_script(500_000);
+        let mut wire = Vec::new();
+        Message::Tx(tx.clone()).write(&mut wire, MAGIC).unwrap();
+        Message::Ping(Ping { nonce: 9 })
+            .write(&mut wire, MAGIC)
+            .unwrap();
 
-        // Success: Read buffered
-        let v = vec![0; 0];
-        let mut c = Cursor::new(&v);
-        let mut r = AtomicReader::new(&mut c);
-        r.buf = vec![1; 10];
-        assert!(r.read(&mut o).is_ok());
-        assert!(r.buf.is_empty());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_nodelay(true).unwrap();
+            for chunk in wire.chunks(64 * 1024) {
+                std::io::Write::write_all(&mut sock, chunk).unwrap();
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
 
-        // Success: Read partially buffered
-        let v = vec![0; 6];
-        let mut c = Cursor::new(&v);
-        let mut r = AtomicReader::new(&mut c);
-        r.buf = vec![1; 4];
-        assert!(r.read(&mut o).is_ok());
-        assert!(o == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0]);
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(None).unwrap();
+        let mut reader = AtomicReader::new(&mut sock);
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            if let Some(m) = read_message(&mut reader, MAGIC).unwrap() {
+                got.push(m);
+            }
+        }
+        sender.join().unwrap();
+        assert!(matches!(&got[0], Message::Tx(t) if *t == tx));
+        assert!(matches!(&got[1], Message::Ping(p) if p.nonce == 9));
+    }
 
-        // Error: Read empty
-        let v = vec![0; 0];
-        let mut c = Cursor::new(&v);
-        let mut r = AtomicReader::new(&mut c);
-        assert!(r.read(&mut o).is_err());
+    #[test]
+    fn buffer_holds_only_the_current_message() {
+        let mut wire = Vec::new();
+        for nonce in 0..3 {
+            Message::Ping(Ping { nonce })
+                .write(&mut wire, MAGIC)
+                .unwrap();
+        }
+        let mut c = Cursor::new(&wire);
+        let mut reader = AtomicReader::new(&mut c);
+        for nonce in 0..3 {
+            let m = read_message(&mut reader, MAGIC).unwrap().unwrap();
+            assert!(matches!(m, Message::Ping(p) if p.nonce == nonce));
+            assert!(reader.header.is_none());
+            assert!(reader.buf.is_empty());
+        }
+    }
 
-        // Error: Read incomplete
-        let v = vec![0; 9];
-        let mut c = Cursor::new(&v);
-        let mut r = AtomicReader::new(&mut c);
-        assert!(r.read(&mut o).is_err());
-        assert!(r.buf.len() == 9);
+    /// The payload is the reader's own buffer, handed over: the reader keeps
+    /// no second copy while the message is parsed.
+    #[test]
+    fn payload_is_handed_over_not_copied() {
+        let tx = tx_with_script(100_000);
+        let mut wire = Vec::new();
+        Message::Tx(tx).write(&mut wire, MAGIC).unwrap();
+        let total = wire.len();
+        let mut sock = Installments::new(wire, vec![total / 2, total], 1460);
+        let mut reader = AtomicReader::new(&mut sock);
+        let frame = loop {
+            if let Some(frame) = reader.read_frame(MAGIC).unwrap() {
+                break frame;
+            }
+        };
+        assert_eq!(frame.1.len(), total - MessageHeader::SIZE);
+        assert_eq!(reader.buf.capacity(), 0, "the reader kept its buffer");
+    }
 
-        // Error: Read buffered and incomplete
-        let v = vec![0; 0];
-        let mut c = Cursor::new(&v);
-        let mut r = AtomicReader::new(&mut c);
-        r.buf = vec![1; 9];
-        assert!(r.read(&mut o).is_err());
-        assert!(r.buf.len() == 9);
+    /// A header may declare a payload of up to 4 GB for a block. The buffer
+    /// must grow with the bytes that arrive, not with that (#164).
+    #[test]
+    fn declared_size_does_not_size_the_buffer() {
+        let header = MessageHeader {
+            magic: MAGIC,
+            command: crate::messages::commands::BLOCK,
+            payload_size: u32::MAX,
+            checksum: [0; 4],
+        };
+        let mut wire = Vec::new();
+        header.write(&mut wire).unwrap();
+        wire.extend_from_slice(&[0; 1000]);
+        let arrived = wire.len();
+        let mut sock = Installments::new(wire, vec![arrived], usize::MAX);
+        let mut reader = AtomicReader::new(&mut sock);
+        // The installment arrives, then the stream ends.
+        let mut result = Ok(None);
+        for _ in 0..10 {
+            result = reader.read_frame(MAGIC);
+            if !matches!(result, Ok(None)) {
+                break;
+            }
+            assert!(
+                reader.buf.capacity() < 64 * 1024,
+                "{}",
+                reader.buf.capacity()
+            );
+        }
+        assert_eq!(reader.buf.len(), 1000);
+        assert!(
+            reader.buf.capacity() < 64 * 1024,
+            "{}",
+            reader.buf.capacity()
+        );
+        assert!(result.is_err(), "the stream ended part-way through");
+    }
 
-        // Error: Read partially buffered and incomplete
-        let v = vec![0; 6];
-        let mut c = Cursor::new(&v);
-        let mut r = AtomicReader::new(&mut c);
-        r.buf = vec![1; 3];
-        assert!(r.read(&mut o).is_err());
-        assert!(r.buf.len() == 9);
+    /// The header of a message with no payload bytes behind it.
+    fn header_only(command: [u8; 12], magic: [u8; 4], payload_size: u32) -> Vec<u8> {
+        let header = MessageHeader {
+            magic,
+            command,
+            payload_size,
+            checksum: [0; 4],
+        };
+        let mut wire = Vec::new();
+        header.write(&mut wire).unwrap();
+        wire
+    }
+
+    /// The first thing `read_message` returns other than a timeout.
+    fn first_result(wire: Vec<u8>) -> Result<Option<Message>, ChainGangError> {
+        let n = wire.len();
+        let mut sock = Installments::new(wire, vec![n], usize::MAX);
+        let mut reader = AtomicReader::new(&mut sock);
+        loop {
+            match read_message(&mut reader, MAGIC) {
+                Ok(None) => continue,
+                other => return other,
+            }
+        }
+    }
+
+    #[test]
+    fn bad_magic_is_rejected_from_the_header_alone() {
+        let wire = header_only(crate::messages::commands::PING, [0; 4], 8);
+        match first_result(wire) {
+            Err(ChainGangError::BadData(m)) => assert!(m.contains("magic"), "{m}"),
+            other => panic!("expected Bad magic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversize_payload_is_rejected_from_the_header_alone() {
+        let size = MAX_PAYLOAD_SIZE + 1;
+        let wire = header_only(crate::messages::commands::TX, MAGIC, size);
+        match first_result(wire) {
+            Err(ChainGangError::BadData(m)) => assert!(m.contains("size"), "{m}"),
+            other => panic!("expected Bad size, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_payload_on_a_payloadless_command_is_rejected_from_the_header_alone() {
+        let wire = header_only(crate::messages::commands::VERACK, MAGIC, 5);
+        match first_result(wire) {
+            Err(ChainGangError::BadData(m)) => assert!(m.contains("Bad payload"), "{m}"),
+            other => panic!("expected Bad payload, got {other:?}"),
+        }
     }
 }
