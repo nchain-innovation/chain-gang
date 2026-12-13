@@ -1,6 +1,7 @@
 //! Bitcoin script interpreter (evaluation engine).
 
 mod eval;
+mod memory;
 mod multisig;
 mod push;
 mod rules;
@@ -16,6 +17,11 @@ pub use rules::{max_script_num_length, uses_relaxed_malleability, uses_two_phase
 pub use script_code::{TwoPhaseEvalContext, TwoPhasePhase};
 
 pub use eval::core_eval;
+use eval::core_eval_with_memory_baseline;
+use memory::stack_usage;
+pub use memory::{
+    DEFAULT_STACK_MEMORY_USAGE_CONSENSUS, DEFAULT_STACK_MEMORY_USAGE_POLICY, STACK_ELEMENT_OVERHEAD,
+};
 
 // Stack capacity defaults, which may exceeded
 pub(crate) const STACK_CAPACITY: usize = 100;
@@ -183,15 +189,27 @@ pub fn eval_unlock_then_lock<T: Checker>(
     checker: &mut T,
     flags: u32,
 ) -> Result<(), ChainGangError> {
-    let (stack, _, _) = core_eval(unlock, checker, flags, None, None, None, None, None)?;
-    let (stack, _, _) = core_eval(lock, checker, flags, None, None, Some(stack), None, None)?;
+    let (stack, alt_stack, _) = core_eval(unlock, checker, flags, None, None, None, None, None)?;
+    let (stack, _, _) = core_eval_with_memory_baseline(
+        lock,
+        checker,
+        flags,
+        None,
+        None,
+        Some(stack),
+        None,
+        None,
+        stack_usage(&alt_stack),
+    )?;
     validate_final_stack(&stack, enforces_policy_rules(checker, flags))
 }
 
 /// Evaluates unlock and lock scripts in separate phases (Chronicle, `tx.version > 1`).
 ///
 /// The main stack is carried from unlock to lock; conditional and alt stacks are cleared
-/// between phases. CHECKSIG scriptCode in the unlock phase spans from the last
+/// between phases. As in the node, what the unlocking script left on its alt
+/// stack still counts towards the stack memory limit while the locking script
+/// runs. CHECKSIG scriptCode in the unlock phase spans from the last
 /// OP_CODESEPARATOR in the unlock script through the end of the lock script.
 pub fn eval_two_phase<T: Checker>(
     unlock: &[u8],
@@ -203,7 +221,7 @@ pub fn eval_two_phase<T: Checker>(
         lock_script: lock,
         phase: TwoPhasePhase::Unlock,
     };
-    let (stack, _, _) = core_eval(
+    let (stack, unlock_alt_stack, _) = core_eval(
         unlock,
         checker,
         flags,
@@ -218,7 +236,7 @@ pub fn eval_two_phase<T: Checker>(
         lock_script: lock,
         phase: TwoPhasePhase::Lock,
     };
-    let (stack, _, _) = core_eval(
+    let (stack, _, _) = core_eval_with_memory_baseline(
         lock,
         checker,
         flags,
@@ -227,6 +245,7 @@ pub fn eval_two_phase<T: Checker>(
         Some(stack),
         None,
         Some(&ctx_lock),
+        stack_usage(&unlock_alt_stack),
     )?;
 
     validate_final_stack(&stack, enforces_policy_rules(checker, flags))
@@ -243,7 +262,7 @@ pub fn eval_two_phase_with_stack<T: Checker>(
         lock_script: lock,
         phase: TwoPhasePhase::Unlock,
     };
-    let (stack, _, _) = core_eval(
+    let (stack, unlock_alt_stack, _) = core_eval(
         unlock,
         checker,
         flags,
@@ -258,7 +277,7 @@ pub fn eval_two_phase_with_stack<T: Checker>(
         lock_script: lock,
         phase: TwoPhasePhase::Lock,
     };
-    let (stack, alt_stack, _) = core_eval(
+    let (stack, alt_stack, _) = core_eval_with_memory_baseline(
         lock,
         checker,
         flags,
@@ -267,6 +286,7 @@ pub fn eval_two_phase_with_stack<T: Checker>(
         Some(stack),
         None,
         Some(&ctx_lock),
+        stack_usage(&unlock_alt_stack),
     )?;
 
     validate_final_stack(&stack, enforces_policy_rules(checker, flags))?;

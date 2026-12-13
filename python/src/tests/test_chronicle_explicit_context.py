@@ -73,6 +73,34 @@ class ChronicleContextTests(unittest.TestCase):
             with self.subTest(heights=heights), self.assertRaisesRegex(ValueError, 'Conflicting UTXO creation heights'):
                 spend.validate_with_chronicle_context([parent], 200, 200, heights)
 
+    def test_stack_memory_limits(self):
+        # OP_0 1000 OP_NUM2BIN leaves one 1000-byte item: 1032 bytes of stack memory
+        parent = Tx(1, [TxIn('55' * 32, 0, Script())],
+                    [TxOut(100, Script.parse_string('OP_0 1000 OP_NUM2BIN OP_DROP OP_1'))], 0)
+        spend = Tx(1, [TxIn(parent.id(), 0, Script())],
+                   [TxOut(90, Script.parse_string('OP_1'))], 0)
+        args = ([parent], 200, 200, [(parent.id(), 0, 200)])
+        # The node's defaults: 100 MB in policy mode, none in consensus mode
+        spend.validate_with_chronicle_context(*args)
+        spend.validate_with_chronicle_context(*args, consensus_only=True)
+        spend.validate_with_chronicle_context(*args, stack_memory_policy_limit=1032)
+        with self.assertRaisesRegex(ValueError, 'Stack memory usage'):
+            spend.validate_with_chronicle_context(*args, stack_memory_policy_limit=1031)
+        # The policy limit applies only in policy mode
+        spend.validate_with_chronicle_context(
+            *args, consensus_only=True, stack_memory_policy_limit=1031)
+        with self.assertRaisesRegex(ValueError, 'Stack memory usage'):
+            spend.validate_with_chronicle_context(
+                *args, consensus_only=True, stack_memory_consensus_limit=1031)
+        # 0 means no limit, as in the node
+        spend.validate_with_chronicle_context(
+            *args, stack_memory_policy_limit=0, stack_memory_consensus_limit=0)
+        spend.validate_with_chronicle_context(
+            *args, consensus_only=True, stack_memory_consensus_limit=0)
+        # The policy limit is capped at the consensus limit
+        with self.assertRaisesRegex(ValueError, 'Stack memory usage'):
+            spend.validate_with_chronicle_context(*args, stack_memory_consensus_limit=1031)
+
     def test_released_defaults_and_signed_version(self):
         for network, height in [('mainnet', 943816), ('testnet', 1713168),
                                 ('stn', 250), ('regtest', 15000)]:

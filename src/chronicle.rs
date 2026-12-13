@@ -134,6 +134,15 @@ pub struct ChronicleValidationContext<'a> {
     /// It can only tighten the consensus limit for the output's era: a larger
     /// value is capped there, unlike the node's `-maxscriptnumlengthpolicy`.
     pub script_num_policy_limit: Option<usize>,
+    /// Stack memory limit in policy mode, in bytes; `None` uses the node's
+    /// default of 100 MB, and 0 means no limit, as in the node. It is capped
+    /// at the consensus limit. See [`Checker::max_stack_memory_usage`](crate::script::Checker::max_stack_memory_usage).
+    pub stack_memory_policy_limit: Option<u64>,
+    /// Stack memory limit in consensus mode, in bytes; `None` uses the node's
+    /// default, no limit, and so does 0. With no limit a script can allocate
+    /// as much as it likes (`0 <i32::MAX> OP_NUM2BIN` takes 2 GiB), so set one
+    /// when validating untrusted transactions or blocks in consensus mode.
+    pub stack_memory_consensus_limit: Option<u64>,
 }
 
 impl<'a> ChronicleValidationContext<'a> {
@@ -149,7 +158,20 @@ impl<'a> ChronicleValidationContext<'a> {
             activation_height,
             utxo_heights,
             script_num_policy_limit,
+            stack_memory_policy_limit: None,
+            stack_memory_consensus_limit: None,
         }
+    }
+
+    /// Sets the stack memory limits for policy and consensus mode, in bytes.
+    /// `None` keeps the node's default for that mode, and 0 means no limit, as
+    /// the node reads `-maxstackmemoryusagepolicy` and
+    /// `-maxstackmemoryusageconsensus`. The policy limit is capped at the
+    /// consensus limit, which the node requires of its settings.
+    pub fn with_stack_memory_limits(mut self, policy: Option<u64>, consensus: Option<u64>) -> Self {
+        self.stack_memory_policy_limit = policy;
+        self.stack_memory_consensus_limit = consensus;
+        self
     }
 }
 
