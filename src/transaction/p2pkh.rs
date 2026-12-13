@@ -17,7 +17,13 @@ pub fn create_lock_script(address: &Hash160) -> Script {
 
 /// Creates a sigscript to sign a p2pkh transaction. `public_key` is the
 /// SEC1 key the address commits to: 33 bytes compressed or 65 uncompressed.
+/// Debug builds panic on any other length.
 pub fn create_unlock_script(sig: &[u8], public_key: &[u8]) -> Script {
+    debug_assert!(
+        matches!(public_key.len(), 33 | 65),
+        "public key is {} bytes; expected 33 or 65",
+        public_key.len()
+    );
     let mut unlock_script = Script::new();
     unlock_script.append_data(sig);
     unlock_script.append_data(public_key);
@@ -143,5 +149,23 @@ mod tests {
         s.append_data(&[6; 65]);
         assert!(check_unlock_script_addr(&[6; 65], &s.0));
         assert!(!check_unlock_script_addr(&[7; 65], &s.0));
+    }
+
+    #[test]
+    fn create_unlock_script_takes_both_key_sizes() {
+        for len in [33, 65] {
+            let s = create_unlock_script(&[0; 71], &vec![2; len]);
+            assert!(check_unlock_script(&s.0), "{len}");
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn create_unlock_script_rejects_other_key_sizes_in_debug_builds() {
+        for len in [0, 32, 34, 64, 66] {
+            let key = vec![2; len];
+            let result = std::panic::catch_unwind(|| create_unlock_script(&[0; 71], &key));
+            assert!(result.is_err(), "{len}");
+        }
     }
 }
