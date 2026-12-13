@@ -278,22 +278,12 @@ impl ExtendedKey {
     /// Derives an extended child private key from an extended parent private key.
     ///
     /// If the derived key is invalid per BIP-32, increments the child index and retries.
+    /// The parent is checked with [`ExtendedKey::validate`] first.
     pub fn derive_private_key(&self, index: u32) -> Result<ExtendedKey, ChainGangError> {
-        let mut idx = index;
-        loop {
-            match self.try_derive_private_key_once(idx) {
-                Ok(key) => return Ok(key),
-                Err(ChainGangError::IllegalState(ref msg)) if msg == INVALID_CHILD_KEY_MSG => {
-                    if idx == u32::MAX {
-                        return Err(ChainGangError::BadData(
-                            "No valid BIP-32 child private key found".to_string(),
-                        ));
-                    }
-                    idx += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        self.validate()?;
+        first_valid_child(index, "private", |idx| {
+            self.try_derive_private_key_once(idx)
+        })
     }
 
     fn try_derive_private_key_once(&self, index: u32) -> Result<ExtendedKey, ChainGangError> {
@@ -355,22 +345,10 @@ impl ExtendedKey {
     /// Derives an extended child public key from an extended parent public key.
     ///
     /// If the derived key is invalid per BIP-32, increments the child index and retries.
+    /// The parent is checked with [`ExtendedKey::validate`] first.
     pub fn derive_public_key(&self, index: u32) -> Result<ExtendedKey, ChainGangError> {
-        let mut idx = index;
-        loop {
-            match self.try_derive_public_key_once(idx) {
-                Ok(key) => return Ok(key),
-                Err(ChainGangError::IllegalState(ref msg)) if msg == INVALID_CHILD_KEY_MSG => {
-                    if idx == u32::MAX {
-                        return Err(ChainGangError::BadData(
-                            "No valid BIP-32 child public key found".to_string(),
-                        ));
-                    }
-                    idx += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        self.validate()?;
+        first_valid_child(index, "public", |idx| self.try_derive_public_key_once(idx))
     }
 
     fn try_derive_public_key_once(&self, index: u32) -> Result<ExtendedKey, ChainGangError> {
@@ -439,9 +417,14 @@ impl ExtendedKey {
     /// parent fingerprint and a zero index.
     pub fn validate(&self) -> Result<(), ChainGangError> {
         let key_type = self.key_type()?;
-        if self.depth() == 0 && (self.parent_fingerprint() != [0; 4] || self.index() != 0) {
+        if self.depth() == 0 && self.parent_fingerprint() != [0; 4] {
             return Err(ChainGangError::BadData(
-                "A depth 0 extended key must have a zero parent fingerprint and index".to_string(),
+                "A depth 0 extended key must have a zero parent fingerprint".to_string(),
+            ));
+        }
+        if self.depth() == 0 && self.index() != 0 {
+            return Err(ChainGangError::BadData(
+                "A depth 0 extended key must have a zero index".to_string(),
             ));
         }
         match key_type {
@@ -503,6 +486,32 @@ impl ExtendedKey {
 
 fn invalid_child_key() -> ChainGangError {
     ChainGangError::IllegalState(INVALID_CHILD_KEY_MSG.to_string())
+}
+
+/// Calls `derive` with `index`, then with each following index while it
+/// reports an invalid child, as BIP-32 says ("proceed with the next value for
+/// i"). Any other error is returned at once. `kind` names the key in the error
+/// when no index up to `u32::MAX` gives a valid child.
+fn first_valid_child(
+    index: u32,
+    kind: &str,
+    mut derive: impl FnMut(u32) -> Result<ExtendedKey, ChainGangError>,
+) -> Result<ExtendedKey, ChainGangError> {
+    let mut idx = index;
+    loop {
+        match derive(idx) {
+            Ok(key) => return Ok(key),
+            Err(ChainGangError::IllegalState(ref msg)) if msg == INVALID_CHILD_KEY_MSG => {
+                if idx == u32::MAX {
+                    return Err(ChainGangError::BadData(format!(
+                        "No valid BIP-32 child {kind} key found"
+                    )));
+                }
+                idx += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Parses `IL`, the left half of a BIP-32 child HMAC, as a scalar tweak.
@@ -589,10 +598,13 @@ impl Eq for ExtendedKey {}
 /// A path starting with `m` derives private keys and needs an extended private
 /// key. A path starting with `M` derives public keys from either kind: on an
 /// extended private key, `M` alone returns its extended public key.
+///
+/// `master` is checked with [`ExtendedKey::validate`] first.
 pub fn derive_extended_key(
     master: &ExtendedKey,
     path: &str,
 ) -> Result<ExtendedKey, ChainGangError> {
+    master.validate()?;
     let parts: Vec<&str> = path.split('/').collect();
     // "m" keeps the private key; "M" is its public key, N(m) in BIP-32
     let (key_type, mut key) = match parts[0] {
@@ -956,42 +968,45 @@ mod tests {
 
     #[test]
     fn decode_rejects_bip32_test_vector_5() {
-        // BIP-32 test vector 5: each of these must be recognised as invalid
+        // BIP-32 test vector 5: each of these must be rejected, and for the
+        // reason in its comment, not by an earlier check such as the checksum.
+        // (expected error fragment, encoded key)
         let invalid = [
             // pubkey version / prvkey mismatch
-            "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6LBpB85b3D2yc8sfvZU521AAwdZafEz7mnzBBsz4wKY5fTtTQBm",
+            ("0x02 or 0x03 key prefix", "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6LBpB85b3D2yc8sfvZU521AAwdZafEz7mnzBBsz4wKY5fTtTQBm"),
             // prvkey version / pubkey mismatch
-            "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFGTQQD3dC4H2D5GBj7vWvSQaaBv5cxi9gafk7NF3pnBju6dwKvH",
+            ("0x00 key prefix", "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFGTQQD3dC4H2D5GBj7vWvSQaaBv5cxi9gafk7NF3pnBju6dwKvH"),
             // invalid pubkey prefix 04
-            "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6Txnt3siSujt9RCVYsx4qHZGc62TG4McvMGcAUjeuwZdduYEvFn",
+            ("0x02 or 0x03 key prefix", "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6Txnt3siSujt9RCVYsx4qHZGc62TG4McvMGcAUjeuwZdduYEvFn"),
             // invalid prvkey prefix 04
-            "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFGpWnsj83BHtEy5Zt8CcDr1UiRXuWCmTQLxEK9vbz5gPstX92JQ",
+            ("0x00 key prefix", "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFGpWnsj83BHtEy5Zt8CcDr1UiRXuWCmTQLxEK9vbz5gPstX92JQ"),
             // invalid pubkey prefix 01
-            "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6N8ZMMXctdiCjxTNq964yKkwrkBJJwpzZS4HS2fxvyYUA4q2Xe4",
+            ("0x02 or 0x03 key prefix", "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6N8ZMMXctdiCjxTNq964yKkwrkBJJwpzZS4HS2fxvyYUA4q2Xe4"),
             // invalid prvkey prefix 01
-            "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFAzHGBP2UuGCqWLTAPLcMtD9y5gkZ6Eq3Rjuahrv17fEQ3Qen6J",
+            ("0x00 key prefix", "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFAzHGBP2UuGCqWLTAPLcMtD9y5gkZ6Eq3Rjuahrv17fEQ3Qen6J"),
             // zero depth with non-zero parent fingerprint
-            "xprv9s2SPatNQ9Vc6GTbVMFPFo7jsaZySyzk7L8n2uqKXJen3KUmvQNTuLh3fhZMBoG3G4ZW1N2kZuHEPY53qmbZzCHshoQnNf4GvELZfqTUrcv",
-            "xpub661no6RGEX3uJkY4bNnPcw4URcQTrSibUZ4NqJEw5eBkv7ovTwgiT91XX27VbEXGENhYRCf7hyEbWrR3FewATdCEebj6znwMfQkhRYHRLpJ",
+            ("zero parent fingerprint", "xprv9s2SPatNQ9Vc6GTbVMFPFo7jsaZySyzk7L8n2uqKXJen3KUmvQNTuLh3fhZMBoG3G4ZW1N2kZuHEPY53qmbZzCHshoQnNf4GvELZfqTUrcv"),
+            ("zero parent fingerprint", "xpub661no6RGEX3uJkY4bNnPcw4URcQTrSibUZ4NqJEw5eBkv7ovTwgiT91XX27VbEXGENhYRCf7hyEbWrR3FewATdCEebj6znwMfQkhRYHRLpJ"),
             // zero depth with non-zero index
-            "xprv9s21ZrQH4r4TsiLvyLXqM9P7k1K3EYhA1kkD6xuquB5i39AU8KF42acDyL3qsDbU9NmZn6MsGSUYZEsuoePmjzsB3eFKSUEh3Gu1N3cqVUN",
-            "xpub661MyMwAuDcm6CRQ5N4qiHKrJ39Xe1R1NyfouMKTTWcguwVcfrZJaNvhpebzGerh7gucBvzEQWRugZDuDXjNDRmXzSZe4c7mnTK97pTvGS8",
+            ("zero index", "xprv9s21ZrQH4r4TsiLvyLXqM9P7k1K3EYhA1kkD6xuquB5i39AU8KF42acDyL3qsDbU9NmZn6MsGSUYZEsuoePmjzsB3eFKSUEh3Gu1N3cqVUN"),
+            ("zero index", "xpub661MyMwAuDcm6CRQ5N4qiHKrJ39Xe1R1NyfouMKTTWcguwVcfrZJaNvhpebzGerh7gucBvzEQWRugZDuDXjNDRmXzSZe4c7mnTK97pTvGS8"),
             // unknown extended key version
-            "DMwo58pR1QLEFihHiXPVykYB6fJmsTeHvyTp7hRThAtCX8CvYzgPcn8XnmdfHGMQzT7ayAmfo4z3gY5KfbrZWZ6St24UVf2Qgo6oujFktLHdHY4",
-            "DMwo58pR1QLEFihHiXPVykYB6fJmsTeHvyTp7hRThAtCX8CvYzgPcn8XnmdfHPmHJiEDXkTiJTVV9rHEBUem2mwVbbNfvT2MTcAqj3nesx8uBf9",
+            ("Unknown extended key version", "DMwo58pR1QLEFihHiXPVykYB6fJmsTeHvyTp7hRThAtCX8CvYzgPcn8XnmdfHGMQzT7ayAmfo4z3gY5KfbrZWZ6St24UVf2Qgo6oujFktLHdHY4"),
+            ("Unknown extended key version", "DMwo58pR1QLEFihHiXPVykYB6fJmsTeHvyTp7hRThAtCX8CvYzgPcn8XnmdfHPmHJiEDXkTiJTVV9rHEBUem2mwVbbNfvT2MTcAqj3nesx8uBf9"),
             // private key 0 not in 1..n-1
-            "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzF93Y5wvzdUayhgkkFoicQZcP3y52uPPxFnfoLZB21Teqt1VvEHx",
+            ("range 1 to n-1", "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzF93Y5wvzdUayhgkkFoicQZcP3y52uPPxFnfoLZB21Teqt1VvEHx"),
             // private key n not in 1..n-1
-            "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFAzHGBP2UuGCqWLTAPLcMtD5SDKr24z3aiUvKr9bJpdrcLg1y3G",
+            ("range 1 to n-1", "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFAzHGBP2UuGCqWLTAPLcMtD5SDKr24z3aiUvKr9bJpdrcLg1y3G"),
             // invalid pubkey 020000000000000000000000000000000000000000000000000000000000000007
-            "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6Q5JXayek4PRsn35jii4veMimro1xefsM58PgBMrvdYre8QyULY",
+            ("not a point on the curve", "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6Q5JXayek4PRsn35jii4veMimro1xefsM58PgBMrvdYre8QyULY"),
             // invalid checksum
-            "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHL",
+            ("Invalid checksum", "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHL"),
         ];
-        for s in invalid {
+        for (expected, s) in invalid {
+            let err = ExtendedKey::decode(s).expect_err(s).to_string();
             assert!(
-                ExtendedKey::decode(s).is_err(),
-                "expected {s} to be rejected"
+                err.contains(expected),
+                "{s}: expected {expected:?}, got {err:?}"
             );
         }
     }
@@ -1112,6 +1127,80 @@ mod tests {
         assert_eq!(
             child_public_key(&[0u8; 32], &parent_pub).unwrap(),
             parent_pub
+        );
+    }
+
+    #[test]
+    fn invalid_child_skips_to_the_next_index() {
+        // BIP-32 gives no input that makes a child invalid with a findable
+        // index (probability about 2^-127), so drive the loop with a stand-in.
+        let k = master_private_key("0123456789abcdef0123456789abcdef");
+        let mut tried = vec![];
+        let skip = [5, 6, 8];
+        let child = first_valid_child(5, "private", |idx| {
+            tried.push(idx);
+            if skip.contains(&idx) {
+                Err(invalid_child_key())
+            } else {
+                k.derive_private_key(idx)
+            }
+        })
+        .unwrap();
+        assert_eq!(tried, [5, 6, 7]);
+        assert_eq!(child.index(), 7);
+        assert_eq!(child, k.derive_private_key(7).unwrap());
+
+        // A valid first index is used as it is.
+        let child = first_valid_child(9, "private", |idx| k.derive_private_key(idx)).unwrap();
+        assert_eq!(child.index(), 9);
+
+        // Other errors are not retried.
+        let mut tried = vec![];
+        let err = first_valid_child(5, "private", |idx| {
+            tried.push(idx);
+            Err(ChainGangError::BadData("other".to_string()))
+        })
+        .unwrap_err();
+        assert_eq!(tried, [5]);
+        assert_eq!(
+            err.to_string(),
+            ChainGangError::BadData("other".to_string()).to_string()
+        );
+
+        // No index past u32::MAX: an invalid child there is an error, not a wrap to 0.
+        let mut tried = vec![];
+        let err = first_valid_child(u32::MAX - 1, "public", |idx| {
+            tried.push(idx);
+            Err(invalid_child_key())
+        })
+        .unwrap_err();
+        assert_eq!(tried, [u32::MAX - 1, u32::MAX]);
+        assert!(
+            err.to_string()
+                .contains("No valid BIP-32 child public key found"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn derive_validates_its_input() {
+        let k = master_private_key("0123456789abcdef0123456789abcdef");
+        let mut zero_key = k.0;
+        zero_key[46..].fill(0);
+        let bad = ExtendedKey(zero_key);
+        for path in ["m", "M", "m/1", "M/1"] {
+            let err = derive_extended_key(&bad, path).unwrap_err();
+            assert!(err.to_string().contains("range 1 to n-1"), "{path}: {err}");
+        }
+        let err = bad.derive_private_key(1).unwrap_err();
+        assert!(err.to_string().contains("range 1 to n-1"), "{err}");
+        let mut off_curve = k.extended_public_key().unwrap().0;
+        off_curve[46..].fill(0);
+        let bad = ExtendedKey(off_curve);
+        let err = bad.derive_public_key(1).unwrap_err();
+        assert!(
+            err.to_string().contains("not a point on the curve"),
+            "{err}"
         );
     }
 

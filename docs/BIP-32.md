@@ -19,7 +19,7 @@ Invalid BIP-32 child indices are skipped automatically (next index is tried per 
 
 In Rust, `ExtendedKey`, `HdWallet` and `HdWatchWallet` wipe their key bytes when they are dropped, as `Wallet`'s signing key already does. They are `Clone` but not `Copy`, so call `.clone()` where a copy is needed. Bytes taken out of a key, such as `ExtendedKey::private_key()` or a Base58 string from `encode()`, are not wiped for you.
 
-Decoding an `xprv`/`xpub`, and building an `HdWallet` or `HdWatchWallet` from an extended key, checks the key as BIP-32 requires: a known version, a private key in `[1, n-1]` with a `0x00` prefix, a public key on the curve, and a zero parent fingerprint and index at depth 0. Invalid keys are rejected.
+Decoding an `xprv`/`xpub`, building an `HdWallet` or `HdWatchWallet` from an extended key, and deriving from one (`derive_extended_key`, `derive_private_key`, `derive_public_key`) check the key as BIP-32 requires: a known version, a private key in `[1, n-1]` with a `0x00` prefix, a public key on the curve, and a zero parent fingerprint and index at depth 0. Invalid keys are rejected.
 
 ## Rust
 
