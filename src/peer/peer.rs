@@ -335,7 +335,7 @@ impl Peer {
             let magic = tpeer.network.magic();
 
             // Message reads over TCP must be all-or-nothing: after a timeout,
-            // the reader replays the message's bytes so far (#272).
+            // the reader keeps the message's bytes so far and carries on (#272).
             let mut tcp_reader = AtomicReader::new(&mut tcp_reader);
 
             loop {
@@ -508,15 +508,17 @@ impl Drop for Peer {
 /// The socket has a read timeout during the handshake. `Message::read` turns a
 /// timeout part-way through a payload into `Message::Partial`, which the
 /// handshake used to report as "Unexpected command"; this reports it as the
-/// timeout it is. Another command is rejected by name, before its payload is
-/// read.
+/// timeout it is, whether it comes in the header or the payload. Another
+/// command is rejected by name, before its payload is read.
 fn read_handshake_message(
     reader: &mut dyn Read,
     magic: [u8; 4],
     expected: [u8; 12],
     what: &str,
 ) -> Result<Message, ChainGangError> {
-    let header = MessageHeader::read(reader)?;
+    let header = name_timeout(MessageHeader::read(reader), || {
+        format!("Timed out waiting for the peer's {what} message")
+    })?;
     header.validate(magic, MAX_PAYLOAD_SIZE)?;
     if header.command != expected {
         let got = String::from_utf8_lossy(&header.command);
@@ -525,7 +527,18 @@ fn read_handshake_message(
             got.trim_end_matches('\0')
         )));
     }
-    match Message::read_partial(reader, &header) {
+    name_timeout(Message::read_partial(reader, &header), || {
+        format!("Timed out part-way through the peer's {what} message")
+    })
+}
+
+/// Replaces a socket timeout (TimedOut or WouldBlock, depending on the
+/// platform) with a `TimedOut` error that says what was being read.
+fn name_timeout<T>(
+    result: Result<T, ChainGangError>,
+    msg: impl FnOnce() -> String,
+) -> Result<T, ChainGangError> {
+    match result {
         Err(ChainGangError::IoError(e))
             if matches!(
                 e.kind(),
@@ -534,7 +547,7 @@ fn read_handshake_message(
         {
             Err(ChainGangError::IoError(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("Timed out part-way through the peer's {what} message"),
+                msg(),
             )))
         }
         other => other,
@@ -624,6 +637,21 @@ mod tests {
                 assert!(e.to_string().contains("version"), "{e}");
             }
             other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handshake_reports_a_stalled_header_as_a_timeout() {
+        // Nothing at all, and part of the header
+        for stall_at in [0, 10] {
+            let v = wire(Message::Version(Version::default()));
+            match read(v, stall_at, commands::VERSION, "version") {
+                Err(ChainGangError::IoError(e)) => {
+                    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                    assert!(e.to_string().contains("version"), "{e}");
+                }
+                other => panic!("expected a timeout, got {other:?}"),
+            }
         }
     }
 

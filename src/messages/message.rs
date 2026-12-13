@@ -271,6 +271,8 @@ impl Message {
     /// Takes the payload by value so a caller that has buffered it, such as
     /// the peer loop, hands it over without a copy (#272).
     pub fn from_payload(header: &MessageHeader, payload: Vec<u8>) -> Result<Self, ChainGangError> {
+        // The one list of commands that carry no payload.
+        Self::check_payload_size(header)?;
         if payload.len() as u64 != u64::from(header.payload_size) {
             return Err(ChainGangError::BadData(format!(
                 "Payload is {} bytes but the header declares {}",
@@ -316,9 +318,6 @@ impl Message {
 
         // FilterClear
         if header.command == commands::FILTERCLEAR {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::FilterClear);
         }
 
@@ -332,9 +331,6 @@ impl Message {
 
         // Getaddr
         if header.command == commands::GETADDR {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::GetAddr);
         }
 
@@ -375,9 +371,6 @@ impl Message {
 
         // Mempool
         if header.command == commands::MEMPOOL {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::Mempool);
         }
 
@@ -425,9 +418,6 @@ impl Message {
 
         // Sendheaders
         if header.command == commands::SENDHEADERS {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::SendHeaders);
         }
 
@@ -448,9 +438,6 @@ impl Message {
 
         // Verack
         if header.command == commands::VERACK {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::Verack);
         }
         // New messages
@@ -503,9 +490,6 @@ impl Message {
 
         //SendAddrV2(SendAddrV2),
         if header.command == commands::SENDADDRV2 {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::SendAddrV2);
         }
 
@@ -680,6 +664,29 @@ mod tests {
     use std::io::Cursor;
     use std::net::Ipv6Addr;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn from_payload_rejects_a_payload_on_a_payloadless_command() {
+        for command in [
+            commands::FILTERCLEAR,
+            commands::GETADDR,
+            commands::MEMPOOL,
+            commands::SENDHEADERS,
+            commands::VERACK,
+            commands::SENDADDRV2,
+        ] {
+            let header = MessageHeader {
+                magic: [0; 4],
+                command,
+                payload_size: 1,
+                checksum: [0; 4],
+            };
+            match Message::from_payload(&header, vec![0]) {
+                Err(ChainGangError::BadData(m)) => assert_eq!(m, "Bad payload"),
+                other => panic!("expected Bad payload, got {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn write_read() {

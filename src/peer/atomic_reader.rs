@@ -359,4 +359,58 @@ mod test {
         );
         assert!(result.is_err(), "the stream ended part-way through");
     }
+
+    /// The header of a message with no payload bytes behind it.
+    fn header_only(command: [u8; 12], magic: [u8; 4], payload_size: u32) -> Vec<u8> {
+        let header = MessageHeader {
+            magic,
+            command,
+            payload_size,
+            checksum: [0; 4],
+        };
+        let mut wire = Vec::new();
+        header.write(&mut wire).unwrap();
+        wire
+    }
+
+    /// The first thing `read_message` returns other than a timeout.
+    fn first_result(wire: Vec<u8>) -> Result<Option<Message>, ChainGangError> {
+        let n = wire.len();
+        let mut sock = Installments::new(wire, vec![n], usize::MAX);
+        let mut reader = AtomicReader::new(&mut sock);
+        loop {
+            match read_message(&mut reader, MAGIC) {
+                Ok(None) => continue,
+                other => return other,
+            }
+        }
+    }
+
+    #[test]
+    fn bad_magic_is_rejected_from_the_header_alone() {
+        let wire = header_only(crate::messages::commands::PING, [0; 4], 8);
+        match first_result(wire) {
+            Err(ChainGangError::BadData(m)) => assert!(m.contains("magic"), "{m}"),
+            other => panic!("expected Bad magic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversize_payload_is_rejected_from_the_header_alone() {
+        let size = MAX_PAYLOAD_SIZE + 1;
+        let wire = header_only(crate::messages::commands::TX, MAGIC, size);
+        match first_result(wire) {
+            Err(ChainGangError::BadData(m)) => assert!(m.contains("size"), "{m}"),
+            other => panic!("expected Bad size, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_payload_on_a_payloadless_command_is_rejected_from_the_header_alone() {
+        let wire = header_only(crate::messages::commands::VERACK, MAGIC, 5);
+        match first_result(wire) {
+            Err(ChainGangError::BadData(m)) => assert!(m.contains("Bad payload"), "{m}"),
+            other => panic!("expected Bad payload, got {other:?}"),
+        }
+    }
 }
