@@ -201,6 +201,25 @@ class TxTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     spend.validate([credit])
 
+    def test_duplicate_input_is_rejected(self):
+        # Spending one outpoint twice used to count its value twice (#273); the
+        # node rejects it as bad-txns-inputs-duplicate
+        coinbase_in = TxIn(prev_tx="00" * 32, prev_index=0xFFFFFFFF, script=Script(bytes([0, 0])))
+        op_1 = Script(bytes([0x51]))
+        credit = Tx(version=1, tx_ins=[coinbase_in], tx_outs=[TxOut(amount=10, script_pubkey=op_1), TxOut(amount=10, script_pubkey=op_1)])
+
+        def spend(indices):
+            return Tx(
+                version=1,
+                tx_ins=[TxIn(prev_tx=credit.id(), prev_index=i) for i in indices],
+                tx_outs=[TxOut(amount=20, script_pubkey=op_1)],
+            )
+
+        with self.assertRaisesRegex(ValueError, "bad-txns-inputs-duplicate"):
+            spend([0, 0]).validate([credit])
+        # Two different outputs of the same transaction are fine
+        self.assertIsNone(spend([0, 1]).validate([credit]))
+
     def test_invalid_prev_tx_raises(self):
         # A prev_tx that is not a 32-byte hex txid is a ValueError when the tx is used,
         # not a PanicException
