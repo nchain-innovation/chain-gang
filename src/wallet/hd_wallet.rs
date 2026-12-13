@@ -33,12 +33,15 @@ pub struct HdWallet {
 
 impl HdWallet {
     /// Creates an HD wallet from a master extended private key.
+    ///
+    /// The key is checked with [`ExtendedKey::validate`].
     pub fn from_master(master: ExtendedKey) -> Result<Self, ChainGangError> {
         if master.key_type()? != ExtendedKeyType::Private {
             return Err(ChainGangError::BadArgument(
                 "HdWallet requires a master extended private key".to_string(),
             ));
         }
+        master.validate()?;
         Ok(HdWallet { master })
     }
 
@@ -145,6 +148,25 @@ mod tests {
 
     fn test_seed() -> Vec<u8> {
         hex::decode("000102030405060708090a0b0c0d0e0f").unwrap()
+    }
+
+    #[test]
+    fn from_master_validates_the_key() {
+        let master = HdWallet::from_seed(Network::BSV_Mainnet, &test_seed())
+            .unwrap()
+            .master();
+        assert_eq!(HdWallet::from_master(master).unwrap().master(), master);
+        // Depth 0 with a parent fingerprint
+        let mut k = master;
+        k.0[5] = 1;
+        assert!(HdWallet::from_master(k).is_err());
+        // Private key 0
+        let mut k = master;
+        k.0[46..].fill(0);
+        assert!(HdWallet::from_master(k).is_err());
+        // A child key is accepted
+        let child = derive_extended_key(&master, "m/0'/1").unwrap();
+        assert!(HdWallet::from_master(child).is_ok());
     }
 
     #[test]

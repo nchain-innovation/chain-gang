@@ -258,7 +258,7 @@ BIP-32 hierarchical deterministic wallet. Derive child keys along a path, obtain
 
 * `HdWallet.from_seed(network: str, seed: bytes) -> HdWallet` - Master key from a 64-byte BIP-39 seed
 * `HdWallet.from_mnemonic(network: str, mnemonic: str, passphrase: str = "") -> HdWallet` - English BIP-39 mnemonic of 12, 15, 18, 21 or 24 words (validated, NFKD-normalised, whitespace between words ignored) then seed derivation
-* `HdWallet.from_xprv(xprv: str) -> HdWallet` - Root from an encoded extended private key (`xprv...`)
+* `HdWallet.from_xprv(xprv: str) -> HdWallet` - Root from an encoded extended private key (`xprv...`). Raises `ValueError` if the key is invalid under BIP-32
 
 `HdWallet` methods:
 
@@ -276,7 +276,7 @@ Path helpers (module functions):
 * `bip44_path(coin_type: int, account: int, external: bool, index: int) -> str` - `m/44'/{coin_type}'/{account}'/{change}/{index}`
 * `bsv_coin_type() -> int` - BSV SLIP-44 coin type (`236`)
 * `mnemonic_to_seed(mnemonic: str, passphrase: str) -> bytes` - 64-byte BIP-39 seed. Both arguments are NFKD-normalised as BIP-39 requires; words are not validated and whitespace is kept as given
-* `derive_extended_key(xprv: str, path: str) -> str` - Derive extended private key from master `xprv` and path
+* `derive_extended_key(xprv: str, path: str) -> str` - Derive an extended key along `path` from an encoded extended key (despite the parameter name, an `xpub` is accepted for `M/...` paths). An `m/...` path needs an `xprv` and returns an `xprv`; an `M/...` path returns an `xpub` (`M` alone on an `xprv` returns its `xpub`). Raises `ValueError` for an invalid extended key
 
 Example:
 
@@ -296,7 +296,7 @@ Watch-only BIP-32 wallet from an account-level `xpub`. Use relative paths (`M/0/
 
 `HdWatchWallet` class methods:
 
-* `HdWatchWallet.from_xpub(xpub: str) -> HdWatchWallet`
+* `HdWatchWallet.from_xpub(xpub: str) -> HdWatchWallet` - Watch-only wallet from an encoded extended public key (`xpub...`). Raises `ValueError` if the key is invalid under BIP-32
 
 `HdWatchWallet` methods:
 
