@@ -112,7 +112,7 @@ impl BlockHeader {
 
 /// The median timestamp of the last 11 headers, as the node's
 /// `GetMedianTimePast`, or `None` for no headers
-fn median_time_past(prev_headers: &[BlockHeader]) -> Option<u32> {
+pub(crate) fn median_time_past(prev_headers: &[BlockHeader]) -> Option<u32> {
     let last = &prev_headers[prev_headers.len() - min(prev_headers.len(), 11)..];
     let mut timestamps: Vec<u32> = last.iter().map(|h| h.timestamp).collect();
     timestamps.sort_unstable();

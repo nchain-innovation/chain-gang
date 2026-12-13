@@ -106,7 +106,7 @@ fn blk(txns: Vec<Tx>) -> Block {
 }
 
 fn check(b: &Block, utxos: &Utxos) -> Result<(), String> {
-    b.validate(HEIGHT, NET, utxos, &HashSet::new())
+    b.validate(HEIGHT, NET, &[], utxos, &HashSet::new())
         .map_err(|e| e.to_string())
 }
 
@@ -131,7 +131,7 @@ fn every_genesis_block_is_valid() {
         Network::BCH_Testnet,
     ] {
         net.genesis_block()
-            .validate(0, net, &none, &HashSet::new())
+            .validate(0, net, &[], &none, &HashSet::new())
             .unwrap_or_else(|e| panic!("{net:?}: {e}"));
     }
 }
@@ -432,13 +432,13 @@ fn an_unmined_block_passes_validate_unmined_but_not_validate() {
     }
     assert_rejects(&template, &utxos, "high-hash");
     template
-        .validate_unmined(HEIGHT, NET, &utxos, &HashSet::new())
+        .validate_unmined(HEIGHT, NET, &[], &utxos, &HashSet::new())
         .unwrap();
     // Everything else is still checked.
     let mut greedy = blk(vec![coinbase(1_000_000_000_000), a]);
     greedy.header.nonce = template.header.nonce;
     let err = greedy
-        .validate_unmined(HEIGHT, NET, &utxos, &HashSet::new())
+        .validate_unmined(HEIGHT, NET, &[], &utxos, &HashSet::new())
         .unwrap_err()
         .to_string();
     assert!(err.contains("bad-cb-amount"), "{err}");
