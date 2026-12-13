@@ -213,6 +213,11 @@ impl Peer {
     }
 
     /// Sends a message to the peer
+    ///
+    /// A message that [`Message::write`] refuses before writing anything (for
+    /// example a payload over its command's limit) returns the error and
+    /// leaves the peer connected. An error from the stream itself
+    /// disconnects the peer.
     pub fn send(&self, message: &Message) -> Result<(), ChainGangError> {
         if !self.connected.load(Ordering::Relaxed) {
             return Err(ChainGangError::IllegalState("Not connected".to_string()));
@@ -228,7 +233,16 @@ impl Peer {
 
             debug!("{self:?} Write {message:#?}");
 
-            if let Err(e) = message.write(&mut tcp_writer, self.network.magic()) {
+            let mut stream = Touched {
+                inner: &mut tcp_writer,
+                touched: false,
+            };
+            if let Err(e) = message.write(&mut stream, self.network.magic()) {
+                if !stream.touched {
+                    // Refused before any byte reached the stream: the
+                    // connection is unaffected.
+                    return Err(ChainGangError::IoError(e));
+                }
                 io_error = Some(e);
             } else if let Err(e) = tcp_writer.flush() {
                 io_error = Some(e);
@@ -477,6 +491,24 @@ impl Peer {
     }
 }
 
+/// A writer that records whether anything was written to `inner`
+struct Touched<'a, W: Write> {
+    inner: &'a mut W,
+    touched: bool,
+}
+
+impl<W: Write> Write for Touched<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.touched = true;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.touched = true;
+        self.inner.flush()
+    }
+}
+
 impl PartialEq for Peer {
     fn eq(&self, other: &Peer) -> bool {
         self.id == other.id
@@ -664,6 +696,71 @@ mod tests {
                 assert!(msg.contains("version") && msg.contains("ping"), "{msg}");
             }
             other => panic!("expected BadData, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_refusing_an_oversized_payload_keeps_the_peer_connected() {
+        use crate::messages::{FilterAdd, MAX_PAYLOAD_SIZE};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let network = Network::BSV_Regtest;
+        let magic = network.magic();
+        let version = Version {
+            version: crate::messages::PROTOCOL_VERSION,
+            user_agent: "fake node".to_string(),
+            ..Default::default()
+        };
+
+        // A fake node: completes the handshake, then reports each message it
+        // reads until the stream ends.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let node_version = version.clone();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _their_version = Message::read(&mut s, magic).unwrap();
+            Message::Version(node_version).write(&mut s, magic).unwrap();
+            Message::Verack.write(&mut s, magic).unwrap();
+            while let Ok(m) = Message::read(&mut s, magic) {
+                let _ = tx.send(m);
+            }
+        });
+
+        let peer = Peer::connect(
+            "127.0.0.1".parse().unwrap(),
+            port,
+            network,
+            version,
+            Arc::new(PeerNodeFilter::default()),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !peer.connected() {
+            assert!(Instant::now() < deadline, "handshake did not complete");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let oversized = Message::FilterAdd(FilterAdd {
+            data: vec![0; MAX_PAYLOAD_SIZE as usize],
+        });
+        match peer.send(&oversized) {
+            Err(ChainGangError::IoError(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+            other => panic!("expected the payload to be refused, got {other:?}"),
+        }
+        assert!(peer.connected(), "a refused payload must not disconnect");
+
+        peer.send(&Message::Verack).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Message::Verack) => break,
+                Ok(_) => continue,
+                Err(e) => panic!("the fake node did not receive the verack: {e:?}"),
+            }
         }
     }
 
