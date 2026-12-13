@@ -114,10 +114,17 @@ pub fn mnemonic_decode(
     word_list: &[String],
 ) -> Result<Vec<u8>, ChainGangError> {
     let mut bits = Bits::with_capacity(mnemonic.len() * 11);
-    for word in mnemonic {
+    for (position, word) in mnemonic.iter().enumerate() {
         let value = match word_list.binary_search(word) {
             Ok(value) => value,
-            Err(_) => return Err(ChainGangError::BadArgument(format!("Bad word: {word}"))),
+            // Give the position, not the word: an unknown word is usually a
+            // misspelt seed word, and error text ends up in logs (#286).
+            Err(_) => {
+                return Err(ChainGangError::BadArgument(format!(
+                    "Word {} of the mnemonic is not in the word list",
+                    position + 1
+                )))
+            }
         };
         let word_bits = Bits::from_slice(&[(value >> 3) as u8, ((value & 7) as u8) << 5], 11);
         bits.append(&word_bits);
