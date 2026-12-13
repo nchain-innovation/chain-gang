@@ -150,22 +150,4 @@ mod tests {
         assert!(check_unlock_script_addr(&[6; 65], &s.0));
         assert!(!check_unlock_script_addr(&[7; 65], &s.0));
     }
-
-    #[test]
-    fn create_unlock_script_takes_both_key_sizes() {
-        for len in [33, 65] {
-            let s = create_unlock_script(&[0; 71], &vec![2; len]);
-            assert!(check_unlock_script(&s.0), "{len}");
-        }
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    fn create_unlock_script_rejects_other_key_sizes_in_debug_builds() {
-        for len in [0, 32, 34, 64, 66] {
-            let key = vec![2; len];
-            let result = std::panic::catch_unwind(|| create_unlock_script(&[0; 71], &key));
-            assert!(result.is_err(), "{len}");
-        }
-    }
 }

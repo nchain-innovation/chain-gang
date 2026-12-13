@@ -10,6 +10,7 @@
 
 use chain_gang::messages::{OutPoint, Tx, TxIn, TxOut};
 use chain_gang::script::Script;
+use chain_gang::transaction::p2pkh::create_unlock_script;
 use chain_gang::transaction::sighash::{SIGHASH_ALL, SIGHASH_FORKID};
 use chain_gang::util::{hash160, sha256d, Hash256};
 use chain_gang::wallet::wallet::{decode_wif, p2pkh_script, wif_to_network_and_private_key};
@@ -176,4 +177,25 @@ fn new_and_extended_key_wallets_stay_compressed() {
     let rebuilt = Wallet::new(w.private_key.clone(), w.public_key, w.network);
     assert!(rebuilt.compressed);
     assert_eq!(rebuilt.get_address().unwrap(), KEY1_COMPRESSED_ADDRESS);
+}
+
+#[test]
+fn create_unlock_script_takes_both_key_sizes() {
+    for len in [33, 65] {
+        let s = create_unlock_script(&[0; 71], &vec![2; len]);
+        assert_eq!(s.0.len(), 1 + 71 + 1 + len, "{len}");
+        assert_eq!(&s.0[s.0.len() - len..], &vec![2; len][..], "{len}");
+    }
+}
+
+/// The parameter is `&[u8]` (it was `&[u8; 33]`), so the type no longer
+/// checks the length; a debug assertion does.
+#[test]
+#[cfg(debug_assertions)]
+fn create_unlock_script_rejects_other_key_sizes_in_debug_builds() {
+    for len in [0, 32, 34, 64, 66] {
+        let key = vec![2; len];
+        let result = std::panic::catch_unwind(|| create_unlock_script(&[0; 71], &key));
+        assert!(result.is_err(), "{len}");
+    }
 }
