@@ -93,23 +93,22 @@ impl Bits {
 
 pub fn lshift(v: &[u8], n: usize) -> Vec<u8> {
     let bit_shift = n % 8;
-    let byte_shift = (n / 8) as i32;
+    // usize throughout: a post-Genesis count can be up to `len * 8` and beyond i32.
+    let byte_shift = n / 8;
 
     let mask = LSHIFT_MASK[bit_shift];
     let overflow_mask = !mask;
 
     let mut result = vec![0; v.len()];
-    for i in (0..v.len()).rev() {
-        let k = i as i32 - byte_shift;
-        if k >= 0 {
-            let mut val = v[i] & mask;
-            val <<= bit_shift;
-            result[k as usize] |= val;
-        }
+    for i in (byte_shift.min(v.len())..v.len()).rev() {
+        let k = i - byte_shift;
+        let mut val = v[i] & mask;
+        val <<= bit_shift;
+        result[k] |= val;
         if k > 0 {
             let mut carryval = v[i] & overflow_mask;
             carryval >>= (8 - bit_shift) % 8;
-            result[(k - 1) as usize] |= carryval;
+            result[k - 1] |= carryval;
         }
     }
     result
@@ -183,6 +182,19 @@ mod tests {
 
         // Shift eight
         assert!(lshift(&[0x01, 0x23, 0x45, 0x67], 8) == vec![0x23, 0x45, 0x67, 0x00]);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn shift_byte_count_past_i32() {
+        // A byte shift of 2^32 + 1 must clear the element, not wrap to a shift of 1 byte.
+        let n = 8 * ((1_usize << 32) + 1);
+        assert_eq!(lshift(&[1, 2, 3], n), vec![0, 0, 0]);
+        assert_eq!(rshift(&[1, 2, 3], n), vec![0, 0, 0]);
+        // Same with a bit shift on top, and with the largest count a script can produce.
+        assert_eq!(lshift(&[1, 2, 3], n + 3), vec![0, 0, 0]);
+        assert_eq!(lshift(&[1, 2, 3], usize::MAX), vec![0, 0, 0]);
+        assert_eq!(rshift(&[1, 2, 3], usize::MAX), vec![0, 0, 0]);
     }
 
     #[test]

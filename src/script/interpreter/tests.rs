@@ -1772,7 +1772,7 @@ fn num2bin_matches_the_node() {
 
 /// Before Genesis the size can reach the node's 520-byte element limit, past
 /// the 4-byte number limit chain-gang used to apply (rows 845, 849 and 850),
-/// and no further. After Genesis it stays at the script number limit.
+/// and no further. After Genesis it can reach i32::MAX.
 #[test]
 fn pregenesis_num2bin_reaches_520_bytes() {
     let num2bin = |size: i64| push_then(&encode_num(size).unwrap(), &[OP_NUM2BIN]);
@@ -1905,4 +1905,136 @@ fn pregenesis_scripts_are_limited_to_500_opcodes() {
     multisig.extend(push_then(&[20], &[OP_CHECKMULTISIG, OP_DROP]));
     pass_pregenesis(&script(&multisig, 478, &[]));
     assert_pregenesis_limit(&script(&multisig, 479, &[]), "500 opcodes");
+}
+
+/// Runs `script` under consensus rules only, where operands need not be
+/// minimally encoded.
+fn eval_consensus(script: &[u8]) -> Result<(), ChainGangError> {
+    eval(script, &mut MockChecker::new(), CONSENSUS_ONLY)
+}
+
+/// Asserts that the policy rules reject `script` for a padded number.
+fn assert_policy_rejects_padding(script: &[u8]) {
+    let err = eval(script, &mut MockChecker::with_tx_version(1), NO_FLAGS).unwrap_err();
+    assert!(err.to_string().contains("not minimally encoded"), "{err}");
+}
+
+/// After Genesis the node reads the operands of OP_PICK, OP_ROLL, OP_SPLIT,
+/// OP_LSHIFT and OP_RSHIFT as script numbers up to the era's length limit,
+/// as it does arithmetic operands. chain-gang read them as 4-byte numbers, so
+/// it rejected a 5-byte operand the node accepts (#280).
+#[test]
+fn post_genesis_index_operands_take_the_script_number_limit() {
+    // 2^32, minimally encoded in 5 bytes.
+    let two_pow_32 = [OP_PUSH + 5, 0, 0, 0, 0, 1];
+    // 1, padded to 5 bytes: not minimal, so only consensus accepts it.
+    let padded_one = [OP_PUSH + 5, 1, 0, 0, 0, 0];
+
+    // A shift past every bit of the value clears it, as the node's
+    // `n >= values.size() * 8` arm does.
+    // 2^72 is past usize on any target.
+    let two_pow_72 = [OP_PUSH + 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    for op in [OP_LSHIFT, OP_RSHIFT] {
+        for count in [&two_pow_32[..], &two_pow_72] {
+            let mut script = vec![OP_PUSH + 1, 0xff];
+            script.extend(count);
+            script.extend([op, OP_PUSH + 1, 0x00, OP_EQUAL]);
+            pass(&script);
+            fail_pregenesis(&script);
+        }
+    }
+    // A padded shift count is the number it encodes.
+    for (op, expected) in [(OP_LSHIFT, [0x02, 0x00]), (OP_RSHIFT, [0x00, 0x80])] {
+        let mut script = vec![OP_PUSH + 2, 0x01, 0x00];
+        script.extend(padded_one);
+        script.extend([op, OP_PUSH + 2, expected[0], expected[1], OP_EQUAL]);
+        eval_consensus(&script).unwrap_or_else(|e| panic!("{op:#x}: {e}"));
+        assert_policy_rejects_padding(&script);
+    }
+
+    // OP_PICK and OP_ROLL with a padded index: [1 2] 1 PICK is [1 2 1], and
+    // [1 2] 1 ROLL is [2 1].
+    let mut pick = vec![OP_1, OP_2];
+    pick.extend(padded_one);
+    pick.extend([OP_PICK, OP_1, OP_EQUALVERIFY, OP_2, OP_EQUALVERIFY]);
+    let mut roll = vec![OP_1, OP_2];
+    roll.extend(padded_one);
+    roll.extend([OP_ROLL, OP_1, OP_EQUALVERIFY, OP_2, OP_EQUALVERIFY, OP_1]);
+    for script in [&pick, &roll] {
+        eval_consensus(script).unwrap();
+        assert_policy_rejects_padding(script);
+        fail_pregenesis(script);
+    }
+    // An index past the stack fails, however large, without a panic. 2^64 - 1
+    // is usize::MAX on a 64-bit target, and 2^64 and 2^72 saturate to it, so
+    // `n + 1` must not overflow.
+    let two_pow_64_less_1 = [
+        OP_PUSH + 9,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0,
+    ];
+    let two_pow_64 = [OP_PUSH + 9, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    for op in [OP_PICK, OP_ROLL] {
+        for index in [
+            &two_pow_32[..],
+            &two_pow_64_less_1,
+            &two_pow_64,
+            &two_pow_72,
+        ] {
+            let mut script = vec![OP_1, OP_2];
+            script.extend(index);
+            script.push(op);
+            let err = eval_consensus(&script).unwrap_err();
+            assert!(err.to_string().contains("Stack too small"), "{err}");
+        }
+        // -2^32.
+        let script = [OP_1, OP_2, OP_PUSH + 5, 0, 0, 0, 0, 0x81, op];
+        let err = eval_consensus(&script).unwrap_err();
+        assert!(err.to_string().contains("negative"), "{err}");
+    }
+
+    // OP_SPLIT at a padded position, and past the data.
+    let mut split = vec![OP_PUSH + 3, 1, 2, 3];
+    split.extend(padded_one);
+    split.extend([OP_SPLIT, OP_PUSH + 2, 2, 3, OP_EQUALVERIFY]);
+    split.extend([OP_PUSH + 1, 1, OP_EQUAL]);
+    eval_consensus(&split).unwrap();
+    assert_policy_rejects_padding(&split);
+    fail_pregenesis(&split);
+    let mut split = vec![OP_PUSH + 3, 1, 2, 3];
+    split.extend(two_pow_32);
+    split.push(OP_SPLIT);
+    let err = eval_consensus(&split).unwrap_err();
+    assert!(err.to_string().contains("out of range"), "{err}");
+}
+
+/// After Genesis the node lets OP_NUM2BIN's size reach i32::MAX. chain-gang
+/// capped it at the script number limit, which rejected sizes past 750,000
+/// bytes on a pre-Chronicle output (#280); a post-Chronicle output already
+/// allowed 32,000,000. The size is an operand: only a number used as a
+/// number again is held to that limit.
+#[test]
+fn post_genesis_num2bin_size_reaches_i32_max() {
+    let num2bin = |size: i64| push_then(&encode_num(size).unwrap(), &[OP_NUM2BIN]);
+    let past_limit = MAX_SCRIPT_NUM_LENGTH_GENESIS as i64 + 1;
+    let mut script = vec![OP_0];
+    script.extend(num2bin(past_limit));
+    script.push(OP_SIZE);
+    script.extend(push_then(
+        &encode_num(past_limit).unwrap(),
+        &[OP_EQUALVERIFY, OP_DROP, OP_1],
+    ));
+    pass(&script);
+
+    // 2^31, one past i32::MAX.
+    let over = [OP_0, OP_PUSH + 5, 0, 0, 0, 0x80, 0, OP_NUM2BIN];
+    let err = eval_consensus(&over).unwrap_err();
+    assert!(err.to_string().contains("out of range"), "{err}");
 }

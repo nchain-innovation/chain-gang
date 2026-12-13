@@ -7,7 +7,7 @@ use crate::script::stack::{
 use crate::script::Checker;
 use crate::util::ChainGangError;
 
-use num_bigint::BigInt;
+use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;
 
 use super::{CONSENSUS_ONLY, MAX_OPS_PER_SCRIPT_PREGENESIS, PREGENESIS_RULES};
@@ -153,6 +153,28 @@ pub(crate) fn enforces_policy_rules<T: Checker>(checker: &T, flags: u32) -> bool
 /// Pops a number operand, minimally encoded where the policy rules apply.
 pub(crate) fn pop_num_for_eval(stack: &mut Stack, policy: bool) -> Result<i32, ChainGangError> {
     pop_num_minimal(stack, policy)
+}
+
+/// Pops the operand of `OP_PICK`, `OP_ROLL`, `OP_SPLIT`, `OP_LSHIFT` or
+/// `OP_RSHIFT`: a stack index, split position or shift count.
+///
+/// The node reads it as a script number up to the era's length limit, like an
+/// arithmetic operand, so after Genesis it can be longer than 4 bytes and, in
+/// consensus mode, padded (#280). A negative operand fails, naming `opcode`;
+/// one too large for `usize` saturates, so the caller's range check rejects it.
+pub(crate) fn pop_size_operand(
+    stack: &mut Stack,
+    max_len: usize,
+    policy: bool,
+    opcode: &str,
+) -> Result<usize, ChainGangError> {
+    let n = pop_bigint_for_eval(stack, max_len, policy)?;
+    if n.sign() == Sign::Minus {
+        return Err(ChainGangError::ScriptError(format!(
+            "{opcode} failed, n negative"
+        )));
+    }
+    Ok(n.to_usize().unwrap_or(usize::MAX))
 }
 
 /// Pops a bigint operand, minimally encoded where the policy rules apply.
