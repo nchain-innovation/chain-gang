@@ -94,7 +94,7 @@ fn blk(txns: Vec<Tx>) -> Block {
             version: 1,
             prev_hash: Hash256([0; 32]),
             merkle_root: Hash256([0; 32]),
-            timestamp: 0,
+            timestamp: 1,
             bits: 0x207fffff,
             nonce: 0,
         },
@@ -105,8 +105,14 @@ fn blk(txns: Vec<Tx>) -> Block {
     b
 }
 
+/// Eleven headers before [`HEIGHT`], all with timestamp 0, so a block
+/// timestamped 1 is after their median time past
+fn prev() -> Vec<BlockHeader> {
+    vec![BlockHeader::default(); 11]
+}
+
 fn check(b: &Block, utxos: &Utxos) -> Result<(), String> {
-    b.validate(HEIGHT, NET, &[], utxos, &HashSet::new())
+    b.validate(HEIGHT, NET, &prev(), utxos, &HashSet::new())
         .map_err(|e| e.to_string())
 }
 
@@ -432,13 +438,13 @@ fn an_unmined_block_passes_validate_unmined_but_not_validate() {
     }
     assert_rejects(&template, &utxos, "high-hash");
     template
-        .validate_unmined(HEIGHT, NET, &[], &utxos, &HashSet::new())
+        .validate_unmined(HEIGHT, NET, &prev(), &utxos, &HashSet::new())
         .unwrap();
     // Everything else is still checked.
     let mut greedy = blk(vec![coinbase(1_000_000_000_000), a]);
     greedy.header.nonce = template.header.nonce;
     let err = greedy
-        .validate_unmined(HEIGHT, NET, &[], &utxos, &HashSet::new())
+        .validate_unmined(HEIGHT, NET, &prev(), &utxos, &HashSet::new())
         .unwrap_err()
         .to_string();
     assert!(err.contains("bad-cb-amount"), "{err}");

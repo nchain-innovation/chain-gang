@@ -118,11 +118,12 @@ impl Block {
     ///   rules;
     /// - the coinbase paying no more than the subsidy plus the fees.
     ///
-    /// `prev_headers` should be the headers before this block, in chain
-    /// order, ending with its parent; the last 11 are used. With none there
-    /// is no previous block, as for a genesis block: the timestamp is not
-    /// checked, and from the CSV height the cutoff time for finality is 0,
-    /// so any time-based lock time is non-final.
+    /// `prev_headers` must be the headers before this block, in chain order,
+    /// ending with its parent; the last 11 are used. Above height 0 it must
+    /// hold at least `min(height, 11)` headers, as many as the chain has up
+    /// to 11, or the block is rejected: with fewer, the median time past
+    /// would be wrong. At height 0 there is no previous block: pass none, and
+    /// the timestamp is not checked.
     ///
     /// `utxos` must hold every output the block spends, including those
     /// created earlier in the same block.
@@ -262,6 +263,15 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
     ) -> Result<(), ChainGangError> {
+        // The median time past needs the 11 headers before the block, or all
+        // of them nearer the start of the chain.
+        let needed = usize::try_from(height).unwrap_or(0).min(11);
+        if prev_headers.len() < needed {
+            return Err(bad(format!(
+                "A block at height {height} needs the {needed} headers before it, got {}",
+                prev_headers.len()
+            )));
+        }
         // The header in its chain, as the node's ContextualCheckBlockHeader,
         // which runs before CheckBlock
         let median = median_time_past(prev_headers);
@@ -720,6 +730,12 @@ mod tests {
         }
     }
 
+    /// Eleven headers before a test block, all with timestamp 0, so a block
+    /// timestamped 1 or later is after their median time past
+    fn prev() -> Vec<BlockHeader> {
+        vec![BlockHeader::default(); 11]
+    }
+
     /// A block containing `spend`, with the merkle root its contents imply,
     /// mined to regtest's proof-of-work limit
     fn block_containing(spend: Tx) -> Block {
@@ -742,7 +758,7 @@ mod tests {
                 version: 0x2000_0000,
                 prev_hash: Hash256([0; 32]),
                 merkle_root: Hash256([0; 32]),
-                timestamp: 0,
+                timestamp: 1,
                 bits: 0x207fffff,
                 nonce: 0,
             },
@@ -784,7 +800,10 @@ mod tests {
             cb.outputs[0].lock_script = Script(vec![0; size - overhead]);
             assert_eq!(cb.size(), size);
             let mut block = Block {
-                header: BlockHeader::default(),
+                header: BlockHeader {
+                    timestamp: 1,
+                    ..Default::default()
+                },
                 txns: vec![cb],
             };
             block.header.merkle_root = block.merkle_root();
@@ -794,16 +813,16 @@ mod tests {
         let utxos = LinkedHashMap::new();
         let height = 100_000;
         sized(1_000_000)
-            .validate_unmined(height, Network::BSV_Mainnet, &[], &utxos, &none)
+            .validate_unmined(height, Network::BSV_Mainnet, &prev(), &utxos, &none)
             .unwrap();
         let over = sized(1_000_001);
         let err = over
-            .validate_unmined(height, Network::BSV_Mainnet, &[], &utxos, &none)
+            .validate_unmined(height, Network::BSV_Mainnet, &prev(), &utxos, &none)
             .unwrap_err()
             .to_string();
         assert!(err.contains("bad-txns-oversize"), "{err}");
         // Regtest runs Genesis rules: the same coinbase is fine.
-        over.validate_unmined(1_000, Network::BSV_Regtest, &[], &utxos, &none)
+        over.validate_unmined(1_000, Network::BSV_Regtest, &prev(), &utxos, &none)
             .unwrap();
     }
 
@@ -854,7 +873,7 @@ mod tests {
                 .validate_unmined(
                     CHRONICLE_ACTIVATION_MAINNET as i32,
                     Network::BSV_Mainnet,
-                    &[],
+                    &prev(),
                     &utxos,
                     &HashSet::new()
                 )
@@ -866,7 +885,7 @@ mod tests {
                 .validate_unmined(
                     CHRONICLE_ACTIVATION_MAINNET as i32 - 1,
                     Network::BSV_Mainnet,
-                    &[],
+                    &prev(),
                     &utxos,
                     &HashSet::new()
                 )
@@ -925,7 +944,7 @@ mod tests {
                     .validate_with_chronicle_context(
                         200,
                         Network::BSV_Regtest,
-                        &[],
+                        &prev(),
                         &utxos,
                         &HashSet::new(),
                         &context
@@ -937,7 +956,7 @@ mod tests {
                 .validate_with_chronicle_context(
                     201,
                     Network::BSV_Regtest,
-                    &[],
+                    &prev(),
                     &utxos,
                     &HashSet::new(),
                     &context
@@ -951,7 +970,7 @@ mod tests {
                 .validate_with_chronicle_context(
                     200,
                     Network::BSV_Regtest,
-                    &[],
+                    &prev(),
                     &utxos,
                     &HashSet::new(),
                     &context
@@ -964,7 +983,7 @@ mod tests {
                     .validate_unmined_with_chronicle_context(
                         200,
                         Network::BSV_Regtest,
-                        &[],
+                        &prev(),
                         &utxos,
                         &HashSet::new(),
                         &context
@@ -976,7 +995,7 @@ mod tests {
                 .validate_unmined_with_chronicle_context(
                     201,
                     Network::BSV_Regtest,
-                    &[],
+                    &prev(),
                     &utxos,
                     &HashSet::new(),
                     &context
@@ -1042,7 +1061,7 @@ mod tests {
                 .validate_consensus(true, true, &utxos, &none)
                 .unwrap_or_else(|e| panic!("{policy_reason}: consensus accepts it, got {e}"));
             block_containing(spend)
-                .validate(1_000, Network::BSV_Regtest, &[], &utxos, &none)
+                .validate(1_000, Network::BSV_Regtest, &prev(), &utxos, &none)
                 .unwrap_or_else(|e| panic!("{policy_reason}: the block is valid, got {e}"));
         }
     }
@@ -1094,12 +1113,12 @@ mod tests {
         let height = 100_000;
         let at_limit = block_containing_at(sized(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS), height);
         at_limit
-            .validate_unmined(height, Network::BSV_Mainnet, &[], &utxos, &none)
+            .validate_unmined(height, Network::BSV_Mainnet, &prev(), &utxos, &none)
             .unwrap();
         let over =
             |height| block_containing_at(sized(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS + 1), height);
         let err = over(height)
-            .validate_unmined(height, Network::BSV_Mainnet, &[], &utxos, &none)
+            .validate_unmined(height, Network::BSV_Mainnet, &prev(), &utxos, &none)
             .unwrap_err()
             .to_string();
         assert!(err.contains("bad-txns-oversize"), "{err}");
@@ -1108,7 +1127,7 @@ mod tests {
             .validate_unmined(
                 crate::util::GENESIS_UPGRADE_HEIGHT_MAINNET,
                 Network::BSV_Mainnet,
-                &[],
+                &prev(),
                 &utxos,
                 &none,
             )
@@ -1120,11 +1139,13 @@ mod tests {
     fn mainnet_block_1_is_valid() {
         let b = hex::decode("010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e61bc6649ffff001d01e362990101000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0704ffff001d0104ffffffff0100f2052a0100000043410496b538e853519c726a2c91e61ec11600ae1390813a627c66fb8be7947be63c52da7589379515d4e0a604f8141781e62294721166bf621e73a82cbf2342c858eeac00000000").unwrap();
         let block = Block::read(&mut Cursor::new(&b)).unwrap();
+        // Height 1 needs its one previous header, the genesis block's.
+        let genesis = [Network::BSV_Mainnet.genesis_block().header];
         block
             .validate(
                 1,
                 Network::BSV_Mainnet,
-                &[],
+                &genesis,
                 &LinkedHashMap::new(),
                 &HashSet::new(),
             )
@@ -1137,7 +1158,7 @@ mod tests {
             .validate_unmined(
                 1,
                 Network::BSV_Mainnet,
-                &[],
+                &genesis,
                 &LinkedHashMap::new(),
                 &HashSet::new(),
             )

@@ -13,7 +13,7 @@ use chain_gang::messages::{
 };
 use chain_gang::network::Network;
 use chain_gang::script::op_codes::{
-    OP_1, OP_2, OP_3, OP_CHECKMULTISIG, OP_CHECKSIG, OP_EQUAL, OP_HASH160, OP_PUSHDATA2,
+    OP_1, OP_2, OP_3, OP_CHECKMULTISIG, OP_CHECKSIG, OP_ENDIF, OP_EQUAL, OP_HASH160, OP_PUSHDATA2,
 };
 use chain_gang::script::Script;
 use chain_gang::util::{hash160, Hash256};
@@ -207,10 +207,37 @@ fn the_timestamp_must_be_after_the_median_time_past() {
 }
 
 #[test]
-fn with_no_previous_headers_the_timestamp_is_not_checked() {
-    let b = blk(1, 0, vec![coinbase_with(vec![OP_2, OP_3])], REGTEST);
-    b.validate(1000, REGTEST, &[], &Utxos::new(), &HashSet::new())
-        .unwrap();
+fn a_block_needs_the_headers_before_it() {
+    // Above height 0, at least min(height, 11) headers: with fewer the
+    // median time past, and so the timestamp and finality checks, would be
+    // wrong.
+    // Timestamped after every header in history(), whichever are given
+    let b = blk(1, 2000, vec![coinbase_with(vec![OP_2, OP_3])], REGTEST);
+    let none = HashSet::new();
+    let utxos = Utxos::new();
+    let headers = history();
+    for (height, given, ok) in [
+        (1000, 0, false),
+        (1000, 10, false),
+        (1000, 11, true),
+        (5, 4, false),
+        (5, 5, true),
+        (1, 0, false),
+        (1, 1, true),
+    ] {
+        let prev = &headers[11 - given..];
+        let r = b.validate(height, REGTEST, prev, &utxos, &none);
+        assert_eq!(r.is_ok(), ok, "height {height}, {given} headers: {r:?}");
+        if !ok {
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("headers before it"), "{e}");
+        }
+        let r = b.validate_unmined(height, REGTEST, prev, &utxos, &none);
+        assert_eq!(r.is_ok(), ok, "unmined at height {height}, {given} headers");
+    }
+    // At height 0 there is no previous block, and so no timestamp check.
+    let genesis = blk(1, 0, vec![coinbase_with(vec![OP_2, OP_3])], REGTEST);
+    genesis.validate(0, REGTEST, &[], &utxos, &none).unwrap();
 }
 
 // --- Finality (ContextualCheckBlock, bad-txns-nonfinal) ---
@@ -480,6 +507,19 @@ fn a_p2sh_redeem_script_counts_from_the_p2sh_height() {
     assert!(
         !r.as_ref().is_err_and(|e| e.contains("sigops")),
         "before P2SH: {r:?}"
+    );
+}
+
+#[test]
+fn a_redeem_script_sigop_count_error_rejects_the_block() {
+    // An OP_ENDIF with no IF open is an error in the node's sigop count,
+    // reported before the script runs.
+    let (lock, unlock) = p2sh(&[OP_ENDIF]);
+    let mut utxos = Utxos::new();
+    let tx = spend_with(1, &mut utxos, lock, unlock, Script(vec![OP_1]));
+    assert_err(
+        check_testnet(&pre_genesis_block(vec![tx]), PRE_GENESIS, &utxos),
+        "bad-txn-sigops",
     );
 }
 
