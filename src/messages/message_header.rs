@@ -88,18 +88,19 @@ impl MessageHeader {
         // 1 GB for tx (see max_payload_size), so this must not be trusted to
         // size an allocation before the bytes arrive.
         let p = read_exact_vec(reader, u64::from(self.payload_size), "message payload")?;
+        self.verify_checksum(&p)?;
+        Ok(p)
+    }
 
-        // Double hash of payload
-        let hash = Sha256::digest(&p);
-        let hash = Sha256::digest(hash);
-
-        let h = hash;
-        let j = &self.checksum;
-        if h[0] != j[0] || h[1] != j[1] || h[2] != j[2] || h[3] != j[3] {
-            let msg = format!("Bad checksum: {:?} != {:?}", &h[..4], j);
+    /// Checks `payload` against the header's checksum: the first 4 bytes of
+    /// SHA256(SHA256(payload)).
+    pub fn verify_checksum(&self, payload: &[u8]) -> Result<(), ChainGangError> {
+        let h = Sha256::digest(Sha256::digest(payload));
+        if h[..4] != self.checksum {
+            let msg = format!("Bad checksum: {:?} != {:?}", &h[..4], self.checksum);
             return Err(ChainGangError::BadData(msg));
         }
-        Ok(p)
+        Ok(())
     }
 }
 

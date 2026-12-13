@@ -23,7 +23,8 @@ pub use self::hd_watch_wallet::{
 };
 pub use self::mnemonic::{
     load_wordlist, mnemonic_decode, mnemonic_encode, mnemonic_parse, mnemonic_to_seed,
-    mnemonic_to_seed_validated, Wordlist, BIP39_PBKDF2_ITERATIONS, BIP39_SALT_PREFIX,
+    mnemonic_to_seed_validated, Wordlist, BIP39_ENTROPY_LENGTHS, BIP39_PBKDF2_ITERATIONS,
+    BIP39_SALT_PREFIX, BIP39_WORD_COUNTS,
 };
 
 pub use self::wallet::{

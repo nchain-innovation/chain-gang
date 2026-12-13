@@ -31,13 +31,23 @@ def create_wallet_from_pem_bytes(pem_data: bytes, network: str) -> Wallet:
     # The scalar value of the private key (as an integer)
     private_key_scalar = private_numbers.private_value
 
-    # Convert the scalar value to bytes
-    private_key_bytes = private_key_scalar.to_bytes((private_key_scalar.bit_length() + 7) // 8, byteorder='big')
+    # Convert the scalar value to its 32 bytes, keeping leading zero bytes:
+    # sizing by bit_length dropped them, and Wallet.from_bytes then rejected
+    # the shorter key (about one key in 256, private key 1 among them)
+    private_key_bytes = private_key_scalar.to_bytes(32, byteorder='big')
 
     return Wallet.from_bytes(network, private_key_bytes)
 
 
 def create_pem_from_wallet(user_wallet: Wallet) -> str:
+    # PEM records the private key but not whether its public key is
+    # compressed, and a wallet read back from PEM is compressed. Refuse an
+    # uncompressed wallet rather than hand back one with a different address.
+    if not user_wallet.is_compressed():
+        raise ValueError(
+            "PEM cannot record an uncompressed key; the wallet read back would have a "
+            "different address. Keep the uncompressed WIF from to_wif() instead."
+        )
     ec_pri_key: ec.EllipticCurvePrivateKey = bigint_to_private_key(user_wallet.to_int())
     pem = ec_pri_key.private_bytes(encoding=serialization.Encoding.PEM,
                                    format=serialization.PrivateFormat.PKCS8,

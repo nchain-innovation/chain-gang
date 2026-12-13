@@ -21,7 +21,7 @@ use crate::messages::Createstrm;
 use crate::messages::Getblocktxn;
 use crate::messages::Streamack;
 
-use crate::util::{ChainGangError, Serializable};
+use crate::util::{read_exact_vec, ChainGangError, Serializable};
 use sha2::{Digest, Sha256};
 
 use std::fmt;
@@ -258,37 +258,76 @@ impl Message {
         reader: &mut dyn Read,
         header: &MessageHeader,
     ) -> Result<Self, ChainGangError> {
+        Self::check_payload_size(header)?;
+        // payload_size is unbounded for BLOCK, so the buffer grows with the
+        // bytes that arrive rather than being sized from it (#164).
+        let payload = read_exact_vec(reader, u64::from(header.payload_size), "message payload")?;
+        Self::from_payload(header, payload)
+    }
+
+    /// Rejects a payload size the command cannot have, before any of the
+    /// payload is read: the commands that carry no payload must declare none.
+    pub fn check_payload_size(header: &MessageHeader) -> Result<(), ChainGangError> {
+        const EMPTY: [[u8; 12]; 6] = [
+            commands::FILTERCLEAR,
+            commands::GETADDR,
+            commands::MEMPOOL,
+            commands::SENDHEADERS,
+            commands::VERACK,
+            commands::SENDADDRV2,
+        ];
+        if header.payload_size != 0 && EMPTY.contains(&header.command) {
+            return Err(ChainGangError::BadData("Bad payload".to_string()));
+        }
+        Ok(())
+    }
+
+    /// Parses a message from its header and its whole payload, checking the
+    /// payload's length and, for commands that carry one, its checksum.
+    ///
+    /// Takes the payload by value so a caller that has buffered it, such as
+    /// the peer loop, hands it over without a copy (#272).
+    pub fn from_payload(header: &MessageHeader, payload: Vec<u8>) -> Result<Self, ChainGangError> {
+        // The one list of commands that carry no payload.
+        Self::check_payload_size(header)?;
+        if payload.len() as u64 != u64::from(header.payload_size) {
+            return Err(ChainGangError::BadData(format!(
+                "Payload is {} bytes but the header declares {}",
+                payload.len(),
+                header.payload_size
+            )));
+        }
         // Addr
         if header.command == commands::ADDR {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let addr = Addr::read(&mut Cursor::new(payload))?;
             return Ok(Message::Addr(addr));
         }
 
         // AddrV2
         if header.command == commands::ADDRV2 {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let addr = AddrV2::read(&mut Cursor::new(payload))?;
             return Ok(Message::AddrV2(addr));
         }
 
         // Block
         if header.command == commands::BLOCK {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let block = Block::read(&mut Cursor::new(payload))?;
             return Ok(Message::Block(block));
         }
 
         // Feefilter
         if header.command == commands::FEEFILTER {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let feefilter = FeeFilter::read(&mut Cursor::new(payload))?;
             return Ok(Message::FeeFilter(feefilter));
         }
 
         // FilterAdd
         if header.command == commands::FILTERADD {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let filter_add = FilterAdd::read(&mut Cursor::new(payload))?;
             filter_add.validate()?;
             return Ok(Message::FilterAdd(filter_add));
@@ -296,15 +335,12 @@ impl Message {
 
         // FilterClear
         if header.command == commands::FILTERCLEAR {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::FilterClear);
         }
 
         // FilterLoad
         if header.command == commands::FILTERLOAD {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let filter_load = FilterLoad::read(&mut Cursor::new(payload))?;
             filter_load.validate()?;
             return Ok(Message::FilterLoad(filter_load));
@@ -312,115 +348,106 @@ impl Message {
 
         // Getaddr
         if header.command == commands::GETADDR {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::GetAddr);
         }
 
         // Getblocks
         if header.command == commands::GETBLOCKS {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let block_locator = BlockLocator::read(&mut Cursor::new(payload))?;
             return Ok(Message::GetBlocks(block_locator));
         }
 
         // Getdata
         if header.command == commands::GETDATA {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let inv = Inv::read(&mut Cursor::new(payload))?;
             return Ok(Message::GetData(inv));
         }
 
         // Getheaders
         if header.command == commands::GETHEADERS {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let block_locator = BlockLocator::read(&mut Cursor::new(payload))?;
             return Ok(Message::GetHeaders(block_locator));
         }
 
         // Headers
         if header.command == commands::HEADERS {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let headers = Headers::read(&mut Cursor::new(payload))?;
             return Ok(Message::Headers(headers));
         }
 
         // Inv
         if header.command == commands::INV {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let inv = Inv::read(&mut Cursor::new(payload))?;
             return Ok(Message::Inv(inv));
         }
 
         // Mempool
         if header.command == commands::MEMPOOL {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::Mempool);
         }
 
         // MerkleBlock
         if header.command == commands::MERKLEBLOCK {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let merkle_block = MerkleBlock::read(&mut Cursor::new(payload))?;
             return Ok(Message::MerkleBlock(merkle_block));
         }
 
         // Notfound
         if header.command == commands::NOTFOUND {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let inv = Inv::read(&mut Cursor::new(payload))?;
             return Ok(Message::NotFound(inv));
         }
 
         // Ping
         if header.command == commands::PING {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let ping = Ping::read(&mut Cursor::new(payload))?;
             return Ok(Message::Ping(ping));
         }
 
         // Pong
         if header.command == commands::PONG {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let pong = Ping::read(&mut Cursor::new(payload))?;
             return Ok(Message::Pong(pong));
         }
 
         // Reject
         if header.command == commands::REJECT {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let reject = Reject::read(&mut Cursor::new(payload))?;
             return Ok(Message::Reject(reject));
         }
 
         // Sendcmpct
         if header.command == commands::SENDCMPCT {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let sendcmpct = SendCmpct::read(&mut Cursor::new(payload))?;
             return Ok(Message::SendCmpct(sendcmpct));
         }
 
         // Sendheaders
         if header.command == commands::SENDHEADERS {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::SendHeaders);
         }
 
         // Tx
         if header.command == commands::TX {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let tx = Tx::read(&mut Cursor::new(payload))?;
             return Ok(Message::Tx(tx));
         }
 
         // Version
         if header.command == commands::VERSION {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let version = Version::read(&mut Cursor::new(payload))?;
             version.validate()?;
             return Ok(Message::Version(version));
@@ -428,70 +455,64 @@ impl Message {
 
         // Verack
         if header.command == commands::VERACK {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::Verack);
         }
         // New messages
         if header.command == commands::PROTOCONF {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let protoconf = Protoconf::read(&mut Cursor::new(payload))?;
             protoconf.validate()?;
             return Ok(Message::Protoconf(protoconf));
         }
 
         if header.command == commands::AUTHCH {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let authch = Authch::read(&mut Cursor::new(payload))?;
             authch.validate()?;
             return Ok(Message::Authch(authch));
         }
 
         if header.command == commands::CREATESTRM {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let createstrm = Createstrm::read(&mut Cursor::new(payload))?;
             createstrm.validate()?;
             return Ok(Message::Createstrm(createstrm));
         }
 
         if header.command == commands::STREAMACK {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let streamack = Streamack::read(&mut Cursor::new(payload))?;
             streamack.validate()?;
             return Ok(Message::Streamack(streamack));
         }
 
         if header.command == commands::CMPCTBLOCK {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let cmpctblock = Cmpctblock::read(&mut Cursor::new(payload))?;
             cmpctblock.validate()?;
             return Ok(Message::Cmpctblock(cmpctblock));
         }
 
         if header.command == commands::GETBLOCKTXN {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let getblocktxn = Getblocktxn::read(&mut Cursor::new(payload))?;
             return Ok(Message::Getblocktxn(getblocktxn));
         }
 
         if header.command == commands::BLOCKTXN {
-            let payload = header.payload(reader)?;
+            header.verify_checksum(&payload)?;
             let blocktxn = Blocktxn::read(&mut Cursor::new(payload))?;
             return Ok(Message::Blocktxn(blocktxn));
         }
 
         //SendAddrV2(SendAddrV2),
         if header.command == commands::SENDADDRV2 {
-            if header.payload_size != 0 {
-                return Err(ChainGangError::BadData("Bad payload".to_string()));
-            }
             return Ok(Message::SendAddrV2);
         }
 
         // Unknown message
         if header.payload_size > 0 {
-            header.payload(reader)?;
+            header.verify_checksum(&payload)?;
         }
         let command =
             String::from_utf8(header.command.to_vec()).unwrap_or_else(|_| "Unknown".to_string());
@@ -690,6 +711,29 @@ mod tests {
     use std::io::Cursor;
     use std::net::Ipv6Addr;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn from_payload_rejects_a_payload_on_a_payloadless_command() {
+        for command in [
+            commands::FILTERCLEAR,
+            commands::GETADDR,
+            commands::MEMPOOL,
+            commands::SENDHEADERS,
+            commands::VERACK,
+            commands::SENDADDRV2,
+        ] {
+            let header = MessageHeader {
+                magic: [0; 4],
+                command,
+                payload_size: 1,
+                checksum: [0; 4],
+            };
+            match Message::from_payload(&header, vec![0]) {
+                Err(ChainGangError::BadData(m)) => assert_eq!(m, "Bad payload"),
+                other => panic!("expected Bad payload, got {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn write_read() {
