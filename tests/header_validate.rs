@@ -17,10 +17,15 @@ fn regtest_header(timestamp: u32) -> BlockHeader {
         bits: 0x207fffff,
         nonce: 0,
     };
-    while h.check_proof_of_work(Network::BSV_Regtest).is_err() {
+    // About half of all hashes meet regtest's limit; give up rather than
+    // loop for ever if the check is broken.
+    for _ in 0..1_000 {
+        if h.check_proof_of_work(Network::BSV_Regtest).is_ok() {
+            return h;
+        }
         h.nonce += 1;
     }
-    h
+    panic!("no nonce in 1000 tries meets the target");
 }
 
 /// `n` headers with timestamps 1000, 1001, ...
