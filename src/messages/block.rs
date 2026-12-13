@@ -105,7 +105,7 @@ impl Block {
     ///   per transaction and
     ///   [`MAX_BLOCK_SIGOPS_PER_MB_BEFORE_GENESIS`](crate::messages::MAX_BLOCK_SIGOPS_PER_MB_BEFORE_GENESIS)
     ///   per started megabyte of the block, counting P2SH redeem scripts from
-    ///   the network's [`Network::p2sh_height`];
+    ///   the block after the network's [`Network::p2sh_height`];
     /// - every transaction final: a lock time below the height, or below
     ///   the cutoff time, or every input's sequence number final. From the
     ///   network's [`Network::csv_height`] the cutoff is the median time past
@@ -364,13 +364,14 @@ impl Block {
             }
             Ok(())
         };
-        // Sigops are counted only before Genesis.
+        let coinbase_out = coinbase_value_out(coinbase)?;
+        // Sigops are counted only before Genesis, after the output values as
+        // in the node's CheckTransactionCommon.
         let mut legacy_sigops = Vec::with_capacity(self.txns.len());
         if !use_genesis_rules {
             legacy_sigops.push(tx_legacy_sigops(coinbase));
             check_sigops(legacy_sigops[0])?;
         }
-        let coinbase_out = coinbase_value_out(coinbase)?;
         let script_len = coinbase.inputs[0].unlock_script.0.len();
         if !(MIN_COINBASE_SCRIPTSIG_SIZE..=MAX_COINBASE_SCRIPTSIG_SIZE).contains(&script_len) {
             return Err(bad(format!(
@@ -471,7 +472,11 @@ impl Block {
         // A negative height has no meaning on a chain, so treat it as 0, which
         // is pre-activation for all released-node defaults.
         let block_height = u64::try_from(height).unwrap_or(0);
-        let count_p2sh = !use_genesis_rules && height >= network.p2sh_height();
+        // The node takes its P2SH flag from the previous block's height
+        // (GetBlockScriptFlags(pindex->GetPrev()) tests height >= p2shHeight),
+        // so the first block that counts redeem-script sigops is the one after
+        // p2shHeight.
+        let count_p2sh = !use_genesis_rules && height > network.p2sh_height();
         let mut block_sigops = legacy_sigops.first().copied().unwrap_or(0);
         let mut fees: i128 = 0;
         for (i, txn) in self.txns.iter().enumerate().skip(1) {

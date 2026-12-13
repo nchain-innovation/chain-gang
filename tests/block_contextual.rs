@@ -316,6 +316,37 @@ fn a_time_lock_is_against_the_median_time_past_from_the_csv_height() {
 }
 
 #[test]
+fn a_lock_time_of_500_000_000_is_a_time() {
+    // Below LOCKTIME_THRESHOLD (500,000,000) a lock time is a height, from
+    // it a time. At height 1000 with a median time past far above both,
+    // 499,999,999 is a height not yet reached and 500,000,000 a time passed.
+    const T: u32 = 600_000_000;
+    let mut utxos = Utxos::new();
+    let tx = spend(1, &mut utxos);
+    let prev: Vec<BlockHeader> = (0..11)
+        .map(|i| BlockHeader {
+            timestamp: T + i,
+            ..Default::default()
+        })
+        .collect();
+    for (lock_time, ok) in [(499_999_999, false), (500_000_000, true)] {
+        let txns = vec![
+            coinbase_with(vec![OP_2, OP_3]),
+            with_lock_time(tx.clone(), lock_time, 0),
+        ];
+        let b = blk(1, T + 100, txns, REGTEST);
+        let r = b
+            .validate(1000, REGTEST, &prev, &utxos, &HashSet::new())
+            .map_err(|e| e.to_string());
+        if ok {
+            r.unwrap_or_else(|e| panic!("lock time {lock_time}: {e}"));
+        } else {
+            assert_err(r, "bad-txns-nonfinal");
+        }
+    }
+}
+
+#[test]
 fn every_input_must_have_a_final_sequence_number() {
     let mut utxos = Utxos::new();
     let mut tx = with_lock_time(spend(1, &mut utxos), 1000, SEQUENCE_FINAL);
@@ -486,27 +517,30 @@ fn p2sh(redeem: &[u8]) -> (Script, Script) {
 }
 
 #[test]
-fn a_p2sh_redeem_script_counts_from_the_p2sh_height() {
-    // 20001 CHECKSIGs in the redeem script: over the limit once P2SH is
-    // active (testnet height 519), not counted before it.
-    let redeem = vec![OP_CHECKSIG; 20_001];
-    let (lock, unlock) = p2sh(&redeem);
+fn a_p2sh_redeem_script_counts_from_the_block_after_the_p2sh_height() {
+    // 20001 CHECKSIGs in the redeem script: over the limit once P2SH sigops
+    // are counted. The node takes its P2SH flag from the previous block's
+    // height (`GetBlockScriptFlags(config, pindex->GetPrev())` tests
+    // `height >= p2shHeight`), so testnet, with p2shHeight 519, first counts
+    // them in the block at height 520.
+    let (lock, unlock) = p2sh(&vec![OP_CHECKSIG; 20_001]);
     let mut utxos = Utxos::new();
     let tx = spend_with(1, &mut utxos, lock, unlock, Script(vec![OP_1]));
+    let at = |h: i32| {
+        let txns = vec![coinbase_with(vec![OP_2, OP_3]), tx.clone()];
+        check_testnet(&blk(1, MTP + 1, txns, TESTNET), h, &utxos)
+    };
+    for h in [518, 519] {
+        let r = at(h);
+        assert!(
+            !r.as_ref().is_err_and(|e| e.contains("sigops")),
+            "{h}: {r:?}"
+        );
+    }
+    assert_err(at(520), "bad-txn-sigops");
     assert_err(
         check_testnet(&pre_genesis_block(vec![tx.clone()]), PRE_GENESIS, &utxos),
         "bad-txn-sigops",
-    );
-    let before = blk(
-        1,
-        MTP + 1,
-        vec![coinbase_with(vec![OP_2, OP_3]), tx],
-        TESTNET,
-    );
-    let r = check_testnet(&before, 518, &utxos);
-    assert!(
-        !r.as_ref().is_err_and(|e| e.contains("sigops")),
-        "before P2SH: {r:?}"
     );
 }
 

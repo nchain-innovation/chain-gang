@@ -348,11 +348,12 @@ impl Network {
         }
     }
 
-    /// The height from which pay-to-script-hash redeem scripts are run, and
-    /// their sigops counted, before Genesis (BIP16)
+    /// The node's `consensus.p2shHeight` (BIP16): 173,805 on mainnet, 519 on
+    /// testnet, 1 on STN and regtest
     ///
-    /// As the node's `consensus.p2shHeight`: 173,805 on mainnet, 519 on
-    /// testnet, 1 on STN and regtest.
+    /// The node tests it against the previous block's height, so the block
+    /// after it is the first whose redeem-script sigops are counted before
+    /// Genesis.
     pub fn p2sh_height(&self) -> i32 {
         match self {
             Network::BSV_Mainnet | Network::BTC_Mainnet | Network::BCH_Mainnet => 173_805,
@@ -402,6 +403,38 @@ mod tests {
         Network::BCH_Mainnet,
         Network::BCH_Testnet,
     ];
+
+    /// The activation heights, written out from bitcoin-sv v1.2.3's
+    /// `src/chainparams.cpp` so a typo in any of them fails here. BTC and BCH
+    /// share BSV's history up to these heights. STN's BIP65, BIP66 and CSV
+    /// heights are never set in the node; chain-gang takes them as 0.
+    #[test]
+    fn activation_heights_are_the_nodes() {
+        // (network, BIP34, BIP66, BIP65, CSV, P2SH)
+        let main = (227_931, 363_725, 388_381, 419_328, 173_805);
+        let test = (21_111, 330_776, 581_885, 770_112, 519);
+        let expected = [
+            (Network::BSV_Mainnet, main),
+            (Network::BTC_Mainnet, main),
+            (Network::BCH_Mainnet, main),
+            (Network::BSV_Testnet, test),
+            (Network::BTC_Testnet, test),
+            (Network::BCH_Testnet, test),
+            (Network::BSV_STN, (100_000_000, 0, 0, 0, 1)),
+            (Network::BSV_Regtest, (100_000_000, 1_251, 1_351, 576, 1)),
+        ];
+        assert_eq!(expected.len(), ALL.len());
+        for (net, heights) in expected {
+            let actual = (
+                net.bip34_height(),
+                net.bip66_height(),
+                net.bip65_height(),
+                net.csv_height(),
+                net.p2sh_height(),
+            );
+            assert_eq!(actual, heights, "{net}");
+        }
+    }
 
     #[test]
     fn genesis_header_hashes_to_the_declared_genesis_hash() {
