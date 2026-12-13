@@ -17,6 +17,16 @@ Python class reference: [Python-API.md](Python-API.md#hdwallet). Rust API: `chai
 
 Invalid BIP-32 child indices are skipped automatically (next index is tried per the spec).
 
+In Rust, `ExtendedKey`, `HdWallet` and `HdWatchWallet` wipe their key bytes when they are dropped, as `Wallet`'s signing key already does. They are `Clone` but not `Copy`, so call `.clone()` where a copy is needed. The library's own heap buffers holding key material are wiped before they are freed: the Base58 buffers of `encode`, `decode` and `Wallet::from_wif`, the HMAC input and output in derivation, the mnemonic's words, entropy and passphrase salt in `HdWallet::from_mnemonic` and `mnemonic_to_seed`, and SHA-2 state (`tests/key_material_wiped.rs` checks the heap side).
+
+Not wiped:
+
+- **Bytes handed to the caller:** `ExtendedKey::private_key()`, the public `.0` field, the `String` from `encode()`, the seed from `mnemonic_to_seed`, and the `Vec`s returned by `decode_base58_checksum` and `mnemonic_decode`. They are the caller's to wipe.
+- **Copies from moves and returns:** moving or returning an `ExtendedKey` copies its bytes and leaves the old stack slot as it was, and the compiler makes other temporary copies on the stack. `Zeroizing` and `Drop` cannot reach those, so dead stack frames can still hold key bytes after a derivation.
+- **The HMAC key block inside `hmac`:** `Hmac::new_from_slice` pads its key (the chain code in derivation, the mnemonic in PBKDF2) into a local buffer that the `hmac` crate does not wipe.
+- **Error messages:** a Base58Check error quotes the input string, which may be a WIF, and a mnemonic error quotes the unknown word.
+- **Python:** the `str` values that carry an xprv, WIF or mnemonic. The Rust objects behind `HdWallet`, `HdWatchWallet` and `Wallet` are wiped when Python frees them.
+
 Decoding an `xprv`/`xpub`, building an `HdWallet` or `HdWatchWallet` from an extended key, and deriving from one (`derive_extended_key`, `derive_private_key`, `derive_public_key`) check the key as BIP-32 requires: a known version, a private key in `[1, n-1]` with a `0x00` prefix, a public key on the curve, and a zero parent fingerprint and index at depth 0. Invalid keys are rejected.
 
 ## Rust

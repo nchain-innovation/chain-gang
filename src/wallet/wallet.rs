@@ -13,7 +13,7 @@ use crate::{
         sighash::{sighash, sighash_checksig_index, uses_constant_digest, SigHashCache},
     },
     util::{hash160, ChainGangError, Hash256},
-    wallet::base58_checksum::{decode_base58_checksum, encode_base58_checksum},
+    wallet::base58_checksum::{decode_base58_checksum_zeroizing, encode_base58_checksum},
 };
 
 /// WIF version byte prefix for mainnet private keys.
@@ -32,7 +32,9 @@ const TEST_PUBKEY_HASH: u8 = 0x6f;
 /// compressed one). Anything else is rejected, rather than, as before,
 /// shorter payloads being left-padded into a different key.
 pub fn decode_wif(wif: &str) -> Result<(Network, SigningKey, bool), ChainGangError> {
-    let decode = decode_base58_checksum(wif)?;
+    // The decoded bytes, and the key slice taken from them, are wiped when
+    // dropped
+    let decode = decode_base58_checksum_zeroizing(wif)?;
     let (&prefix, payload) = decode
         .split_first()
         .ok_or(ChainGangError::BadData("Invalid wif length".to_string()))?;
@@ -204,7 +206,8 @@ impl Wallet {
             ));
         }
         let network = key.network()?;
-        let private_key = SigningKey::from_slice(&key.private_key()?)?;
+        let private_key_bytes = zeroize::Zeroizing::new(key.private_key()?);
+        let private_key = SigningKey::from_slice(&*private_key_bytes)?;
         let public_key = *private_key.verifying_key();
         // BIP-32 keys are always compressed
         Ok(Wallet {
@@ -264,7 +267,8 @@ impl Wallet {
         sighash_flags: u8,
     ) -> Result<Vec<u8>, ChainGangError> {
         // Get private key
-        let private_key_as_bytes: [u8; 32] = self.private_key.to_bytes().into();
+        let private_key_as_bytes: zeroize::Zeroizing<[u8; 32]> =
+            zeroize::Zeroizing::new(self.private_key.to_bytes().into());
         let signature = generate_signature(&private_key_as_bytes, &sighash, sighash_flags)?;
         Ok(signature)
     }

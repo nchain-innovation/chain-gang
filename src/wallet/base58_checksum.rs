@@ -1,4 +1,5 @@
 use crate::util::{sha256d, ChainGangError};
+use zeroize::Zeroizing;
 
 /// Number of trailing bytes that carry the Base58Check checksum
 pub(crate) const CHECKSUM_LEN: usize = 4;
@@ -30,9 +31,19 @@ pub(crate) fn base58_decode_error(e: bs58::decode::Error) -> ChainGangError {
 /// Errors never quote `input`: it can be a WIF private key, and error text
 /// ends up in logs (#286).
 pub fn decode_base58_checksum(input: &str) -> Result<Vec<u8>, ChainGangError> {
-    let decoded: Vec<u8> = bs58::decode(input)
-        .into_vec()
-        .map_err(base58_decode_error)?;
+    decode_base58_checksum_zeroizing(input).map(|v| v.to_vec())
+}
+
+/// [`decode_base58_checksum`] for secret values such as a WIF: the decoded
+/// bytes, and the value returned, are wiped when they are dropped.
+pub(crate) fn decode_base58_checksum_zeroizing(
+    input: &str,
+) -> Result<Zeroizing<Vec<u8>>, ChainGangError> {
+    let decoded: Zeroizing<Vec<u8>> = Zeroizing::new(
+        bs58::decode(input)
+            .into_vec()
+            .map_err(base58_decode_error)?,
+    );
     // A value shorter than the checksum cannot be split into payload and
     // checksum at all, so reject it rather than subtracting past zero.
     let split = decoded.len().checked_sub(CHECKSUM_LEN).ok_or_else(|| {
@@ -48,7 +59,7 @@ pub fn decode_base58_checksum(input: &str) -> Result<Vec<u8>, ChainGangError> {
             "Base58Check checksum does not match the decoded value.".to_string(),
         ))
     } else {
-        Ok(shortened.to_vec())
+        Ok(Zeroizing::new(shortened.to_vec()))
     }
 }
 

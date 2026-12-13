@@ -7,6 +7,7 @@ use pbkdf2::pbkdf2;
 use sha2::{Digest, Sha256, Sha512};
 use std::borrow::Cow;
 use std::str;
+use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -48,8 +49,11 @@ pub fn mnemonic_parse(mnemonic: &str) -> Vec<String> {
 /// [`mnemonic_to_seed_validated`] to check the words and ignore differences
 /// in whitespace.
 pub fn mnemonic_to_seed(mnemonic: &str, passphrase: &str) -> [u8; 64] {
-    let mnemonic = nfkd(mnemonic);
-    let salt = format!("{}{}", BIP39_SALT_PREFIX, nfkd(passphrase));
+    // NFKD copies of secret text, and the salt holding the passphrase, are
+    // wiped when dropped
+    let mnemonic = Zeroizing::new(nfkd(mnemonic).into_owned());
+    let passphrase = Zeroizing::new(nfkd(passphrase).into_owned());
+    let salt = Zeroizing::new(format!("{}{}", BIP39_SALT_PREFIX, *passphrase));
     let mut seed = [0u8; 64];
     pbkdf2::<HmacSha512>(
         mnemonic.as_bytes(),
@@ -71,9 +75,14 @@ pub fn mnemonic_to_seed_validated(
     passphrase: &str,
     word_list: &[String],
 ) -> Result<[u8; 64], ChainGangError> {
-    let words = mnemonic_parse(mnemonic);
-    mnemonic_decode(&words, word_list)?;
-    Ok(mnemonic_to_seed(&words.join(" "), passphrase))
+    // The words, the entropy they decode to and the sentence rebuilt from
+    // them are wiped when dropped
+    let words = Zeroizing::new(mnemonic_parse(mnemonic));
+    mnemonic_decode_zeroizing(&words, word_list)?;
+    Ok(mnemonic_to_seed(
+        &Zeroizing::new(words.join(" ")),
+        passphrase,
+    ))
 }
 
 /// Wordlist language
@@ -158,6 +167,15 @@ pub fn mnemonic_decode(
     mnemonic: &[String],
     word_list: &[String],
 ) -> Result<Vec<u8>, ChainGangError> {
+    mnemonic_decode_zeroizing(mnemonic, word_list).map(|data| data.to_vec())
+}
+
+/// [`mnemonic_decode`], with the entropy, and the bits it is built in, wiped
+/// when they are dropped.
+fn mnemonic_decode_zeroizing(
+    mnemonic: &[String],
+    word_list: &[String],
+) -> Result<Zeroizing<Vec<u8>>, ChainGangError> {
     // Other lengths do not carry whole bytes of entropy, and for one or two
     // words the checksum is zero bits long, so anything would pass.
     if !BIP39_WORD_COUNTS.contains(&mnemonic.len()) {
@@ -173,7 +191,22 @@ pub fn mnemonic_decode(
             word_list.len()
         )));
     }
-    let mut bits = Bits::with_capacity(mnemonic.len() * 11);
+    // Room for every bit up front: growing the vector would leave a copy of
+    // the entropy in the freed block.
+    let mut bits = Bits {
+        data: Vec::with_capacity((mnemonic.len() * 11).div_ceil(8)),
+        len: 0,
+    };
+    let result = mnemonic_decode_into(&mut bits, mnemonic, word_list);
+    bits.data.zeroize();
+    result
+}
+
+fn mnemonic_decode_into(
+    bits: &mut Bits,
+    mnemonic: &[String],
+    word_list: &[String],
+) -> Result<Zeroizing<Vec<u8>>, ChainGangError> {
     for (position, word) in mnemonic.iter().enumerate() {
         // A linear search, not `binary_search`: the BIP-39 lists are in their
         // published order, and the Chinese, Japanese, Spanish and French ones
@@ -191,8 +224,10 @@ pub fn mnemonic_decode(
                 )))
             }
         };
-        let word_bits = Bits::from_slice(&[(value >> 3) as u8, ((value & 7) as u8) << 5], 11);
+        // A word's 11 bits are part of the entropy too
+        let mut word_bits = Bits::from_slice(&[(value >> 3) as u8, ((value & 7) as u8) << 5], 11);
         bits.append(&word_bits);
+        word_bits.data.zeroize();
     }
     let data_len = bits.len * 32 / 33;
     let cs_len = bits.len / 33;
@@ -202,7 +237,7 @@ pub fn mnemonic_decode(
     if cs_bits.extract(0, cs_len) != bits.extract(data_len, cs_len) {
         return Err(ChainGangError::BadArgument("Invalid checksum".to_string()));
     }
-    Ok(bits.data[0..data_len / 8].to_vec())
+    Ok(Zeroizing::new(bits.data[0..data_len / 8].to_vec()))
 }
 
 #[cfg(test)]

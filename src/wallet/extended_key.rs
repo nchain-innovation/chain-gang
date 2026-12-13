@@ -6,10 +6,11 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha512;
 
 use k256::elliptic_curve::{ff::PrimeField, PublicKey};
-use k256::{NonZeroScalar, ProjectivePoint, Scalar, Secp256k1, SecretKey};
+use k256::{FieldBytes, NonZeroScalar, ProjectivePoint, Scalar, Secp256k1, SecretKey};
 use std::fmt;
 use std::io;
 use std::io::{Cursor, Read, Write};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha512 = Hmac<Sha512>;
 /// Maximum private key value (exclusive)
@@ -46,7 +47,14 @@ pub enum ExtendedKeyType {
 pub const EXTENDED_KEY_LEN: usize = 78;
 
 /// A private or public key in an hierarchial deterministic wallet
-#[derive(Clone, Copy)]
+///
+/// The bytes are wiped when the key is dropped. The key is `Clone` but not
+/// `Copy`, so each clone is explicit and is wiped when it is dropped. A move
+/// or a return copies the bytes and leaves the old place as it was, which no
+/// `Drop` can reach. Bytes taken out of it, for example with
+/// [`ExtendedKey::private_key`] or `.0`, are the caller's to wipe. See
+/// "Not wiped" in `docs/BIP-32.md`.
+#[derive(Clone)]
 pub struct ExtendedKey(pub [u8; EXTENDED_KEY_LEN]);
 
 impl ExtendedKey {
@@ -249,7 +257,7 @@ impl ExtendedKey {
     /// Gets the extenced public key for this key
     pub fn extended_public_key(&self) -> Result<ExtendedKey, ChainGangError> {
         match self.key_type()? {
-            ExtendedKeyType::Public => Ok(*self),
+            ExtendedKeyType::Public => Ok(self.clone()),
             ExtendedKeyType::Private => {
                 let secret_key = SecretKey::from_slice(&self.0[46..])?;
                 let public_key = secret_key.public_key();
@@ -296,13 +304,14 @@ impl ExtendedKey {
         let chain_code = &self.0[13..45];
         let mut key = HmacSha512::new_from_slice(chain_code).expect("hmac512 error");
 
-        let hmac = if index >= HARDENED_KEY {
-            let mut v = Vec::<u8>::with_capacity(37);
+        // IL is the child key's tweak, so the HMAC output is secret
+        let hmac: Zeroizing<[u8; 64]> = Zeroizing::new(if index >= HARDENED_KEY {
+            let mut v = Zeroizing::new(Vec::<u8>::with_capacity(37));
             v.push(0);
             v.extend_from_slice(private_key);
             v.write_u32::<BigEndian>(index)?;
             key.update(&v);
-            key.finalize().into_bytes()
+            key.finalize().into_bytes().into()
         } else {
             let mut v = Vec::<u8>::with_capacity(37);
             let secp_public_key = secp_par_secret_key.public_key();
@@ -313,18 +322,14 @@ impl ExtendedKey {
             v.extend_from_slice(&public_key);
             v.write_u32::<BigEndian>(index)?;
             key.update(&v);
-            key.finalize().into_bytes()
-        };
+            key.finalize().into_bytes().into()
+        });
 
-        if hmac.len() != 64 {
-            return Err(ChainGangError::IllegalState(
-                "HMAC invalid length".to_string(),
-            ));
-        }
-
-        let child_private_key: [u8; 32] = child_secret_key(&hmac[..32], &secp_par_secret_key)?
-            .to_bytes()
-            .into();
+        let child_private_key: Zeroizing<[u8; 32]> = Zeroizing::new(
+            child_secret_key(&hmac[..32], &secp_par_secret_key)?
+                .to_bytes()
+                .into(),
+        );
 
         let child_chain_code = &hmac[32..];
         let fingerprint = self.fingerprint()?;
@@ -335,7 +340,7 @@ impl ExtendedKey {
             &fingerprint,
             index,
             child_chain_code,
-            &child_private_key,
+            &*child_private_key,
         )
     }
 
@@ -400,10 +405,10 @@ impl ExtendedKey {
     /// Encodes an extended key into a string
     pub fn encode(&self) -> String {
         let checksum = sha256d(&self.0);
-        let mut v = Vec::with_capacity(82);
+        let mut v = Zeroizing::new(Vec::with_capacity(82));
         v.extend_from_slice(&self.0);
         v.extend_from_slice(&checksum.0[..4]);
-        bs58::encode(&v).into_string()
+        bs58::encode(&*v).into_string()
     }
 
     /// Checks the fields BIP-32 requires of a serialised extended key.
@@ -455,7 +460,7 @@ impl ExtendedKey {
 
     /// Decodes an extended key from a string and checks it with [`ExtendedKey::validate`]
     pub fn decode(s: &str) -> Result<ExtendedKey, ChainGangError> {
-        let v = bs58::decode(s).into_vec().map_err(base58_decode_error)?;
+        let v = Zeroizing::new(bs58::decode(s).into_vec().map_err(base58_decode_error)?);
         // A serialised extended key is exactly the key plus its checksum. Check
         // the length before splitting rather than slicing past the end.
         if v.len() != EXTENDED_KEY_LEN + CHECKSUM_LEN {
@@ -512,18 +517,26 @@ fn first_valid_child(
 /// Any value below the curve order is a valid tweak, zero included; a value of
 /// `n` or more makes the child invalid.
 fn parse_child_tweak(il: &[u8]) -> Result<Scalar, ChainGangError> {
-    let bytes: [u8; 32] = il
-        .try_into()
-        .map_err(|_| ChainGangError::BadArgument("Child tweak must be 32 bytes".to_string()))?;
-    Option::<Scalar>::from(Scalar::from_repr(bytes.into())).ok_or_else(invalid_child_key)
+    if il.len() != 32 {
+        return Err(ChainGangError::BadArgument(
+            "Child tweak must be 32 bytes".to_string(),
+        ));
+    }
+    let mut repr = Zeroizing::new(FieldBytes::default());
+    repr.copy_from_slice(il);
+    Option::<Scalar>::from(Scalar::from_repr(*repr)).ok_or_else(invalid_child_key)
 }
 
 /// BIP-32 private child key: `IL + k_par (mod n)`, invalid when it is zero.
 fn child_secret_key(il: &[u8], parent: &SecretKey) -> Result<SecretKey, ChainGangError> {
-    let child = parse_child_tweak(il)? + *parent.to_nonzero_scalar();
-    Option::<NonZeroScalar>::from(NonZeroScalar::new(child))
-        .map(SecretKey::from)
-        .ok_or_else(invalid_child_key)
+    let mut tweak = parse_child_tweak(il)?;
+    let mut parent_scalar = parent.to_nonzero_scalar();
+    let mut child = tweak + *parent_scalar;
+    let child_key = Option::<NonZeroScalar>::from(NonZeroScalar::new(child)).map(SecretKey::from);
+    tweak.zeroize();
+    parent_scalar.zeroize();
+    child.zeroize();
+    child_key.ok_or_else(invalid_child_key)
 }
 
 /// BIP-32 public child key: `IL*G + K_par`, invalid at the point at infinity.
@@ -534,6 +547,20 @@ fn child_public_key(
     let point = ProjectivePoint::GENERATOR * parse_child_tweak(il)? + parent.to_projective();
     PublicKey::<Secp256k1>::try_from(point).map_err(|_| invalid_child_key())
 }
+
+impl Zeroize for ExtendedKey {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for ExtendedKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ExtendedKey {}
 
 /// Reads the 78 raw bytes as they are; call [`ExtendedKey::validate`] to check them.
 impl Serializable<ExtendedKey> for ExtendedKey {
@@ -577,7 +604,8 @@ impl fmt::Debug for ExtendedKey {
 
 impl PartialEq for ExtendedKey {
     fn eq(&self, other: &ExtendedKey) -> bool {
-        self.0.to_vec() == other.0.to_vec()
+        // Compare in place: copies of the bytes would not be wiped
+        self.0 == other.0
     }
 }
 
@@ -603,7 +631,7 @@ pub fn derive_extended_key(
                 let msg = "Cannot derive private key from public master";
                 return Err(ChainGangError::BadArgument(msg.to_string()));
             }
-            (ExtendedKeyType::Private, *master)
+            (ExtendedKeyType::Private, master.clone())
         }
         "M" => (ExtendedKeyType::Public, master.extended_public_key()?),
         _ => {
@@ -661,7 +689,8 @@ pub fn master_extended_key_from_seed(
     let mut mac = HmacSha512::new_from_slice(BIP32_MASTER_SEED_KEY)
         .map_err(|_| ChainGangError::IllegalState("HMAC-SHA512 init failed".to_string()))?;
     mac.update(seed);
-    let hmac = mac.finalize().into_bytes();
+    // The left half is the master private key
+    let hmac: Zeroizing<[u8; 64]> = Zeroizing::new(mac.finalize().into_bytes().into());
     if !is_private_key_valid(&hmac[..32]) {
         return Err(ChainGangError::BadData(
             "BIP-32 master key invalid for seed".to_string(),
@@ -1059,7 +1088,7 @@ mod tests {
         // Each valid key, master and child, mainnet and testnet, is accepted
         let tprv = master_extended_key_from_seed(Network::BSV_Testnet, &[7u8; 32]).unwrap();
         let tpub = tprv.extended_public_key().unwrap();
-        for k in [xprv, xpub, child_prv, child_pub, tprv, tpub] {
+        for k in [xprv, xpub, child_prv.clone(), child_pub, tprv, tpub] {
             assert_eq!(ExtendedKey::decode(&k.encode()).unwrap(), k);
             k.validate().unwrap();
         }
@@ -1216,6 +1245,42 @@ mod tests {
             child_secret_key(&il, &parent).unwrap().public_key(),
             child_public_key(&il, &parent_pub).unwrap()
         );
+    }
+
+    #[test]
+    fn extended_key_is_wiped_when_dropped() {
+        let xprv = master_private_key("000102030405060708090a0b0c0d0e0f");
+        assert_ne!(xprv.0, [0; EXTENDED_KEY_LEN]);
+        // MaybeUninit never drops what it holds, so the key is dropped once,
+        // below, and its storage stays in place to be read afterwards.
+        let mut slot = std::mem::MaybeUninit::new(xprv);
+        // SAFETY: the slot holds the valid key it was created with, and
+        // nothing else drops it.
+        unsafe { std::ptr::drop_in_place(slot.as_mut_ptr()) };
+        // SAFETY: the pointer is to the key's byte array inside `slot`, which
+        // is still in scope, so it is valid and aligned for a [u8; 78] read.
+        // Those bytes are initialised (drop wrote zeros over them), and any
+        // bytes are a valid [u8; 78]. No reference to the dropped key is made.
+        let bytes = unsafe { std::ptr::read_volatile(&raw const (*slot.as_ptr()).0) };
+        assert_eq!(bytes, [0; EXTENDED_KEY_LEN]);
+    }
+
+    #[test]
+    fn hash_and_hmac_state_is_wiped_on_drop() {
+        // Fails to compile if the sha2 "zeroize" feature is dropped. HmacSha512
+        // holds two SHA-512 cores, which wipe themselves on drop, and a block
+        // buffer, which digest's "zeroize" feature (enabled by sha2's) wipes.
+        fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+        wiped_on_drop::<Sha512>();
+        wiped_on_drop::<<Sha512 as sha2::digest::block_api::CoreProxy>::Core>();
+        wiped_on_drop::<ExtendedKey>();
+    }
+
+    #[test]
+    fn extended_key_zeroize() {
+        let mut k = master_private_key("000102030405060708090a0b0c0d0e0f");
+        k.zeroize();
+        assert_eq!(k.0, [0; EXTENDED_KEY_LEN]);
     }
 
     fn master_private_key(seed: &str) -> ExtendedKey {
