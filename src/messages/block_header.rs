@@ -1,3 +1,4 @@
+use crate::network::Network;
 use crate::util::{sha256d, ChainGangError, Hash256, Serializable};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::cmp::min;
@@ -68,6 +69,34 @@ impl BlockHeader {
         Ok(())
     }
 
+    /// Checks the header's proof of work, as the node's `CheckProofOfWork`
+    ///
+    /// The compact target in `bits` must decode as the node's `SetCompact`
+    /// does to a positive target no easier than the network's
+    /// [`Network::pow_limit`], and the header's own hash must not exceed it.
+    /// This does not check that `bits` is the target the chain requires at
+    /// this height (difficulty adjustment), which needs the previous headers.
+    pub fn check_proof_of_work(&self, network: Network) -> Result<(), ChainGangError> {
+        let target = compact_target(self.bits).ok_or_else(|| {
+            ChainGangError::BadData(format!(
+                "Bad compact target {:#010x} (high-hash)",
+                self.bits
+            ))
+        })?;
+        if target > network.pow_limit() {
+            return Err(ChainGangError::BadData(format!(
+                "Target {:#010x} is easier than the network allows (high-hash)",
+                self.bits
+            )));
+        }
+        if self.hash() > target {
+            return Err(ChainGangError::BadData(
+                "Proof of work failed (high-hash)".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Calculates the target difficulty hash
     fn difficulty_target(&self) -> Result<Hash256, ChainGangError> {
         let exp = (self.bits >> 24) as usize;
@@ -81,6 +110,38 @@ impl BlockHeader {
         difficulty[exp - 3] = (self.bits & 0xff) as u8;
         Ok(Hash256(difficulty))
     }
+}
+
+/// Decodes a compact target as the node's `arith_uint256::SetCompact`
+///
+/// Returns `None` for a target the node's `CheckProofOfWork` rejects as out
+/// of range: negative (sign bit set with a non-zero mantissa), zero, or
+/// overflowing 256 bits.
+fn compact_target(bits: u32) -> Option<Hash256> {
+    let size = (bits >> 24) as usize;
+    let mut word = bits & 0x007f_ffff;
+    if word != 0 && bits & 0x0080_0000 != 0 {
+        return None;
+    }
+    if word != 0 && (size > 34 || (word > 0xff && size > 33) || (word > 0xffff && size > 32)) {
+        return None;
+    }
+    let mut target = [0u8; 32];
+    if size <= 3 {
+        word >>= 8 * (3 - size);
+        target[..3].copy_from_slice(&word.to_le_bytes()[..3]);
+    } else {
+        for (i, byte) in word.to_le_bytes()[..3].iter().enumerate() {
+            // The overflow check above leaves only zero bytes past the end.
+            if let Some(t) = target.get_mut(size - 3 + i) {
+                *t = *byte;
+            }
+        }
+    }
+    if target == [0u8; 32] {
+        return None;
+    }
+    Some(Hash256(target))
 }
 
 impl Serializable<BlockHeader> for BlockHeader {
@@ -116,6 +177,55 @@ impl Serializable<BlockHeader> for BlockHeader {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn compact_target_decodes_as_the_node() {
+        let t = |bits| compact_target(bits).map(|h| h.encode());
+        assert_eq!(
+            t(0x1d00ffff).unwrap(),
+            "00000000ffff0000000000000000000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            t(0x207fffff).unwrap(),
+            "7fffff0000000000000000000000000000000000000000000000000000000000"
+        );
+        // Sizes of 3 or less shift the mantissa right.
+        assert_eq!(t(0x03123456).unwrap(), format!("{:064x}", 0x123456));
+        assert_eq!(t(0x02123456).unwrap(), format!("{:064x}", 0x1234));
+        assert_eq!(t(0x01123456).unwrap(), format!("{:064x}", 0x12));
+        // At size 33 a two-byte mantissa still fits in 256 bits; three bytes
+        // do not.
+        assert!(t(0x2100ffff).is_some());
+        assert!(t(0x2101ffff).is_none());
+        // Negative, zero and overflowing targets are refused.
+        for bits in [
+            0x1d80ffff_u32,
+            0,
+            0x1d000000,
+            0x01003456,
+            0x23000001,
+            0x22000100,
+        ] {
+            assert!(t(bits).is_none(), "{bits:#010x}");
+        }
+    }
+
+    #[test]
+    fn genesis_headers_meet_their_network_limits() {
+        use crate::network::Network::*;
+        for net in [BSV_Mainnet, BSV_Testnet, BSV_STN, BSV_Regtest] {
+            net.genesis_block()
+                .header
+                .check_proof_of_work(net)
+                .unwrap_or_else(|e| panic!("{net:?}: {e}"));
+        }
+        // Regtest's target is far easier than mainnet allows.
+        assert!(BSV_Regtest
+            .genesis_block()
+            .header
+            .check_proof_of_work(BSV_Mainnet)
+            .is_err());
+    }
 
     #[test]
     fn write_read() {
