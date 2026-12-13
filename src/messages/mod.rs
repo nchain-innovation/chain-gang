@@ -108,7 +108,10 @@ pub use self::inv_vect::{
     INV_VECT_TX,
 };
 pub use self::merkle_block::MerkleBlock;
-pub use self::message::{commands, Message, Payload, MAX_PAYLOAD_SIZE, NO_CHECKSUM};
+pub use self::message::{
+    commands, Message, Payload, MAX_GETBLOCKTXN_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE,
+    MAX_TX_PAYLOAD_SIZE, NO_CHECKSUM,
+};
 pub use self::message_header::MessageHeader;
 pub use self::node_addr::NodeAddr;
 pub use self::node_addr_ex::NodeAddrEx;
@@ -119,6 +122,8 @@ pub use self::reject::{
     REJECT_INVALID, REJECT_MALFORMED, REJECT_NONSTANDARD, REJECT_OBSOLETE,
 };
 pub use self::send_cmpct::SendCmpct;
+#[cfg(feature = "interface")]
+pub(crate) use self::tx::money_range;
 pub use self::tx::{Tx, MAX_SATOSHIS};
 pub use self::tx_in::TxIn;
 pub use self::tx_out::TxOut;
@@ -129,7 +134,7 @@ pub use self::version::{
 
 pub use self::authch::Authch;
 pub use self::blocktxn::Blocktxn;
-pub use self::cmpctblock::Cmpctblock;
+pub use self::cmpctblock::{Cmpctblock, PrefilledTransaction};
 pub use self::createstrm::{Createstrm, MAX_SUPPORTED_STREAM_TYPE, MIN_SUPPORTED_STREAM_TYPE};
 pub use self::getblocktxn::Getblocktxn;
 pub use self::protoconf::Protoconf;
