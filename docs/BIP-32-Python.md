@@ -62,7 +62,7 @@ used = hd.scan_external_addresses(account=0, gap_limit=20, is_used=lambda a: a i
 | Function | Purpose |
 |----------|---------|
 | `mnemonic_to_seed(mnemonic, passphrase)` | 64-byte seed (does not validate words) |
-| `derive_extended_key(xprv, path)` | Derive `xprv` along `m/...` path |
+| `derive_extended_key(xprv, path)` | Derive along an `m/...` path (needs an `xprv`, returns an `xprv`) or an `M/...` path (`xprv` or `xpub`, returns an `xpub`); `ValueError` for an invalid key |
 | `bip32_path`, `bip44_path` | Build standard paths |
 | `watch_bip32_path`, `watch_bip44_path` | Paths relative to account `xpub` |
 | `bsv_coin_type()` | Returns `236` |
