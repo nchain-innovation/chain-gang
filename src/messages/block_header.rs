@@ -43,29 +43,41 @@ impl BlockHeader {
         sha256d(&v)
     }
 
-    /// Checks that the block header is valid
+    /// Checks the header as the node's `CheckBlockHeader` and the timestamp
+    /// part of `ContextualCheckBlockHeader`
+    ///
+    /// In the node's order:
+    /// - The proof of work: [`BlockHeader::check_proof_of_work`] for
+    ///   `network`, on the header's own hash (`high-hash`).
+    /// - The timestamp must be later than the median time past: the median
+    ///   timestamp of the last 11 of `prev_headers` (fewer if fewer are
+    ///   given), which should be in chain order and end with this header's
+    ///   parent (`time-too-old`). With no `prev_headers` there is no median
+    ///   and the timestamp is not checked, which is right only for a genesis
+    ///   header.
+    ///
+    /// Not checked, because they need more than these arguments: that `bits`
+    /// is the target the chain requires (`bad-diffbits`, which needs the
+    /// difficulty adjustment rules), that the timestamp is no more than two
+    /// hours ahead of network time (`time-too-new`), that the version is at
+    /// least 2, 3 or 4 from the BIP34, BIP66 and BIP65 heights
+    /// (`bad-version`, which needs the height), that the header is not on a
+    /// fork older than the last checkpoint, and that `prev_hash` links to
+    /// `prev_headers`.
     pub fn validate(
         &self,
-        hash: &Hash256,
+        network: Network,
         prev_headers: &[BlockHeader],
     ) -> Result<(), ChainGangError> {
-        // Timestamp > median timestamp of last 11 blocks
-        if !prev_headers.is_empty() {
-            let h = &prev_headers[prev_headers.len() - min(prev_headers.len(), 11)..];
-            let mut timestamps: Vec<u32> = h.iter().map(|x| x.timestamp).collect();
-            timestamps.sort();
-            if self.timestamp < timestamps[timestamps.len() / 2] {
-                let msg = format!("Timestamp is too old: {}", self.timestamp);
-                return Err(ChainGangError::BadData(msg));
+        self.check_proof_of_work(network)?;
+        if let Some(median) = median_time_past(prev_headers) {
+            if self.timestamp <= median {
+                return Err(ChainGangError::BadData(format!(
+                    "Timestamp {} is not after the median time past {median} (time-too-old)",
+                    self.timestamp
+                )));
             }
         }
-
-        // POW
-        let target = self.difficulty_target()?;
-        if hash > &target {
-            return Err(ChainGangError::BadData("Invalid POW".to_string()));
-        }
-
         Ok(())
     }
 
@@ -96,20 +108,15 @@ impl BlockHeader {
         }
         Ok(())
     }
+}
 
-    /// Calculates the target difficulty hash
-    fn difficulty_target(&self) -> Result<Hash256, ChainGangError> {
-        let exp = (self.bits >> 24) as usize;
-        if !(3..=32).contains(&exp) {
-            let msg = format!("Difficulty exponent out of range: {:?}", self.bits);
-            return Err(ChainGangError::BadArgument(msg));
-        }
-        let mut difficulty = [0_u8; 32];
-        difficulty[exp - 1] = ((self.bits >> 16) & 0xff) as u8;
-        difficulty[exp - 2] = ((self.bits >> 8) & 0xff) as u8;
-        difficulty[exp - 3] = (self.bits & 0xff) as u8;
-        Ok(Hash256(difficulty))
-    }
+/// The median timestamp of the last 11 headers, as the node's
+/// `GetMedianTimePast`, or `None` for no headers
+fn median_time_past(prev_headers: &[BlockHeader]) -> Option<u32> {
+    let last = &prev_headers[prev_headers.len() - min(prev_headers.len(), 11)..];
+    let mut timestamps: Vec<u32> = last.iter().map(|h| h.timestamp).collect();
+    timestamps.sort_unstable();
+    timestamps.get(timestamps.len() / 2).copied()
 }
 
 /// Decodes a compact target as the node's `arith_uint256::SetCompact`
@@ -197,6 +204,9 @@ mod tests {
         // do not.
         assert!(t(0x2100ffff).is_some());
         assert!(t(0x2101ffff).is_none());
+        // At size 34 only a one-byte mantissa fits.
+        assert!(t(0x220000ff).is_some());
+        assert!(t(0x220001ff).is_none());
         // Negative, zero and overflowing targets are refused.
         for bits in [
             0x1d80ffff_u32,
@@ -295,18 +305,18 @@ mod tests {
             bits: 0x1a44b9f2,
             nonce: 0x9546a142,
         };
-        assert!(valid.validate(&valid.hash(), &headers).is_ok());
+        assert!(valid.validate(Network::BSV_Mainnet, &headers).is_ok());
 
         // Bad timestamp
         let h = valid.clone();
         for header in headers.iter_mut() {
             header.timestamp = valid.timestamp + 1;
         }
-        assert!(h.validate(&h.hash(), &headers).is_err());
+        assert!(h.validate(Network::BSV_Mainnet, &headers).is_err());
 
         // Bad POW
         let mut h = valid.clone();
         h.nonce = 0;
-        assert!(h.validate(&h.hash(), &headers).is_err());
+        assert!(h.validate(Network::BSV_Mainnet, &[]).is_err());
     }
 }
