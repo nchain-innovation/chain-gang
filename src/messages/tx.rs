@@ -20,6 +20,41 @@ use std::io::{Read, Write};
 /// Maximum number of satoshis possible
 pub const MAX_SATOSHIS: i64 = 21_000_000 * 100_000_000;
 
+/// The node's `MoneyRange`: 0 to `MAX_SATOSHIS` inclusive.
+pub(crate) fn money_range(satoshis: i64) -> bool {
+    (0..=MAX_SATOSHIS).contains(&satoshis)
+}
+
+/// Sums output values as the node's `CheckTransactionCommon` does: each value
+/// must be in range, and so must the running total after every addition.
+/// Because both are at most `MAX_SATOSHIS` before an addition, the sum cannot
+/// overflow `i64`; the addition is checked anyway, so that reordering or
+/// dropping a check gives an error rather than a wrap or a panic.
+pub(crate) fn total_output_value(outputs: &[TxOut]) -> Result<i64, ChainGangError> {
+    let mut total = 0i64;
+    for tx_out in outputs {
+        if tx_out.satoshis < 0 {
+            return Err(ChainGangError::BadData(
+                "tx_out satoshis negative (bad-txns-vout-negative)".to_string(),
+            ));
+        }
+        if tx_out.satoshis > MAX_SATOSHIS {
+            return Err(ChainGangError::BadData(
+                "tx_out satoshis exceed max satoshis (bad-txns-vout-toolarge)".to_string(),
+            ));
+        }
+        total = match total.checked_add(tx_out.satoshis) {
+            Some(sum) if money_range(sum) => sum,
+            _ => {
+                return Err(ChainGangError::BadData(
+                    "Total out exceeds max satoshis (bad-txns-txouttotal-toolarge)".to_string(),
+                ))
+            }
+        };
+    }
+    Ok(total)
+}
+
 /// Bitcoin transaction
 #[derive(Default, PartialEq, Eq, Hash, Clone)]
 pub struct Tx {
@@ -257,20 +292,7 @@ impl Tx {
         }
 
         // Each output value, as well as the total, must be in legal money range
-        let mut total_out = 0;
-        for tx_out in self.outputs.iter() {
-            if tx_out.satoshis < 0 {
-                return Err(ChainGangError::BadData(
-                    "tx_out satoshis negative".to_string(),
-                ));
-            }
-            total_out += tx_out.satoshis;
-        }
-        if total_out > MAX_SATOSHIS {
-            return Err(ChainGangError::BadData(
-                "Total out exceeds max satoshis".to_string(),
-            ));
-        }
+        let total_out = total_output_value(&self.outputs)?;
 
         // No input may spend the null (coinbase) outpoint, and each outpoint
         // may be spent once. Otherwise a repeated outpoint's value is counted
@@ -295,25 +317,37 @@ impl Tx {
             }
         }
 
-        // Check that all inputs are in the utxo set and are in legal money range
-        let mut total_in = 0;
+        // As in the node's `CheckTxInputs`: first every input must be in the
+        // utxo set (`HaveInputs`), and only then are values checked, so a
+        // missing input is reported ahead of an out-of-range one.
+        let mut spent = Vec::with_capacity(self.inputs.len());
         for tx_in in self.inputs.iter() {
-            let utxo = utxos.get(&tx_in.prev_output);
-            if let Some(tx_out) = utxo {
-                if tx_out.satoshis < 0 {
-                    return Err(ChainGangError::BadData(
-                        "tx_out satoshis negative".to_string(),
-                    ));
-                }
-                total_in += tx_out.satoshis;
-            } else {
+            let Some(tx_out) = utxos.get(&tx_in.prev_output) else {
                 return Err(ChainGangError::BadData("utxo not found".to_string()));
-            }
+            };
+            spent.push(tx_out);
         }
-        if total_in > MAX_SATOSHIS {
-            return Err(ChainGangError::BadData(
-                "Total in exceeds max satoshis".to_string(),
-            ));
+
+        // Each input value and the running total must be in legal money range.
+        // As both are at most `MAX_SATOSHIS` before an addition, the sum
+        // cannot overflow `i64`; the addition is checked anyway, so that a
+        // reordered or dropped check gives an error, not a wrap or a panic.
+        let mut total_in = 0i64;
+        for tx_out in spent {
+            if !money_range(tx_out.satoshis) {
+                return Err(ChainGangError::BadData(
+                    "Input value out of range (bad-txns-inputvalues-outofrange)".to_string(),
+                ));
+            }
+            total_in = match total_in.checked_add(tx_out.satoshis) {
+                Some(sum) if money_range(sum) => sum,
+                _ => {
+                    return Err(ChainGangError::BadData(
+                        "Total in exceeds max satoshis (bad-txns-inputvalues-outofrange)"
+                            .to_string(),
+                    ))
+                }
+            };
         }
 
         // Check inputs spent > outputs received
