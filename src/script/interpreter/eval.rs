@@ -421,8 +421,9 @@ pub(crate) fn core_eval_with_memory_baseline<T: Checker>(
                 check_stack_size(2, &stack)?;
                 let n = pop_size_operand(&mut stack, max_num_len, policy, "OP_SPLIT")?;
                 let x = stack.pop().unwrap();
-                // The node also rejects a position past i32::MAX, which no
-                // element reaches in practice.
+                // The node also rejects a position past i32::MAX
+                // (interpreter.cpp OP_SPLIT). Only an element over 2 GiB can
+                // reach it, so no test covers this clause.
                 if n > x.len() || n > i32::MAX as usize {
                     let msg = "OP_SPLIT failed, n out of range".to_string();
                     return Err(ChainGangError::ScriptError(msg));

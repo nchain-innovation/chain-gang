@@ -1965,13 +1965,35 @@ fn post_genesis_index_operands_take_the_script_number_limit() {
         assert_policy_rejects_padding(script);
         fail_pregenesis(script);
     }
-    // An index past the stack fails, however large, without a panic.
+    // An index past the stack fails, however large, without a panic. 2^64 - 1
+    // is usize::MAX on a 64-bit target, and 2^64 and 2^72 saturate to it, so
+    // `n + 1` must not overflow.
+    let two_pow_64_less_1 = [
+        OP_PUSH + 9,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0,
+    ];
+    let two_pow_64 = [OP_PUSH + 9, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     for op in [OP_PICK, OP_ROLL] {
-        let mut script = vec![OP_1, OP_2];
-        script.extend(two_pow_32);
-        script.push(op);
-        let err = eval_consensus(&script).unwrap_err();
-        assert!(err.to_string().contains("Stack too small"), "{err}");
+        for index in [
+            &two_pow_32[..],
+            &two_pow_64_less_1,
+            &two_pow_64,
+            &two_pow_72,
+        ] {
+            let mut script = vec![OP_1, OP_2];
+            script.extend(index);
+            script.push(op);
+            let err = eval_consensus(&script).unwrap_err();
+            assert!(err.to_string().contains("Stack too small"), "{err}");
+        }
         // -2^32.
         let script = [OP_1, OP_2, OP_PUSH + 5, 0, 0, 0, 0, 0x81, op];
         let err = eval_consensus(&script).unwrap_err();
