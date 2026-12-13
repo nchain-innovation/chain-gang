@@ -2149,7 +2149,6 @@ fn stack_memory_policy_default_stops_a_2gb_num2bin() {
     script.extend(push_data(&encode_num(fits as i64).unwrap()));
     script.push(OP_NUM2BIN);
     assert!(eval(&script, &mut c, NO_FLAGS).is_ok());
-    script[0] = OP_1;
     let over = encode_num(fits as i64 + 1).unwrap();
     let mut script = vec![OP_1];
     script.extend(push_data(&over));
@@ -2194,6 +2193,13 @@ fn stack_memory_limit_follows_the_mode() {
     let mut c = MemoryLimitChecker::policy(100);
     c.version = 2;
     assert!(is_memory_error(run_with_limit(&over, &mut c, NO_FLAGS)));
+    // The policy limit is capped at the consensus limit
+    let mut c = MemoryLimitChecker::policy(u64::MAX);
+    c.consensus = 100;
+    assert!(is_memory_error(run_with_limit(&over, &mut c, NO_FLAGS)));
+    c.policy = 1000;
+    assert!(is_memory_error(run_with_limit(&over, &mut c, NO_FLAGS)));
+    assert!(run_with_limit(&push_data(&[1; 68]), &mut c, NO_FLAGS).is_ok());
     // Without a configured limit, the default trait method is the node's
     let c = crate::script::TransactionlessChecker {};
     assert_eq!(c.max_stack_memory_usage(false), 100_000_000);

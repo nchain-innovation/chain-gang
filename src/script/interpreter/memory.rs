@@ -6,8 +6,10 @@
 //! would take that total over the limit.
 //!
 //! It checks inside each opcode, as it pushes. Every opcode there grows the
-//! total only after it has popped what it consumes, so within one opcode the
-//! total never exceeds the larger of its values before and after the opcode.
+//! total only after it has popped what it consumes. The VERIFY opcodes then
+//! push a one-byte result and pop it again, but only after popping at least
+//! two items. So within one opcode the total never exceeds the larger of its
+//! values before and after the opcode.
 //! Checking once after each opcode therefore fails exactly the scripts the
 //! node fails. The exception is the allocation itself: `OP_NUM2BIN` can ask
 //! for far more than the stacks hold, so it checks its result's size before

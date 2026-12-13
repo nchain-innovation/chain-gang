@@ -29,6 +29,10 @@ use super::{
     MAX_STACK_ELEMENTS_PREGENESIS, PREGENESIS_RULES, STACK_CAPACITY,
 };
 
+/// Longest `OP_ROLL` operand read for its depth. Any depth a stack can have
+/// fits in 9 bytes; a longer operand is a padded one or fails the opcode.
+const MAX_ROLL_OPERAND_LEN: usize = 9;
+
 // The interpreter entry point genuinely needs all of these: script, checker,
 // consensus flags, resume/break offsets, both stacks, and the two-phase context.
 // Grouping them into a struct would change a public signature for no gain here.
@@ -179,12 +183,14 @@ pub(crate) fn core_eval_with_memory_baseline<T: Checker>(
             continue;
         }
         let memory_mark = memory.as_ref().map(|memory| {
-            // OP_ROLL changes the stack as deep as its operand reaches. If the
-            // operand cannot be read, the opcode fails, or the whole stack is
-            // counted again.
+            // OP_ROLL changes the stack as deep as its operand reaches. A
+            // longer operand is taken to reach the bottom, so the whole stack
+            // is counted again: reading it would copy it, and it can be as
+            // large as the stacks. Only a padded one is a valid depth.
             let roll_depth = (opcode == OP_ROLL).then(|| {
                 stack
                     .last()
+                    .filter(|top| top.len() <= MAX_ROLL_OPERAND_LEN)
                     .and_then(|top| decode_bigint(&mut top.clone()).to_usize())
                     .unwrap_or(usize::MAX)
             });

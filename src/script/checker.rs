@@ -133,7 +133,8 @@ pub trait Checker {
     ///
     /// The default is the node's: [`DEFAULT_STACK_MEMORY_USAGE_POLICY`]
     /// (100 MB) in policy mode, and no limit in consensus mode. Before Genesis
-    /// there is no limit, whatever this returns.
+    /// there is no limit, whatever this returns. A policy limit above the
+    /// consensus limit is capped there.
     ///
     /// [`STACK_ELEMENT_OVERHEAD`]: crate::script::STACK_ELEMENT_OVERHEAD
     /// [`CONSENSUS_ONLY`]: crate::script::CONSENSUS_ONLY
@@ -512,7 +513,12 @@ impl Checker for ContextualTransactionChecker<'_> {
         } else {
             self.stack_memory_policy_limit
         };
-        configured.unwrap_or_else(|| self.inner.max_stack_memory_usage(consensus))
+        match configured {
+            // As the node's `-maxstackmemoryusage*` settings: 0 is no limit
+            Some(0) => u64::MAX,
+            Some(limit) => limit,
+            None => self.inner.max_stack_memory_usage(consensus),
+        }
     }
     fn tx_version(&self) -> Result<i32, ChainGangError> {
         Ok(self.inner.tx.version as i32)

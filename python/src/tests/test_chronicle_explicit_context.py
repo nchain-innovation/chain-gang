@@ -86,13 +86,20 @@ class ChronicleContextTests(unittest.TestCase):
         spend.validate_with_chronicle_context(*args, stack_memory_policy_limit=1032)
         with self.assertRaisesRegex(ValueError, 'Stack memory usage'):
             spend.validate_with_chronicle_context(*args, stack_memory_policy_limit=1031)
-        # Each limit applies only in its own mode
-        spend.validate_with_chronicle_context(*args, stack_memory_consensus_limit=1031)
+        # The policy limit applies only in policy mode
         spend.validate_with_chronicle_context(
             *args, consensus_only=True, stack_memory_policy_limit=1031)
         with self.assertRaisesRegex(ValueError, 'Stack memory usage'):
             spend.validate_with_chronicle_context(
                 *args, consensus_only=True, stack_memory_consensus_limit=1031)
+        # 0 means no limit, as in the node
+        spend.validate_with_chronicle_context(
+            *args, stack_memory_policy_limit=0, stack_memory_consensus_limit=0)
+        spend.validate_with_chronicle_context(
+            *args, consensus_only=True, stack_memory_consensus_limit=0)
+        # The policy limit is capped at the consensus limit
+        with self.assertRaisesRegex(ValueError, 'Stack memory usage'):
+            spend.validate_with_chronicle_context(*args, stack_memory_consensus_limit=1031)
 
     def test_released_defaults_and_signed_version(self):
         for network, height in [('mainnet', 943816), ('testnet', 1713168),

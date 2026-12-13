@@ -108,9 +108,7 @@ fn limits_are_set_through_the_context() {
         Some(1031),
         None
     )));
-    // The consensus limit applies only in consensus mode, and the policy
-    // limit only in policy mode
-    assert!(validate_with(1000, false, None, Some(10)).is_ok());
+    // The policy limit applies only in policy mode
     assert!(validate_with(1000, true, Some(10), None).is_ok());
     assert!(validate_with(1000, true, None, Some(1032)).is_ok());
     assert!(is_memory_error(&validate_with(
@@ -124,6 +122,43 @@ fn limits_are_set_through_the_context() {
     let big = 100_000_000;
     assert!(is_memory_error(&validate_with(big, false, None, None)));
     assert!(validate_with(big, false, Some(200_000_000), None).is_ok());
+}
+
+#[test]
+fn policy_limit_is_capped_at_consensus() {
+    // The node refuses a policy limit above the consensus limit, so policy
+    // mode never accepts what consensus mode rejects
+    assert!(is_memory_error(&validate_with(
+        1000,
+        false,
+        None,
+        Some(1031)
+    )));
+    assert!(is_memory_error(&validate_with(
+        1000,
+        false,
+        Some(5000),
+        Some(1031)
+    )));
+    assert!(validate_with(1000, false, Some(5000), Some(1032)).is_ok());
+    assert!(validate_with(1000, false, None, Some(1032)).is_ok());
+}
+
+#[test]
+fn zero_is_no_limit() {
+    // As the node's -maxstackmemoryusage* settings
+    let big = 100_000_000;
+    assert!(validate_with(big, false, Some(0), None).is_ok());
+    assert!(validate_with(big, false, Some(0), Some(0)).is_ok());
+    assert!(validate_with(1000, true, None, Some(0)).is_ok());
+    // A consensus limit of 0 does not cap the policy limit at 0
+    assert!(validate_with(1000, false, Some(1032), Some(0)).is_ok());
+    assert!(is_memory_error(&validate_with(
+        1000,
+        false,
+        Some(1031),
+        Some(0)
+    )));
 }
 
 #[test]

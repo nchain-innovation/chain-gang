@@ -137,6 +137,29 @@ pub(crate) fn tx_enforces_malleability_rules<T: Checker>(checker: &T) -> bool {
     }
 }
 
+/// The limit on stack memory for an evaluation, or `None` for no limit.
+///
+/// As the node's `GetMaxStackMemoryUsage`: none before Genesis, the policy
+/// limit unless [`CONSENSUS_ONLY`] is given, and the consensus limit with it.
+/// Unlike the script policy rules, it applies whatever the transaction's
+/// version: the node's mempool limits every script.
+///
+/// The policy limit is capped at the consensus limit. The node refuses to
+/// start with a policy limit above it, so its policy mode never accepts a
+/// script its consensus mode rejects, and neither does this.
+pub(crate) fn stack_memory_limit<T: Checker>(checker: &T, flags: u32) -> Option<u64> {
+    if flags & PREGENESIS_RULES != 0 {
+        return None;
+    }
+    let consensus = checker.max_stack_memory_usage(true);
+    let limit = if flags & CONSENSUS_ONLY != 0 {
+        consensus
+    } else {
+        checker.max_stack_memory_usage(false).min(consensus)
+    };
+    (limit != u64::MAX).then_some(limit)
+}
+
 /// Whether the node's policy rules apply: `MINIMALDATA`, `NULLDUMMY` and
 /// `CLEANSTACK`.
 ///
@@ -146,20 +169,6 @@ pub(crate) fn tx_enforces_malleability_rules<T: Checker>(checker: &T) -> bool {
 /// unless [`CONSENSUS_ONLY`] is given, and only to non-malleable transactions.
 /// NULLFAIL is not among them: it is mandatory, and stays on
 /// [`tx_enforces_malleability_rules`] alone.
-/// The limit on stack memory for an evaluation, or `None` for no limit.
-///
-/// As the node's `GetMaxStackMemoryUsage`: none before Genesis, the policy
-/// limit unless [`CONSENSUS_ONLY`] is given, and the consensus limit with it.
-/// Unlike the script policy rules, it applies whatever the transaction's
-/// version: the node's mempool limits every script.
-pub(crate) fn stack_memory_limit<T: Checker>(checker: &T, flags: u32) -> Option<u64> {
-    if flags & PREGENESIS_RULES != 0 {
-        return None;
-    }
-    let limit = checker.max_stack_memory_usage(flags & CONSENSUS_ONLY != 0);
-    (limit != u64::MAX).then_some(limit)
-}
-
 pub(crate) fn enforces_policy_rules<T: Checker>(checker: &T, flags: u32) -> bool {
     flags & CONSENSUS_ONLY == 0 && tx_enforces_malleability_rules(checker)
 }

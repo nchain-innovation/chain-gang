@@ -388,7 +388,8 @@ impl PyTx {
     /// ``stack_memory_policy_limit`` and ``stack_memory_consensus_limit`` set the
     /// limit on the memory a script's stacks use, in bytes, as the node counts
     /// it. ``None`` keeps the node's defaults: 100 MB in policy mode, no limit
-    /// with ``consensus_only``.
+    /// with ``consensus_only``. 0 means no limit, as in the node, and the
+    /// policy limit is capped at the consensus limit.
     #[pyo3(signature = (utxos, block_height, activation_height, utxo_heights, consensus_only=false, script_num_policy_limit=None, pregenesis_outpoints=None, discourage_upgradable_nops=None, stack_memory_policy_limit=None, stack_memory_consensus_limit=None))]
     #[allow(clippy::too_many_arguments)]
     fn validate_with_chronicle_context(
