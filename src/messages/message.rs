@@ -616,21 +616,38 @@ fn write_with_payload<T: Serializable<T>>(
     payload: &dyn Payload<T>,
     magic: [u8; 4],
 ) -> io::Result<()> {
-    // The header's payload size is a u32: refuse rather than truncate it.
-    // Check the declared size before serialising, so an oversized payload is
-    // refused without first being built in memory.
+    // Refuse a payload the receiver would refuse: the node bans a peer whose
+    // header declares more than the command's limit (`CNetMessage::Read`),
+    // and every limit fits the header's u32 size field, so nothing is
+    // truncated. Check the declared size before serialising, so an oversized
+    // payload is refused without first being built in memory. Nothing is
+    // written to `writer` when the payload is refused.
+    let max = MessageHeader {
+        magic,
+        command,
+        payload_size: 0,
+        checksum: NO_CHECKSUM,
+    }
+    .max_payload_size(MAX_PAYLOAD_SIZE);
     let too_big = |size: usize| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("payload of {size} bytes does not fit in a message header"),
+            format!(
+                "payload of {size} bytes is over the {max}-byte limit for {}",
+                String::from_utf8_lossy(&command).trim_end_matches('\0')
+            ),
         )
     };
-    u32::try_from(payload.size()).map_err(|_| too_big(payload.size()))?;
+    let checked = |size: usize| match u32::try_from(size) {
+        Ok(size) if size <= max => Ok(size),
+        _ => Err(too_big(size)),
+    };
+    checked(payload.size())?;
     let mut bytes = Vec::with_capacity(payload.size());
     payload.write(&mut bytes)?;
     // The header describes the bytes actually sent, so it agrees with the
     // checksum even if size() is wrong.
-    let payload_size = u32::try_from(bytes.len()).map_err(|_| too_big(bytes.len()))?;
+    let payload_size = checked(bytes.len())?;
     let hash = Sha256::digest(&bytes);
     let hash = Sha256::digest(hash);
     let h = hash;
@@ -1078,6 +1095,54 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             assert!(v.is_empty(), "no header may be written");
         }
+    }
+
+    #[test]
+    fn write_refuses_a_payload_over_its_commands_limit() {
+        for (command, max) in [
+            (commands::TX, MAX_TX_PAYLOAD_SIZE),
+            (commands::GETBLOCKTXN, MAX_GETBLOCKTXN_PAYLOAD_SIZE),
+            (commands::PING, MAX_PAYLOAD_SIZE),
+            (commands::INV, MAX_PAYLOAD_SIZE),
+        ] {
+            let mut v = Vec::new();
+            let size = max as usize + 1;
+            let err = write_with_payload(&mut v, command, &Oversized(size), [0; 4]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains(&format!("{max}-byte limit")),
+                "{err}"
+            );
+            assert!(v.is_empty(), "no header may be written");
+        }
+    }
+
+    #[test]
+    fn write_sends_a_payload_at_its_commands_limit() {
+        let p = Counted {
+            bytes: vec![0; MAX_PAYLOAD_SIZE as usize],
+            claimed: MAX_PAYLOAD_SIZE as usize,
+            writes: std::cell::Cell::new(0),
+        };
+        let mut v = Vec::new();
+        write_with_payload(&mut v, commands::PING, &p, [0; 4]).unwrap();
+        let h = MessageHeader::read(&mut Cursor::new(&v)).unwrap();
+        assert_eq!(h.payload_size, MAX_PAYLOAD_SIZE);
+    }
+
+    #[test]
+    fn write_refuses_serialised_bytes_over_the_limit_whatever_size_claims() {
+        // size() understates the payload: the check on the bytes produced
+        // must still refuse it, before anything is written.
+        let p = Counted {
+            bytes: vec![0; MAX_PAYLOAD_SIZE as usize + 1],
+            claimed: 5,
+            writes: std::cell::Cell::new(0),
+        };
+        let mut v = Vec::new();
+        let err = write_with_payload(&mut v, commands::PING, &p, [0; 4]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(v.is_empty(), "no header may be written");
     }
 
     /// A payload that records how often it is serialised, and whose size()
