@@ -34,7 +34,9 @@ pub struct Reject {
     pub reason: String,
     /// Optional extra data that may be present for some rejections
     ///
-    /// Currently this is only a 32-byte hash of the block or transaction if applicable.
+    /// Currently this is only a 32-byte hash of the block or transaction if
+    /// applicable. It is empty for a `tx` or `block` reject the node sends
+    /// for a message it could not parse.
     pub data: Vec<u8>,
 }
 
@@ -53,11 +55,9 @@ impl Reject {
 }
 
 impl Serializable<Reject> for Reject {
-    // I have allowed this clippy warning otherwise clippy complains about the
-    // if message == *"block" ...
-    // because the previous line sets data to zero bytes in length
-    // so clippy thinks that we are reading into a zero byte buffer.
-    #[allow(clippy::read_zero_byte_vec)]
+    /// Reads a reject. For a `tx` or `block` reject, the 32-byte hash that
+    /// follows the reason is optional: the node leaves it out when it rejects
+    /// a message it cannot parse (#282). A hash cut short is an error.
     fn read(reader: &mut dyn Read) -> Result<Reject, ChainGangError> {
         let message_size = var_int::read(reader)?;
         let message_bytes = read_exact_vec(reader, message_size, "reject message")?;
@@ -68,8 +68,13 @@ impl Serializable<Reject> for Reject {
         let reason = String::from_utf8(reason_bytes)?;
         let mut data = vec![];
         if message == *"block" || message == *"tx" {
-            data = vec![0_u8; 32];
-            reader.read_exact(&mut data)?;
+            reader.take(32).read_to_end(&mut data)?;
+            if !data.is_empty() && data.len() != 32 {
+                return Err(ChainGangError::BadData(format!(
+                    "Reject hash of {} bytes, not 32",
+                    data.len()
+                )));
+            }
         }
         Ok(Reject {
             message,
@@ -124,6 +129,7 @@ impl fmt::Debug for Reject {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::messages::Message;
     use hex;
     use std::io::Cursor;
 
@@ -175,5 +181,72 @@ mod tests {
         p.write(&mut v).unwrap();
         assert!(v.len() == p.size());
         assert!(Reject::read(&mut Cursor::new(&v)).unwrap() == p);
+    }
+
+    /// The reject the node sends for a message it cannot parse:
+    /// `REJECT(strCommand, REJECT_MALFORMED, "error parsing message")`, with no
+    /// hash even when the command is `tx` or `block` (`net_processing.cpp`,
+    /// v1.2.3). chain-gang always read a hash for those, so it failed at the
+    /// end of the payload and the peer loop disconnected (#282).
+    #[test]
+    fn tx_or_block_reject_without_a_hash() {
+        for message in ["tx", "block"] {
+            let reject = Reject {
+                message: message.to_string(),
+                code: REJECT_MALFORMED,
+                reason: "error parsing message".to_string(),
+                data: vec![],
+            };
+            let mut bytes = Vec::new();
+            reject.write(&mut bytes).unwrap();
+            let mut expected = vec![message.len() as u8];
+            expected.extend(message.as_bytes());
+            expected.push(REJECT_MALFORMED);
+            expected.push(21);
+            expected.extend(b"error parsing message");
+            assert_eq!(bytes, expected);
+            assert_eq!(Reject::read(&mut Cursor::new(&bytes)).unwrap(), reject);
+
+            // The same through the message reader the peer loop uses.
+            let magic = [0xe3, 0xe1, 0xf3, 0xe8];
+            let mut framed = Vec::new();
+            Message::Reject(reject.clone())
+                .write(&mut framed, magic)
+                .unwrap();
+            match Message::read(&mut Cursor::new(&framed), magic).unwrap() {
+                Message::Reject(read) => assert_eq!(read, reject),
+                other => panic!("{message}: read {other:?}"),
+            }
+        }
+    }
+
+    /// Bytes after the hash are ignored, as they were before and as the node
+    /// ignores them.
+    #[test]
+    fn bytes_after_the_hash_are_ignored() {
+        let reject = Reject {
+            message: "tx".to_string(),
+            code: REJECT_INVALID,
+            reason: "bad".to_string(),
+            data: vec![7; 32],
+        };
+        let mut bytes = Vec::new();
+        reject.write(&mut bytes).unwrap();
+        bytes.push(0xff);
+        assert_eq!(Reject::read(&mut Cursor::new(&bytes)).unwrap(), reject);
+    }
+
+    /// A hash cut short is still an error: the node never sends one.
+    #[test]
+    fn tx_reject_with_a_partial_hash_is_an_error() {
+        let reject = Reject {
+            message: "tx".to_string(),
+            code: REJECT_INVALID,
+            reason: "bad".to_string(),
+            data: vec![7; 31],
+        };
+        let mut bytes = Vec::new();
+        reject.write(&mut bytes).unwrap();
+        assert!(Reject::read(&mut Cursor::new(&bytes)).is_err());
     }
 }

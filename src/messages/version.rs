@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+use crate::messages::createstrm::{
+    association_id_size, read_association_id, validate_association_id, write_association_id,
+};
 use crate::messages::message::Payload;
 use crate::messages::node_addr::NodeAddr;
 use crate::util::{read_exact_vec, var_int, ChainGangError, Serializable};
@@ -49,6 +52,9 @@ pub struct Version {
     /// Whether the client wants to receive broadcast transactions before a filter is set
     pub relay: bool,
     /// ID to use to identify this new association
+    ///
+    /// Empty for none; written only when not empty. Its length is written as
+    /// a CompactSize, as the node reads it.
     pub association_id: Vec<u8>,
 }
 
@@ -60,6 +66,12 @@ impl Version {
             return Err(ChainGangError::BadData(msg));
         }
         // Remove timestamp validation
+        // An ID of 0 or 1 bytes is the node's null ID: the peer supports
+        // streams but has them off. Anything longer must be a UUID ID, as
+        // with the node's default of multistreams on.
+        if self.association_id.len() > 1 {
+            validate_association_id(&self.association_id)?;
+        }
         Ok(())
     }
 }
@@ -80,12 +92,10 @@ impl Serializable<Version> for Version {
         ret.user_agent = String::from_utf8(user_agent_bytes)?;
         ret.start_height = reader.read_i32::<LittleEndian>()?;
         ret.relay = reader.read_u8()? == 0x01;
-        // Check to see if there is an association_id to read
-        if let Ok(ass_len) = reader.read_u8() {
-            if ass_len > 0 {
-                ret.association_id = vec![0; ass_len.into()];
-                reader.read_exact(&mut ret.association_id)?;
-            }
+        // The association ID is optional: the node reads it only when bytes
+        // remain. Its length is a CompactSize.
+        if let Ok(first) = reader.read_u8() {
+            ret.association_id = read_association_id(&mut [first].chain(reader))?;
         }
         Ok(ret)
     }
@@ -103,8 +113,7 @@ impl Serializable<Version> for Version {
         writer.write_u8(u8::from(self.relay))?;
         // Check to see if there is an association_id to write
         if !self.association_id.is_empty() {
-            writer.write_u8(self.association_id.len().try_into().unwrap())?;
-            writer.write_all(&self.association_id)?;
+            write_association_id(&self.association_id, writer)?;
         }
         Ok(())
     }
@@ -118,7 +127,7 @@ impl Payload<Version> for Version {
             + self.user_agent.len()
             // Check to see if there is an association_id to write
             + if !self.association_id.is_empty() {
-                self.association_id.len() + 1
+                association_id_size(&self.association_id)
             } else {
                 0
             }
@@ -211,5 +220,69 @@ mod tests {
             ..m.clone()
         };
         assert!(m3.validate().is_ok());
+    }
+
+    fn with_id(association_id: Vec<u8>) -> Version {
+        Version {
+            version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            user_agent: "dummy".to_string(),
+            association_id,
+            ..Default::default()
+        }
+    }
+
+    /// The node reads a version's association ID with a CompactSize length
+    /// (`LIMITED_BYTE_VEC`). A single byte is the same below 253; past that
+    /// chain-gang wrote a wrong length, and past 255 `write` panicked.
+    #[test]
+    fn association_id_length_is_a_compact_size() {
+        for (len, prefix) in [
+            (252, vec![252]),
+            (253, vec![0xfd, 253, 0]),
+            (300, vec![0xfd, 0x2c, 0x01]),
+        ] {
+            let m = with_id(vec![9; len]);
+            let mut v = Vec::new();
+            m.write(&mut v).unwrap();
+            let end = v.len() - len;
+            assert_eq!(v[end - prefix.len()..end], prefix[..], "{len}");
+            assert_eq!(v.len(), m.size(), "{len}");
+            assert_eq!(Version::read(&mut Cursor::new(&v)).unwrap(), m, "{len}");
+        }
+    }
+
+    /// The node always writes the association ID field, as a zero length when
+    /// it has none, and a version may also end before it. Both read as no ID.
+    #[test]
+    fn association_id_absent_or_empty() {
+        let m = with_id(vec![]);
+        let mut v = Vec::new();
+        m.write(&mut v).unwrap();
+        assert_eq!(v.len(), m.size());
+        assert_eq!(Version::read(&mut Cursor::new(&v)).unwrap(), m);
+        v.push(0);
+        assert_eq!(Version::read(&mut Cursor::new(&v)).unwrap(), m);
+    }
+
+    /// With multistreams on, the node's default, it accepts an ID of 0 or 1
+    /// bytes as "streams disabled" and otherwise only a UUID ID: type byte 0,
+    /// then exactly 16 bytes (`AssociationID::Make`). chain-gang checked none.
+    #[test]
+    fn association_id_is_validated_as_the_node_does() {
+        let mut uuid = vec![0];
+        uuid.extend(1..=16);
+        for id in [vec![], vec![0], vec![7], uuid.clone()] {
+            assert!(with_id(id.clone()).validate().is_ok(), "{id:02x?}");
+        }
+        let mut other_type = uuid.clone();
+        other_type[0] = 1;
+        for id in [
+            other_type,
+            uuid[..16].to_vec(),
+            [uuid, vec![0]].concat(),
+            vec![0; 130],
+        ] {
+            assert!(with_id(id.clone()).validate().is_err(), "{id:02x?}");
+        }
     }
 }

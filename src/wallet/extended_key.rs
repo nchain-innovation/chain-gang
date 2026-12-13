@@ -1,6 +1,6 @@
 use crate::network::Network;
 use crate::util::{hash160, sha256d, ChainGangError, Serializable};
-use crate::wallet::base58_checksum::CHECKSUM_LEN;
+use crate::wallet::base58_checksum::{base58_decode_error, CHECKSUM_LEN};
 use byteorder::{BigEndian, WriteBytesExt};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha512;
@@ -455,9 +455,7 @@ impl ExtendedKey {
 
     /// Decodes an extended key from a string and checks it with [`ExtendedKey::validate`]
     pub fn decode(s: &str) -> Result<ExtendedKey, ChainGangError> {
-        let v = bs58::decode(s)
-            .into_vec()
-            .map_err(|e| ChainGangError::Base58Error(format!("{e:?}")))?;
+        let v = bs58::decode(s).into_vec().map_err(base58_decode_error)?;
         // A serialised extended key is exactly the key plus its checksum. Check
         // the length before splitting rather than slicing past the end.
         if v.len() != EXTENDED_KEY_LEN + CHECKSUM_LEN {
@@ -551,9 +549,29 @@ impl Serializable<ExtendedKey> for ExtendedKey {
     }
 }
 
+/// A public key prints as its encoding. A private one never does: `{:?}` is
+/// how values reach logs and panic messages, and the xprv is the wallet. It
+/// prints what identifies the key without revealing it (#286).
 impl fmt::Debug for ExtendedKey {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.encode())
+        match self.key_type() {
+            // A public version is not enough: `new_public_key` and the public
+            // `.0` field can put `0x00 || private key` behind it. Only a key
+            // field that starts like a compressed public key is printed.
+            Ok(ExtendedKeyType::Public) if matches!(self.0[45], 0x02 | 0x03) => {
+                write!(f, "{}", self.encode())
+            }
+            // Private, a malformed public key, or a version this crate does
+            // not know: the key bytes may be secret, so leave them out.
+            key_type => f
+                .debug_struct("ExtendedKey")
+                .field("version", &format_args!("{:#010x}", self.version()))
+                .field("key_type", &key_type.ok())
+                .field("depth", &self.depth())
+                .field("index", &self.index())
+                .field("key", &format_args!("<redacted>"))
+                .finish(),
+        }
     }
 }
 
