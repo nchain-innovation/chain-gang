@@ -2247,6 +2247,11 @@ fn stack_memory_counts_the_unlocking_scripts_alt_stack_in_the_lock_phase() {
     assert!(eval_two_phase(&unlock, &lock(68), &mut c, NO_FLAGS).is_err());
     assert!(eval_unlock_then_lock(&unlock, &lock(67), &mut c, NO_FLAGS).is_ok());
     assert!(eval_unlock_then_lock(&unlock, &lock(68), &mut c, NO_FLAGS).is_err());
+    // The Python two-phase helpers use eval_two_phase_with_stack
+    let (stack, _) = eval_two_phase_with_stack(&unlock, &lock(67), &mut c, NO_FLAGS).unwrap();
+    assert_eq!(stack, vec![vec![1]]);
+    let err = eval_two_phase_with_stack(&unlock, &lock(68), &mut c, NO_FLAGS).unwrap_err();
+    assert!(is_memory_error(Err(err)));
     // Without the leftover, 68 fits
     let mut c2 = MemoryLimitChecker::policy(200);
     c2.version = 2;
