@@ -90,7 +90,10 @@ mod tx_out;
 mod version;
 
 pub use self::addr::Addr;
-pub use self::block::Block;
+pub use self::block::{
+    Block, MAX_COINBASE_SCRIPTSIG_SIZE, MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS,
+    MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS, MIN_COINBASE_SCRIPTSIG_SIZE,
+};
 pub use self::block_header::BlockHeader;
 pub use self::block_locator::{BlockLocator, NO_HASH_STOP};
 pub use self::fee_filter::FeeFilter;
@@ -105,7 +108,10 @@ pub use self::inv_vect::{
     INV_VECT_TX,
 };
 pub use self::merkle_block::MerkleBlock;
-pub use self::message::{commands, Message, Payload, MAX_PAYLOAD_SIZE, NO_CHECKSUM};
+pub use self::message::{
+    commands, Message, Payload, MAX_GETBLOCKTXN_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE,
+    MAX_TX_PAYLOAD_SIZE, NO_CHECKSUM,
+};
 pub use self::message_header::MessageHeader;
 pub use self::node_addr::NodeAddr;
 pub use self::node_addr_ex::NodeAddrEx;
@@ -116,6 +122,8 @@ pub use self::reject::{
     REJECT_INVALID, REJECT_MALFORMED, REJECT_NONSTANDARD, REJECT_OBSOLETE,
 };
 pub use self::send_cmpct::SendCmpct;
+#[cfg(feature = "interface")]
+pub(crate) use self::tx::money_range;
 pub use self::tx::{Tx, MAX_SATOSHIS};
 pub use self::tx_in::TxIn;
 pub use self::tx_out::TxOut;
@@ -126,7 +134,7 @@ pub use self::version::{
 
 pub use self::authch::Authch;
 pub use self::blocktxn::Blocktxn;
-pub use self::cmpctblock::Cmpctblock;
+pub use self::cmpctblock::{Cmpctblock, PrefilledTransaction};
 pub use self::createstrm::{
     Createstrm, ASSOCIATION_ID_TYPE_UUID, MAX_SUPPORTED_STREAM_TYPE, MIN_SUPPORTED_STREAM_TYPE,
     UUID_ASSOCIATION_ID_LENGTH,
