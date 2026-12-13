@@ -204,6 +204,9 @@ mod tests {
         // do not.
         assert!(t(0x2100ffff).is_some());
         assert!(t(0x2101ffff).is_none());
+        // At size 34 only a one-byte mantissa fits.
+        assert!(t(0x220000ff).is_some());
+        assert!(t(0x220001ff).is_none());
         // Negative, zero and overflowing targets are refused.
         for bits in [
             0x1d80ffff_u32,

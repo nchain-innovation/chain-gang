@@ -71,6 +71,24 @@ fn the_median_uses_only_the_last_11_headers() {
 }
 
 #[test]
+fn the_median_sorts_timestamps_that_are_out_of_order() {
+    // Timestamps need not rise from block to block. The last 11 below sort to
+    // 1000..=1010, median 1005; unsorted, the middle one is 1002. The 12th
+    // from last, 5000, is not among them: counted in, the median would be
+    // 1006.
+    let prev: Vec<BlockHeader> = [
+        5000, 1010, 1000, 1009, 1001, 1008, 1002, 1007, 1003, 1006, 1004, 1005,
+    ]
+    .into_iter()
+    .map(regtest_header)
+    .collect();
+    assert!(err(&regtest_header(1005), Network::BSV_Regtest, &prev).contains("time-too-old"));
+    regtest_header(1006)
+        .validate(Network::BSV_Regtest, &prev)
+        .unwrap();
+}
+
+#[test]
 fn with_fewer_than_11_headers_the_median_is_of_those_given() {
     // 4 headers, 1000..=1003: the node's median is the element at 4 / 2,
     // 1002.
