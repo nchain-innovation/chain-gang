@@ -5,6 +5,7 @@ use hmac::Hmac;
 use pbkdf2::pbkdf2;
 use sha2::{Digest, Sha256, Sha512};
 use std::str;
+use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -24,7 +25,8 @@ pub fn mnemonic_parse(mnemonic: &str) -> Vec<String> {
 
 /// Derives a BIP-39 seed (64 bytes) from a mnemonic sentence and optional passphrase.
 pub fn mnemonic_to_seed(mnemonic: &str, passphrase: &str) -> [u8; 64] {
-    let salt = format!("{}{}", BIP39_SALT_PREFIX, passphrase);
+    // The salt holds the passphrase, so it is wiped when dropped
+    let salt = Zeroizing::new(format!("{}{}", BIP39_SALT_PREFIX, passphrase));
     let mut seed = [0u8; 64];
     pbkdf2::<HmacSha512>(
         mnemonic.as_bytes(),
@@ -42,8 +44,9 @@ pub fn mnemonic_to_seed_validated(
     passphrase: &str,
     word_list: &[String],
 ) -> Result<[u8; 64], ChainGangError> {
-    let words = mnemonic_parse(mnemonic);
-    mnemonic_decode(&words, word_list)?;
+    // The words and the entropy they decode to are wiped when dropped
+    let words = Zeroizing::new(mnemonic_parse(mnemonic));
+    mnemonic_decode_zeroizing(&words, word_list)?;
     Ok(mnemonic_to_seed(mnemonic, passphrase))
 }
 
@@ -113,14 +116,40 @@ pub fn mnemonic_decode(
     mnemonic: &[String],
     word_list: &[String],
 ) -> Result<Vec<u8>, ChainGangError> {
-    let mut bits = Bits::with_capacity(mnemonic.len() * 11);
+    mnemonic_decode_zeroizing(mnemonic, word_list).map(|data| data.to_vec())
+}
+
+/// [`mnemonic_decode`], with the entropy, and the bits it is built in, wiped
+/// when they are dropped.
+fn mnemonic_decode_zeroizing(
+    mnemonic: &[String],
+    word_list: &[String],
+) -> Result<Zeroizing<Vec<u8>>, ChainGangError> {
+    // Room for every bit up front: growing the vector would leave a copy of
+    // the entropy in the freed block.
+    let mut bits = Bits {
+        data: Vec::with_capacity((mnemonic.len() * 11).div_ceil(8)),
+        len: 0,
+    };
+    let result = mnemonic_decode_into(&mut bits, mnemonic, word_list);
+    bits.data.zeroize();
+    result
+}
+
+fn mnemonic_decode_into(
+    bits: &mut Bits,
+    mnemonic: &[String],
+    word_list: &[String],
+) -> Result<Zeroizing<Vec<u8>>, ChainGangError> {
     for word in mnemonic {
         let value = match word_list.binary_search(word) {
             Ok(value) => value,
             Err(_) => return Err(ChainGangError::BadArgument(format!("Bad word: {word}"))),
         };
-        let word_bits = Bits::from_slice(&[(value >> 3) as u8, ((value & 7) as u8) << 5], 11);
+        // A word's 11 bits are part of the entropy too
+        let mut word_bits = Bits::from_slice(&[(value >> 3) as u8, ((value & 7) as u8) << 5], 11);
         bits.append(&word_bits);
+        word_bits.data.zeroize();
     }
     let data_len = bits.len * 32 / 33;
     let cs_len = bits.len / 33;
@@ -130,7 +159,7 @@ pub fn mnemonic_decode(
     if cs_bits.extract(0, cs_len) != bits.extract(data_len, cs_len) {
         return Err(ChainGangError::BadArgument("Invalid checksum".to_string()));
     }
-    Ok(bits.data[0..data_len / 8].to_vec())
+    Ok(Zeroizing::new(bits.data[0..data_len / 8].to_vec()))
 }
 
 #[cfg(test)]

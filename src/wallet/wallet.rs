@@ -13,7 +13,7 @@ use crate::{
         sighash::{sighash, sighash_checksig_index, uses_constant_digest, SigHashCache},
     },
     util::{hash160, ChainGangError, Hash256},
-    wallet::base58_checksum::{decode_base58_checksum, encode_base58_checksum},
+    wallet::base58_checksum::{decode_base58_checksum_zeroizing, encode_base58_checksum},
 };
 
 /// WIF version byte prefix for mainnet private keys.
@@ -26,7 +26,8 @@ const TEST_PUBKEY_HASH: u8 = 0x6f;
 
 /// Decodes a WIF string into its network and signing key.
 pub fn wif_to_network_and_private_key(wif: &str) -> Result<(Network, SigningKey), ChainGangError> {
-    let decode = decode_base58_checksum(wif)?;
+    // The decoded bytes and the key taken from them are wiped when dropped
+    let decode = decode_base58_checksum_zeroizing(wif)?;
     // Get first byte
     let prefix: u8 = *decode
         .first()
@@ -45,12 +46,12 @@ pub fn wif_to_network_and_private_key(wif: &str) -> Result<(Network, SigningKey)
         .last()
         .ok_or(ChainGangError::BadData("Invalid wif length".to_string()))?;
     let compressed: bool = wif.len() == 52 && last_byte == 1u8;
-    let private_key_as_bytes: Vec<u8> = if compressed {
-        decode[1..decode.len() - 1].to_vec()
+    let private_key_as_bytes: &[u8] = if compressed {
+        &decode[1..decode.len() - 1]
     } else {
-        decode[1..].to_vec()
+        &decode[1..]
     };
-    let private_key = SigningKey::from_slice(&private_key_as_bytes)?;
+    let private_key = SigningKey::from_slice(private_key_as_bytes)?;
     Ok((network, private_key))
 }
 
@@ -231,7 +232,8 @@ impl Wallet {
         sighash_flags: u8,
     ) -> Result<Vec<u8>, ChainGangError> {
         // Get private key
-        let private_key_as_bytes: [u8; 32] = self.private_key.to_bytes().into();
+        let private_key_as_bytes: zeroize::Zeroizing<[u8; 32]> =
+            zeroize::Zeroizing::new(self.private_key.to_bytes().into());
         let signature = generate_signature(&private_key_as_bytes, &sighash, sighash_flags)?;
         Ok(signature)
     }
