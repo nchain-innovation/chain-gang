@@ -3,6 +3,7 @@
 //! Debug output and error text are how values reach logs and panic messages,
 //! so neither may print an xprv, a WIF or raw private key bytes.
 
+use chain_gang::address::addr_decode;
 use chain_gang::network::Network;
 use chain_gang::wallet::base58_checksum::{decode_base58_checksum, encode_base58_checksum};
 use chain_gang::wallet::{
@@ -61,6 +62,44 @@ fn public_extended_key_debug_still_prints_the_xpub() {
 }
 
 #[test]
+fn unknown_version_extended_key_debug_is_redacted() {
+    // The xprv's bytes behind a version this crate does not recognise.
+    let mut key = master();
+    let encoded = key.encode();
+    key.0[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    assert!(key.key_type().is_err());
+    let debug = format!("{key:?}");
+    assert_no_secret(&debug, &key.encode(), "ExtendedKey Debug");
+    assert_no_secret(&debug, &encoded, "ExtendedKey Debug");
+    assert_no_secret(&debug, &hex::encode(&key.0[46..]), "ExtendedKey Debug");
+    assert!(debug.contains("<redacted>"), "{debug}");
+}
+
+#[test]
+fn public_version_with_private_key_bytes_debug_is_redacted() {
+    // An xpub version with `0x00 || private key` in the key field. `decode`
+    // rejects such a string, but `new_public_key` still builds the value.
+    let xprv = master();
+    let key = ExtendedKey::new_public_key(
+        Network::BSV_Mainnet,
+        0,
+        &[0; 4],
+        0,
+        &xprv.chain_code(),
+        &xprv.0[45..],
+    )
+    .unwrap();
+    let debug = format!("{key:?}");
+    assert_no_secret(&debug, &key.encode(), "ExtendedKey Debug");
+    assert_no_secret(
+        &debug,
+        &hex::encode(xprv.private_key().unwrap()),
+        "ExtendedKey Debug",
+    );
+    assert!(debug.contains("<redacted>"), "{debug}");
+}
+
+#[test]
 fn hd_wallet_debug_does_not_print_the_master_xprv() {
     let wallet = HdWallet::from_seed(Network::BSV_Mainnet, &hex::decode(SEED).unwrap()).unwrap();
     let debug = format!("{wallet:?}");
@@ -94,6 +133,45 @@ fn base58check_errors_do_not_echo_the_input() {
         let err = Wallet::from_wif(input).unwrap_err().to_string();
         assert_no_secret(&err, &wif, "Wallet::from_wif error");
     }
+}
+
+#[test]
+fn base58check_checksum_error_is_a_fixed_message() {
+    // The run-based check above can't see 4 bytes, so pin the whole message:
+    // neither checksum may be printed, since one is derived from the key.
+    let (wif, _) = wif();
+    let mut bad_checksum = wif.clone();
+    let last = bad_checksum.pop().unwrap();
+    bad_checksum.push(if last == '2' { '3' } else { '2' });
+    assert_eq!(
+        decode_base58_checksum(&bad_checksum)
+            .unwrap_err()
+            .to_string(),
+        "A provided data is not valid `Base58Check checksum does not match the decoded value.`"
+    );
+}
+
+#[test]
+fn addr_decode_errors_do_not_echo_the_input() {
+    // A WIF passed to an address parser by mistake.
+    let (wif, _) = wif();
+    let mut bad_checksum = wif.clone();
+    let last = bad_checksum.pop().unwrap();
+    bad_checksum.push(if last == '2' { '3' } else { '2' });
+    assert_eq!(
+        addr_decode(&bad_checksum, Network::BSV_Testnet)
+            .unwrap_err()
+            .to_string(),
+        "A provided data is not valid `Base58 address checksum does not match.`"
+    );
+
+    let mut bad_char = wif.clone();
+    bad_char.replace_range(10..11, "O");
+    let err = addr_decode(&bad_char, Network::BSV_Testnet)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains('O'), "error quotes the bad character: {err}");
+    assert!(err.contains("position 10"), "{err}");
 }
 
 #[test]

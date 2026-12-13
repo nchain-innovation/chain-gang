@@ -489,9 +489,14 @@ impl Serializable<ExtendedKey> for ExtendedKey {
 impl fmt::Debug for ExtendedKey {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.key_type() {
-            Ok(ExtendedKeyType::Public) => write!(f, "{}", self.encode()),
-            // Private, or a version this crate does not know: either way the
-            // key bytes may be secret, so leave them out.
+            // A public version is not enough: `new_public_key` and the public
+            // `.0` field can put `0x00 || private key` behind it. Only a key
+            // field that starts like a compressed public key is printed.
+            Ok(ExtendedKeyType::Public) if matches!(self.0[45], 0x02 | 0x03) => {
+                write!(f, "{}", self.encode())
+            }
+            // Private, a malformed public key, or a version this crate does
+            // not know: the key bytes may be secret, so leave them out.
             key_type => f
                 .debug_struct("ExtendedKey")
                 .field("version", &format_args!("{:#010x}", self.version()))
