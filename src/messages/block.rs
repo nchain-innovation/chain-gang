@@ -89,6 +89,13 @@ impl Block {
     /// `utxos` must hold every output the block spends, including those
     /// created earlier in the same block.
     ///
+    /// The bracketed reject reason in an error is the node's. Errors from the
+    /// transaction checks ([`Tx::validate`] and its variants) carry none.
+    /// When a block has more than one fault the reason may differ from the
+    /// node's: the spends within the block are checked before each
+    /// transaction's own checks, where the node checks each transaction first
+    /// (`CheckBlock`) and the spends later (`ConnectBlock`). Both reject.
+    ///
     /// Not checked, because they need more than these arguments: the header's
     /// place in the chain (previous block, difficulty adjustment, timestamp),
     /// the block size limit (node configuration), pre-Genesis sigop limits,
@@ -121,11 +128,7 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: &crate::chronicle::ChronicleValidationContext<'_>,
     ) -> Result<(), ChainGangError> {
-        if u64::try_from(height).ok() != Some(context.block_height) {
-            return Err(ChainGangError::BadArgument(
-                "block height differs from Chronicle context".to_string(),
-            ));
-        }
+        check_context_height(height, context)?;
         self.validate_contextual(height, network, utxos, pregenesis_outputs, Some(context))
     }
 
@@ -143,6 +146,20 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
     ) -> Result<(), ChainGangError> {
         self.validate_body(height, network, utxos, pregenesis_outputs, None)
+    }
+
+    /// [`Block::validate_with_chronicle_context`] without the proof of work,
+    /// for a block that is not mined yet (see [`Block::validate_unmined`])
+    pub fn validate_unmined_with_chronicle_context(
+        &self,
+        height: i32,
+        network: Network,
+        utxos: &LinkedHashMap<OutPoint, TxOut>,
+        pregenesis_outputs: &HashSet<OutPoint>,
+        context: &crate::chronicle::ChronicleValidationContext<'_>,
+    ) -> Result<(), ChainGangError> {
+        check_context_height(height, context)?;
+        self.validate_body(height, network, utxos, pregenesis_outputs, Some(context))
     }
 
     fn validate_contextual(
@@ -166,18 +183,19 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
     ) -> Result<(), ChainGangError> {
-        if self.txns.is_empty() {
-            return Err(bad("Txn count is zero"));
-        }
-
+        // In the node's order: the merkle root (zero for no transactions),
+        // then the transaction count.
         let hashes: Vec<Hash256> = self.txns.iter().map(|tx| tx.hash()).collect();
         let (root, mutated) = merkle_root_and_mutation(&hashes);
         if root != self.header.merkle_root {
-            return Err(bad("Bad merkle root"));
+            return Err(bad("Bad merkle root (bad-txnmrklroot)"));
         }
         // CVE-2012-2459: repeated transactions that leave the root unchanged
         if mutated {
             return Err(bad("Duplicate transaction (bad-txns-duplicate)"));
+        }
+        if self.txns.is_empty() {
+            return Err(bad("Txn count is zero (bad-cb-missing)"));
         }
 
         let require_sighash_forkid = match network {
@@ -334,6 +352,19 @@ impl Block {
         let hashes: Vec<Hash256> = self.txns.iter().map(|tx| tx.hash()).collect();
         merkle_root_and_mutation(&hashes).0
     }
+}
+
+/// The Chronicle context must be for the block's own height
+fn check_context_height(
+    height: i32,
+    context: &crate::chronicle::ChronicleValidationContext<'_>,
+) -> Result<(), ChainGangError> {
+    if u64::try_from(height).ok() != Some(context.block_height) {
+        return Err(ChainGangError::BadArgument(
+            "block height differs from Chronicle context".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// The coinbase's total output, with each output and the running total in
@@ -502,14 +533,62 @@ mod tests {
             txns: vec![coinbase(), spend],
         };
         block.header.merkle_root = block.merkle_root();
-        while block
-            .header
-            .check_proof_of_work(Network::BSV_Regtest)
-            .is_err()
-        {
+        // About half of all hashes meet regtest's limit; give up rather than
+        // loop for ever if the check is broken.
+        for _ in 0..1_000 {
+            if block
+                .header
+                .check_proof_of_work(Network::BSV_Regtest)
+                .is_ok()
+            {
+                return block;
+            }
             block.header.nonce += 1;
         }
-        block
+        panic!("no nonce in 1000 tries meets the target");
+    }
+
+    #[test]
+    fn the_size_limits_are_the_nodes() {
+        // consensus.h: MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS (1 MB) and
+        // _AFTER_GENESIS (1 GB), decimal, and MAX_COINBASE_SCRIPTSIG_SIZE.
+        assert_eq!(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS, 1_000_000);
+        assert_eq!(MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS, 1_000_000_000);
+        assert_eq!(MIN_COINBASE_SCRIPTSIG_SIZE, 2);
+        assert_eq!(MAX_COINBASE_SCRIPTSIG_SIZE, 100);
+    }
+
+    /// The coinbase is held to the same size limit as the other transactions.
+    #[test]
+    fn a_coinbase_over_1_mb_is_rejected_before_genesis() {
+        let sized = |size: usize| {
+            let mut cb = coinbase();
+            cb.outputs[0].lock_script = Script(vec![0; size]);
+            let overhead = cb.size() - size;
+            cb.outputs[0].lock_script = Script(vec![0; size - overhead]);
+            assert_eq!(cb.size(), size);
+            let mut block = Block {
+                header: BlockHeader::default(),
+                txns: vec![cb],
+            };
+            block.header.merkle_root = block.merkle_root();
+            block
+        };
+        let none = HashSet::new();
+        let utxos = LinkedHashMap::new();
+        let height = 100_000;
+        sized(1_000_000)
+            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
+            .unwrap();
+        let over = sized(1_000_001);
+        let err = over
+            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bad-txns-oversize"), "{err}");
+        // Regtest runs Genesis rules: the same coinbase is fine.
+        over.validate_unmined(1_000, Network::BSV_Regtest, &utxos, &none)
+            .unwrap();
     }
 
     #[test]
@@ -601,6 +680,17 @@ mod tests {
             lock_time: 0,
         };
         let block = block_containing(spend);
+        let mut unmined = block.clone();
+        for _ in 0..1_000 {
+            if unmined
+                .header
+                .check_proof_of_work(Network::BSV_Regtest)
+                .is_err()
+            {
+                break;
+            }
+            unmined.header.nonce += 1;
+        }
         let mut utxos = LinkedHashMap::new();
         utxos.insert(
             point.clone(),
@@ -626,6 +716,42 @@ mod tests {
             );
             assert!(block
                 .validate_with_chronicle_context(
+                    201,
+                    Network::BSV_Regtest,
+                    &utxos,
+                    &HashSet::new(),
+                    &context
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("block height differs"));
+            // The unmined variant selects the same rules, and checks the
+            // height, but not the proof of work.
+            assert!(unmined
+                .validate_with_chronicle_context(
+                    200,
+                    Network::BSV_Regtest,
+                    &utxos,
+                    &HashSet::new(),
+                    &context
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("high-hash"));
+            assert_eq!(
+                unmined
+                    .validate_unmined_with_chronicle_context(
+                        200,
+                        Network::BSV_Regtest,
+                        &utxos,
+                        &HashSet::new(),
+                        &context
+                    )
+                    .is_ok(),
+                expected
+            );
+            assert!(unmined
+                .validate_unmined_with_chronicle_context(
                     201,
                     Network::BSV_Regtest,
                     &utxos,

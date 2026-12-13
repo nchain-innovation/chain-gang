@@ -1,4 +1,5 @@
-//! `Block::validate` rejects the blocks the node rejects (#278).
+//! `Block::validate` rejects the structural block errors the node rejects
+//! (#278).
 //!
 //! Each case was accepted before. Reject reasons in brackets are the node's
 //! (bitcoin-sv v1.2.3 `src/validation.cpp`, `src/pow.cpp`).
@@ -71,10 +72,19 @@ fn spend_outpoint(op: OutPoint, satoshis: i64) -> Tx {
     }
 }
 
+/// Nonces to try before giving up. Regtest's limit is met by about half of
+/// all hashes, so a working check succeeds within a few tries; a broken one
+/// fails the test here instead of looping for ever.
+const MAX_NONCE_TRIES: u32 = 1_000;
+
 fn mine(header: &mut BlockHeader, network: Network) {
-    while header.check_proof_of_work(network).is_err() {
+    for _ in 0..MAX_NONCE_TRIES {
+        if header.check_proof_of_work(network).is_ok() {
+            return;
+        }
         header.nonce += 1;
     }
+    panic!("no nonce in {MAX_NONCE_TRIES} tries meets the target");
 }
 
 /// A block of `txns` with its merkle root, mined to regtest's limit
@@ -299,12 +309,15 @@ fn the_coinbase_outputs_must_be_in_the_money_range() {
 
 #[test]
 fn the_coinbase_script_sig_must_be_2_to_100_bytes() {
-    for len in [0, 1, MAX_COINBASE_SCRIPTSIG_SIZE + 1] {
+    // The node's limits are 2 and 100 bytes (consensus.h, CheckCoinbase).
+    assert_eq!(MIN_COINBASE_SCRIPTSIG_SIZE, 2);
+    assert_eq!(MAX_COINBASE_SCRIPTSIG_SIZE, 100);
+    for len in [0, 1, 101] {
         let mut cb = coinbase(0);
         cb.inputs[0].unlock_script = Script(vec![OP_1; len]);
         assert_rejects(&blk(vec![cb]), &Utxos::new(), "bad-cb-length");
     }
-    for len in [MIN_COINBASE_SCRIPTSIG_SIZE, MAX_COINBASE_SCRIPTSIG_SIZE] {
+    for len in [2, 100] {
         let mut cb = coinbase(0);
         cb.inputs[0].unlock_script = Script(vec![OP_1; len]);
         check(&blk(vec![cb]), &Utxos::new()).unwrap_or_else(|e| panic!("{len}: {e}"));
@@ -333,10 +346,55 @@ fn the_target_may_not_be_easier_than_the_networks_limit() {
 }
 
 #[test]
+fn the_pow_limits_are_the_nodes() {
+    // chainparams.cpp consensus.powLimit
+    let main = "00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    for net in [Network::BSV_Mainnet, Network::BSV_Testnet, Network::BSV_STN] {
+        assert_eq!(net.pow_limit().encode(), main, "{net:?}");
+    }
+    assert_eq!(
+        Network::BSV_Regtest.pow_limit().encode(),
+        "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    );
+}
+
+#[test]
+fn a_target_just_easier_than_the_limit_is_rejected() {
+    // Each is the smallest compact target above its network's limit: 2^224
+    // for mainnet, testnet and STN; 0xffff << 240 for regtest.
+    for (net, easier, limit) in [
+        (Network::BSV_Mainnet, 0x1d010000, 0x1d00ffff),
+        (Network::BSV_Testnet, 0x1d010000, 0x1d00ffff),
+        (Network::BSV_STN, 0x1d010000, 0x1d00ffff),
+        (Network::BSV_Regtest, 0x2100ffff, 0x207fffff),
+    ] {
+        let mut h = blk(vec![coinbase(0)]).header;
+        h.bits = easier;
+        let err = h.check_proof_of_work(net).unwrap_err().to_string();
+        assert!(
+            err.contains("easier than the network allows"),
+            "{net:?}: {err}"
+        );
+        // At the limit the target is allowed; only the hash can fail.
+        h.bits = limit;
+        if let Err(e) = h.check_proof_of_work(net) {
+            assert!(
+                e.to_string().contains("Proof of work failed"),
+                "{net:?}: {e}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_negative_zero_or_overflowing_target_is_rejected() {
     // 0x1d80ffff has the sign bit set. Before, the sign bit was copied into
     // the target as a mantissa bit, making it 129 times easier.
-    for bits in [0x1d80ffff, 0x00000000, 0x1d000000, 0x02000080, 0x23000100] {
+    // 0x22000101 overflows only through its second mantissa byte: its low
+    // byte is not zero, so it is not caught as a zero target.
+    for bits in [
+        0x1d80ffff, 0x00000000, 0x1d000000, 0x02000080, 0x23000100, 0x22000101,
+    ] {
         let mut b = blk(vec![coinbase(0)]);
         b.header.bits = bits;
         // Any nonce: the target is refused before the hash is compared.
@@ -366,7 +424,10 @@ fn an_unmined_block_passes_validate_unmined_but_not_validate() {
     let mut utxos = Utxos::new();
     let a = spend(1, &mut utxos);
     let mut template = blk(vec![coinbase(0), a.clone()]);
-    while template.header.check_proof_of_work(NET).is_ok() {
+    for _ in 0..MAX_NONCE_TRIES {
+        if template.header.check_proof_of_work(NET).is_err() {
+            break;
+        }
         template.header.nonce += 1;
     }
     assert_rejects(&template, &utxos, "high-hash");
@@ -409,6 +470,28 @@ fn an_input_twice_in_one_transaction_is_a_duplicate_not_a_double_spend() {
         &utxos,
         "bad-txns-inputs-duplicate",
     );
+}
+
+#[test]
+fn a_wrong_merkle_root_is_rejected() {
+    let mut b = blk(vec![coinbase(0)]);
+    b.header.merkle_root = Hash256([1; 32]);
+    mine(&mut b.header, NET);
+    assert_rejects(&b, &Utxos::new(), "bad-txnmrklroot");
+}
+
+#[test]
+fn a_block_with_no_transactions_is_rejected() {
+    // With the zero merkle root an empty block gets past the merkle check,
+    // as in the node, and is rejected for the missing coinbase.
+    let b = blk(vec![]);
+    assert_eq!(b.header.merkle_root, Hash256([0; 32]));
+    assert_rejects(&b, &Utxos::new(), "bad-cb-missing");
+    // With any other root the merkle check comes first.
+    let mut b = blk(vec![]);
+    b.header.merkle_root = Hash256([1; 32]);
+    mine(&mut b.header, NET);
+    assert_rejects(&b, &Utxos::new(), "bad-txnmrklroot");
 }
 
 #[test]

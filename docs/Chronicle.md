@@ -16,7 +16,7 @@ The released node's defaults are mainnet **943,816**, testnet **1,713,168**, STN
 
 Use `chronicle::ChronicleValidationContext` with `Tx::validate_with_chronicle_context`. It contains the spending `block_height`, configured `activation_height`, complete `utxo_heights: &HashMap<OutPoint, u64>`, and optional `script_num_policy_limit`. Pass existing Genesis/FORKID selection and pre-Genesis output metadata separately. `consensus_only=true` ignores the numeric policy limit.
 
-Missing output creation heights and heights later than the spending block are errors. A same-block output may have the spending height. `Block::validate_with_chronicle_context` forwards this context and checks that its spending height matches the supplied block height; the caller must include creation metadata for spent same-block outputs too. Existing block validation responsibilities and limitations are unchanged.
+Missing output creation heights and heights later than the spending block are errors. A same-block output may have the spending height. `Block::validate_with_chronicle_context` forwards this context and checks that its spending height matches the supplied block height; the caller must include creation metadata for spent same-block outputs too. It runs the same block checks as `Block::validate` (proof of work, merkle root and mutation, coinbase, transaction sizes, spends within the block, coinbase amount) and has the same limitations. `Block::validate_unmined_with_chronicle_context` does the same without the proof-of-work check, for a block template.
 
 The actual transaction version is preserved for OP_VER and signature hashing. Disabling Chronicle does not rewrite the serialized version, and does not reject a transaction solely because its version is 2.
 
