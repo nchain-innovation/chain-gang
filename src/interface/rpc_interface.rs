@@ -229,13 +229,16 @@ impl RpcInterface {
             } else {
                 &mut balance.unconfirmed
             };
-            // Both are at most MAX_SATOSHIS here, so this cannot overflow
-            *total += satoshis;
-            if !money_range(*total) {
-                return Err(ChainGangError::BadData(
-                    "Balance from the node exceeds max satoshis".to_string(),
-                ));
-            }
+            // Both are at most MAX_SATOSHIS here, so this cannot overflow;
+            // it is checked anyway so a dropped check can't wrap or panic
+            *total = match total.checked_add(satoshis) {
+                Some(sum) if money_range(sum) => sum,
+                _ => {
+                    return Err(ChainGangError::BadData(
+                        "Balance from the node exceeds max satoshis".to_string(),
+                    ))
+                }
+            };
         }
         Ok(balance)
     }
