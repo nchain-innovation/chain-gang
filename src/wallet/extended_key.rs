@@ -49,9 +49,11 @@ pub const EXTENDED_KEY_LEN: usize = 78;
 /// A private or public key in an hierarchial deterministic wallet
 ///
 /// The bytes are wiped when the key is dropped. The key is `Clone` but not
-/// `Copy`, so each copy is explicit and is wiped in turn. Bytes taken out of
-/// it, for example with [`ExtendedKey::private_key`] or `.0`, are the
-/// caller's to wipe.
+/// `Copy`, so each clone is explicit and is wiped when it is dropped. A move
+/// or a return copies the bytes and leaves the old place as it was, which no
+/// `Drop` can reach. Bytes taken out of it, for example with
+/// [`ExtendedKey::private_key`] or `.0`, are the caller's to wipe. See
+/// "Not wiped" in `docs/BIP-32.md`.
 #[derive(Clone)]
 pub struct ExtendedKey(pub [u8; EXTENDED_KEY_LEN]);
 
@@ -550,7 +552,6 @@ fn child_public_key(
     PublicKey::<Secp256k1>::try_from(point).map_err(|_| invalid_child_key())
 }
 
-/// Reads the 78 raw bytes as they are; call [`ExtendedKey::validate`] to check them.
 impl Zeroize for ExtendedKey {
     fn zeroize(&mut self) {
         self.0.zeroize();
@@ -565,6 +566,7 @@ impl Drop for ExtendedKey {
 
 impl ZeroizeOnDrop for ExtendedKey {}
 
+/// Reads the 78 raw bytes as they are; call [`ExtendedKey::validate`] to check them.
 impl Serializable<ExtendedKey> for ExtendedKey {
     fn read(reader: &mut dyn Read) -> Result<ExtendedKey, ChainGangError> {
         let mut k = ExtendedKey([0; 78]);
@@ -1233,19 +1235,25 @@ mod tests {
     fn extended_key_is_wiped_when_dropped() {
         let xprv = master_private_key("000102030405060708090a0b0c0d0e0f");
         assert_ne!(xprv.0, [0; EXTENDED_KEY_LEN]);
-        let mut k = std::mem::ManuallyDrop::new(xprv);
-        // SAFETY: after the drop only the bytes are read, through the
-        // ManuallyDrop that still owns them; a [u8; 78] has no invalid values
-        // and nothing is freed
-        unsafe { std::mem::ManuallyDrop::drop(&mut k) };
-        assert_eq!(k.0, [0; EXTENDED_KEY_LEN]);
+        // MaybeUninit never drops what it holds, so the key is dropped once,
+        // below, and its storage stays in place to be read afterwards.
+        let mut slot = std::mem::MaybeUninit::new(xprv);
+        // SAFETY: the slot holds the valid key it was created with, and
+        // nothing else drops it.
+        unsafe { std::ptr::drop_in_place(slot.as_mut_ptr()) };
+        // SAFETY: the pointer is to the key's byte array inside `slot`, which
+        // is still in scope, so it is valid and aligned for a [u8; 78] read.
+        // Those bytes are initialised (drop wrote zeros over them), and any
+        // bytes are a valid [u8; 78]. No reference to the dropped key is made.
+        let bytes = unsafe { std::ptr::read_volatile(&raw const (*slot.as_ptr()).0) };
+        assert_eq!(bytes, [0; EXTENDED_KEY_LEN]);
     }
 
     #[test]
     fn hash_and_hmac_state_is_wiped_on_drop() {
         // Fails to compile if the sha2 "zeroize" feature is dropped. HmacSha512
         // holds two SHA-512 cores, which wipe themselves on drop, and a block
-        // buffer, which digest's "zeroize" feature (enabled by hmac's) wipes.
+        // buffer, which digest's "zeroize" feature (enabled by sha2's) wipes.
         fn wiped_on_drop<T: ZeroizeOnDrop>() {}
         wiped_on_drop::<Sha512>();
         wiped_on_drop::<<Sha512 as sha2::digest::block_api::CoreProxy>::Core>();
