@@ -170,9 +170,12 @@ impl MerkleBlock {
 /// Height of the merkle tree over `total_transactions` leaves: the smallest `h`
 /// with `2^h >= total_transactions`.
 ///
-/// This is the node's `while (CalcTreeWidth(nHeight) > 1) nHeight++` loop. It is
-/// computed in integers, because an `f32` logarithm is wrong for some counts
-/// above 2^21.
+/// This is the node's `while (CalcTreeWidth(nHeight) > 1) nHeight++` loop for
+/// counts up to 2^31. Above that the node's `unsigned int` arithmetic in
+/// `CalcTreeWidth` wraps and its loop stops early; this returns the true
+/// height (32), as the loop does in 64 bits. Such a block would be over 100 GB.
+/// It is computed in integers, because an `f32` logarithm is wrong for some
+/// counts above 2^21.
 fn tree_depth(total_transactions: u32) -> usize {
     u64::from(total_transactions)
         .next_power_of_two()
@@ -383,12 +386,15 @@ mod tests {
         assert!(merkle_block.validate().is_ok());
     }
 
-    /// Width of the tree at `height`, as the node's `CalcTreeWidth`
+    /// Width of the tree at `height`, as the node's `CalcTreeWidth` read in
+    /// 64 bits. The node's is 32-bit and wraps for `n > 2^31`, so above that
+    /// this is the true width, not the node's.
     fn node_width(n: u32, height: u32) -> u64 {
         (u64::from(n) + (1u64 << height) - 1) >> height
     }
 
-    /// Height of the tree, as the node computes it in `merkleblock.cpp`
+    /// Height of the tree, as the node's loop in `merkleblock.cpp` computes it
+    /// with [`node_width`]
     fn node_height(n: u32) -> u32 {
         let mut height = 0;
         while node_width(n, height) > 1 {
