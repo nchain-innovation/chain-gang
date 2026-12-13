@@ -62,6 +62,12 @@ let same_addr = watch.address_at(true, 0)?;
 let used = watch.scan_addresses(true, 20, |a| a == &addr)?;
 ```
 
+### BIP-39 mnemonics
+
+- A mnemonic must have 12, 15, 18, 21 or 24 words (`BIP39_WORD_COUNTS`). `mnemonic_encode` accepts only 16, 20, 24, 28 or 32 bytes of entropy (`BIP39_ENTROPY_LENGTHS`), returns a `Result`, and needs a 2048-word list.
+- The mnemonic and passphrase are NFKD-normalised, as BIP-39 requires, so composed and decomposed input (for example `é` as U+00E9 or as `e` + U+0301) give the same seed and match the wordlists. `mnemonic_parse` returns the words in NFKD form.
+- `mnemonic_to_seed_validated` and `HdWallet::from_mnemonic` derive the seed from the validated words joined by single spaces, so extra spaces, tabs, newlines or the Japanese ideographic space between words do not change it. `mnemonic_to_seed` does not validate and hashes its input as given, after NFKD.
+
 Core helpers without `HdWallet`:
 
 ```rust

@@ -1,7 +1,8 @@
 use std::io;
 use std::io::{Read, Write};
 
-use crate::messages::{BlockHeader, Payload, Tx, MAX_SATOSHIS};
+use crate::messages::tx::total_output_value;
+use crate::messages::{BlockHeader, Payload, Tx};
 use crate::util::{var_int, ChainGangError, Serializable};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 
@@ -31,20 +32,7 @@ impl PrefilledTransaction {
         }
 
         // Each output value, as well as the total, must be in legal money range
-        let mut total_out = 0;
-        for tx_out in self.tx.outputs.iter() {
-            if tx_out.satoshis < 0 {
-                return Err(ChainGangError::BadData(
-                    "tx_out satoshis negative".to_string(),
-                ));
-            }
-            total_out += tx_out.satoshis;
-        }
-        if total_out > MAX_SATOSHIS {
-            return Err(ChainGangError::BadData(
-                "Total out exceeds max satoshis".to_string(),
-            ));
-        }
+        total_output_value(&self.tx.outputs)?;
         Ok(())
     }
 }
@@ -168,6 +156,35 @@ mod tests {
     use super::*;
     use crate::util::Serializable;
     use std::io::Cursor;
+
+    #[test]
+    fn prefilled_outputs_that_overflow_i64_are_rejected() {
+        use crate::messages::{OutPoint, TxIn, TxOut};
+        use crate::script::Script;
+        let out = |satoshis| TxOut {
+            satoshis,
+            lock_script: Script::new(),
+        };
+        let pre = PrefilledTransaction {
+            index: 0,
+            tx: Tx {
+                version: 1,
+                inputs: vec![TxIn {
+                    prev_output: OutPoint::default(),
+                    unlock_script: Script::new(),
+                    sequence: 0,
+                }],
+                outputs: vec![out(i64::MAX), out(i64::MAX)],
+                lock_time: 0,
+            },
+        };
+        match pre.validate() {
+            Err(ChainGangError::BadData(msg)) => {
+                assert!(msg.contains("bad-txns-vout-toolarge"), "{msg}")
+            }
+            other => panic!("expected BadData, got {other:?}"),
+        }
+    }
 
     #[test]
     fn write_read() {

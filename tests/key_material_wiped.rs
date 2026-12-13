@@ -116,7 +116,7 @@ fn key_material_is_wiped_before_it_is_freed() {
         0x5a, 0xc3, 0x17, 0x9e, 0x42, 0xb8, 0x6d, 0x01, 0xf4, 0x2b, 0x93, 0x7c, 0xe6, 0x08, 0xd5,
         0x31,
     ];
-    let mnemonic = mnemonic_encode(&entropy, &word_list).join(" ");
+    let mnemonic = mnemonic_encode(&entropy, &word_list).unwrap().join(" ");
     let passphrase = "a passphrase only this test uses";
     let hits = freed_copies(&entropy, || {
         let hd = HdWallet::from_mnemonic(Network::BSV_Mainnet, &mnemonic, passphrase, &word_list)

@@ -276,6 +276,44 @@ impl Network {
     pub fn seed_iter(&self) -> SeedIter {
         SeedIter::new(&self.seeds(), self.port())
     }
+
+    /// The easiest proof-of-work target a block header may claim
+    ///
+    /// As the node's `consensus.powLimit` (bitcoin-sv `src/chainparams.cpp`):
+    /// `00000000ffff...ff` for every network except regtest, which is
+    /// `7fff...ff`.
+    pub fn pow_limit(&self) -> Hash256 {
+        let mut limit = [0xff; 32];
+        match self {
+            Network::BSV_Regtest => limit[31] = 0x7f,
+            _ => limit[28..].fill(0),
+        }
+        Hash256(limit)
+    }
+
+    /// Blocks between halvings of the block subsidy
+    ///
+    /// As the node's `consensus.nSubsidyHalvingInterval`: 150 on regtest,
+    /// 210,000 elsewhere.
+    pub fn subsidy_halving_interval(&self) -> i32 {
+        match self {
+            Network::BSV_Regtest => 150,
+            _ => 210_000,
+        }
+    }
+
+    /// The block subsidy, in satoshis, at `height`
+    ///
+    /// As the node's `GetBlockSubsidy`: 50 coins, halved every
+    /// [`Network::subsidy_halving_interval`] blocks, and zero from the 64th
+    /// halving. A negative height is treated as 0.
+    pub fn block_subsidy(&self, height: i32) -> i64 {
+        let halvings = height.max(0) / self.subsidy_halving_interval();
+        if halvings >= 64 {
+            return 0;
+        }
+        5_000_000_000_i64 >> halvings
+    }
 }
 
 #[cfg(test)]
