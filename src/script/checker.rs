@@ -131,6 +131,10 @@ pub trait Checker {
     /// length plus [`STACK_ELEMENT_OVERHEAD`]. `consensus` is true under
     /// [`CONSENSUS_ONLY`]. `u64::MAX` means no limit.
     ///
+    /// Unlike [`ChronicleValidationContext::with_stack_memory_limits`] and the
+    /// Python keyword arguments, which read 0 as no limit as the node reads its
+    /// settings, 0 here is a limit of 0 bytes: only `u64::MAX` is no limit.
+    ///
     /// The default is the node's: [`DEFAULT_STACK_MEMORY_USAGE_POLICY`]
     /// (100 MB) in policy mode, and no limit in consensus mode. Before Genesis
     /// there is no limit, whatever this returns. A policy limit above the
@@ -139,6 +143,7 @@ pub trait Checker {
     /// [`STACK_ELEMENT_OVERHEAD`]: crate::script::STACK_ELEMENT_OVERHEAD
     /// [`CONSENSUS_ONLY`]: crate::script::CONSENSUS_ONLY
     /// [`DEFAULT_STACK_MEMORY_USAGE_POLICY`]: crate::script::DEFAULT_STACK_MEMORY_USAGE_POLICY
+    /// [`ChronicleValidationContext::with_stack_memory_limits`]: crate::chronicle::ChronicleValidationContext::with_stack_memory_limits
     fn max_stack_memory_usage(&self, consensus: bool) -> u64 {
         if consensus {
             crate::script::DEFAULT_STACK_MEMORY_USAGE_CONSENSUS

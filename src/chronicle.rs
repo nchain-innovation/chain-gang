@@ -139,7 +139,9 @@ pub struct ChronicleValidationContext<'a> {
     /// at the consensus limit. See [`Checker::max_stack_memory_usage`](crate::script::Checker::max_stack_memory_usage).
     pub stack_memory_policy_limit: Option<u64>,
     /// Stack memory limit in consensus mode, in bytes; `None` uses the node's
-    /// default, no limit, and so does 0.
+    /// default, no limit, and so does 0. With no limit a script can allocate
+    /// as much as it likes (`0 <i32::MAX> OP_NUM2BIN` takes 2 GiB), so set one
+    /// when validating untrusted transactions or blocks in consensus mode.
     pub stack_memory_consensus_limit: Option<u64>,
 }
 
