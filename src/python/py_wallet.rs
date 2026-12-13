@@ -23,10 +23,10 @@ use pbkdf2::pbkdf2;
 use sha2::Sha256;
 use std::num::NonZeroU32;
 
-/// Decode a compressed WIF private key to 32 raw bytes.
+/// Decode a WIF private key, compressed or uncompressed, to its 32 raw bytes.
 ///
-/// Uncompressed WIF (51 characters, no trailing `0x01` suffix) is not supported here;
-/// `bytes_to_wif` always emits compressed WIF.
+/// The compression flag is dropped; `bytes_to_wif` always emits compressed
+/// WIF.
 pub fn wif_to_bytes(wif: &str) -> Result<Vec<u8>, ChainGangError> {
     let (_, private_key) = wif_to_network_and_private_key(wif)?;
     let private_key_as_bytes = private_key.to_bytes();
@@ -35,10 +35,18 @@ pub fn wif_to_bytes(wif: &str) -> Result<Vec<u8>, ChainGangError> {
 
 /// Encode 32 private-key bytes as a compressed WIF (appends `0x01` suffix).
 pub fn bytes_to_wif(key_as_bytes: &[u8], prefix_as_bytes: u8) -> String {
+    encode_wif(key_as_bytes, prefix_as_bytes, true)
+}
+
+/// Encode 32 private-key bytes as WIF, with the `0x01` suffix that marks a
+/// compressed public key only if `compressed`.
+fn encode_wif(key_as_bytes: &[u8], prefix_as_bytes: u8, compressed: bool) -> String {
     let mut wif_bytes = Vec::new();
     wif_bytes.push(prefix_as_bytes);
     wif_bytes.extend_from_slice(key_as_bytes);
-    wif_bytes.push(0x01);
+    if compressed {
+        wif_bytes.push(0x01);
+    }
 
     // Encode in Base58 with checksum
     encode_base58_checksum(&wif_bytes)
@@ -88,12 +96,30 @@ fn wif_prefix(network: Network) -> Result<u8, ChainGangError> {
     }
 }
 
+/// WIF for `private_key` on `network`, with the compressed-key suffix only if
+/// `compressed`.
 pub fn network_and_private_key_to_wif(
     network: Network,
     private_key: SigningKey,
+    compressed: bool,
 ) -> Result<String, ChainGangError> {
     let prefix = wif_prefix(network)?;
-    Ok(bytes_to_wif(&private_key.to_bytes(), prefix))
+    Ok(encode_wif(&private_key.to_bytes(), prefix, compressed))
+}
+
+/// Hex-decodes a private key without quoting it in the error.
+///
+/// `hex`'s own error names the invalid character, which here is a character
+/// of the key, so give its position only (#286).
+fn private_key_from_hex(hexstr: &str) -> Result<Vec<u8>, ChainGangError> {
+    hex::decode(hexstr).map_err(|e| {
+        ChainGangError::BadData(match e {
+            hex::FromHexError::InvalidHexCharacter { index, .. } => {
+                format!("Invalid hex character at position {index}")
+            }
+            e => e.to_string(),
+        })
+    })
 }
 
 /// Decodes a base58 address to the 20-byte hash it carries.
@@ -102,13 +128,16 @@ pub fn network_and_private_key_to_wif(
 /// (regtest and STN share testnet's version bytes). Anything else with a valid
 /// checksum, such as a WIF private key, is an error rather than a "hash" of the
 /// wrong length that would build an unspendable locking script.
+///
+/// Errors never quote `address`: a WIF or xprv passed here by mistake would
+/// otherwise end up in the error text (#286).
 pub fn address_to_public_key_hash(address: &str) -> Result<Vec<u8>, ChainGangError> {
     let decoded = decode_base58_checksum(address)?;
     let (version, hash) = match decoded.split_first() {
         Some((version, hash)) if hash.len() == 20 => (*version, hash),
         _ => {
             return Err(ChainGangError::BadData(format!(
-                "Address '{address}' decodes to {} bytes, not a version byte and a 20-byte hash.",
+                "Address decodes to {} bytes, not a version byte and a 20-byte hash.",
                 decoded.len()
             )))
         }
@@ -118,7 +147,7 @@ pub fn address_to_public_key_hash(address: &str) -> Result<Vec<u8>, ChainGangErr
         .any(|n| version == n.addr_pubkeyhash_flag() || version == n.addr_script_flag());
     if !is_address_version {
         return Err(ChainGangError::BadData(format!(
-            "Address '{address}' has version byte {version:#04x}, which is not a P2PKH or P2SH address version."
+            "Address has version byte {version:#04x}, which is not a P2PKH or P2SH address version."
         )));
     }
     Ok(hash.to_vec())
@@ -246,28 +275,34 @@ impl PyWallet {
         Ok(pyscript)
     }
 
+    /// The public key the address uses: 33 bytes compressed, or 65 for a
+    /// wallet made from an uncompressed WIF.
     fn get_public_key_as_hexstr(&self) -> String {
-        let serial = self.wallet.public_key_serialize();
-        serial
-            .into_iter()
-            .map(|x| format!("{:02x}", x))
-            .collect::<Vec<_>>()
-            .join("")
+        hex::encode(self.wallet.public_key_bytes())
     }
 
     fn get_address(&self) -> PyResult<String> {
         Ok(self.wallet.get_address()?)
     }
 
+    /// The WIF for this key, compressed or not as the wallet's public key is,
+    /// so a wallet made from an uncompressed WIF gives that WIF back.
     fn to_wif(&self) -> PyResult<String> {
         Ok(network_and_private_key_to_wif(
             self.wallet.network,
             self.wallet.private_key.clone(),
+            self.wallet.compressed,
         )?)
     }
 
     fn get_network(&self) -> String {
         format!("{}", self.wallet.network)
+    }
+
+    /// Whether the public key, and so the address, is the compressed form.
+    /// False only for a wallet made from an uncompressed WIF.
+    fn is_compressed(&self) -> bool {
+        self.wallet.compressed
     }
 
     fn to_int(&self, py: Python<'_>) -> PyResult<Py<PyInt>> {
@@ -307,8 +342,10 @@ impl PyWallet {
 
     #[classmethod]
     fn from_hexstr(_cls: &Bound<'_, PyType>, network: &str, hexstr: &str) -> PyResult<Self> {
-        let key_bytes = hex::decode(hexstr).map_err(|e| ChainGangError::BadData(e.to_string()))?;
-        Ok(wallet_from_key_bytes(network, &key_bytes)?)
+        Ok(wallet_from_key_bytes(
+            network,
+            &private_key_from_hex(hexstr)?,
+        )?)
     }
 
     #[classmethod]
@@ -373,6 +410,34 @@ mod tests {
         let mut payload = vec![0x01];
         payload.extend_from_slice(&[0x5a; 20]);
         assert!(address_to_public_key_hash(&encode_base58_checksum(&payload)).is_err());
+    }
+
+    #[test]
+    fn address_to_public_key_hash_errors_do_not_echo_the_input() {
+        // A WIF passed where an address is expected: wrong length
+        let wif = bytes_to_wif(&[0x42u8; 32], MAIN_PRIVATE_KEY);
+        let err = address_to_public_key_hash(&wif).unwrap_err().to_string();
+        assert!(!err.contains(&wif), "error echoes the input: {err}");
+        assert!(err.contains("34 bytes"), "{err}");
+        // Right length, wrong version byte
+        let mut payload = vec![0x01];
+        payload.extend_from_slice(&[0x5a; 20]);
+        let input = encode_base58_checksum(&payload);
+        let err = address_to_public_key_hash(&input).unwrap_err().to_string();
+        assert!(!err.contains(&input), "error echoes the input: {err}");
+        assert!(err.contains("0x01"), "{err}");
+    }
+
+    #[test]
+    fn private_key_hex_errors_do_not_quote_the_character() {
+        let mut hexstr = "42".repeat(32);
+        hexstr.replace_range(20..21, "g");
+        let err = private_key_from_hex(&hexstr).unwrap_err().to_string();
+        assert!(!err.contains('g'), "error quotes the bad character: {err}");
+        assert!(err.contains("position 20"), "{err}");
+        // An odd length says nothing about the key's characters
+        assert!(private_key_from_hex("abc").is_err());
+        assert_eq!(private_key_from_hex(&"42".repeat(32)).unwrap(), [0x42; 32]);
     }
     use crate::util::hash160;
     use k256::SecretKey;
@@ -464,7 +529,7 @@ mod tests {
             let key_bytes = wif_to_bytes(&from_password).unwrap();
             let signing = SigningKey::from_slice(&key_bytes).unwrap();
             assert_eq!(
-                network_and_private_key_to_wif(net, signing).unwrap(),
+                network_and_private_key_to_wif(net, signing, true).unwrap(),
                 from_password,
                 "{net} encodes differently through the two constructors"
             );
@@ -479,13 +544,13 @@ mod tests {
         let key = SecretKey::from_slice(&[7u8; 32]).unwrap();
         let signing = SigningKey::from(key);
         let testnet =
-            network_and_private_key_to_wif(Network::BSV_Testnet, signing.clone()).unwrap();
+            network_and_private_key_to_wif(Network::BSV_Testnet, signing.clone(), true).unwrap();
         let regtest =
-            network_and_private_key_to_wif(Network::BSV_Regtest, signing.clone()).unwrap();
+            network_and_private_key_to_wif(Network::BSV_Regtest, signing.clone(), true).unwrap();
         assert_eq!(regtest, testnet);
         assert_ne!(
             regtest,
-            network_and_private_key_to_wif(Network::BSV_Mainnet, signing).unwrap()
+            network_and_private_key_to_wif(Network::BSV_Mainnet, signing, true).unwrap()
         );
     }
 
@@ -494,7 +559,7 @@ mod tests {
         let signing = SigningKey::from(SecretKey::from_slice(&[7u8; 32]).unwrap());
         for net in [Network::BSV_STN, Network::BTC_Mainnet, Network::BCH_Testnet] {
             assert!(
-                network_and_private_key_to_wif(net, signing.clone()).is_err(),
+                network_and_private_key_to_wif(net, signing.clone(), true).is_err(),
                 "{net} should be rejected"
             );
         }

@@ -1,4 +1,5 @@
-use crate::messages::{Payload, Tx, MAX_SATOSHIS};
+use crate::messages::tx::total_output_value;
+use crate::messages::{Payload, Tx};
 use crate::util::{var_int, ChainGangError, Hash256, Serializable};
 use std::io;
 use std::io::{Read, Write};
@@ -28,20 +29,7 @@ impl Blocktxn {
             }
 
             // Each output value, as well as the total, must be in legal money range
-            let mut total_out = 0;
-            for tx_out in tx.outputs.iter() {
-                if tx_out.satoshis < 0 {
-                    return Err(ChainGangError::BadData(
-                        "tx_out satoshis negative".to_string(),
-                    ));
-                }
-                total_out += tx_out.satoshis;
-            }
-            if total_out > MAX_SATOSHIS {
-                return Err(ChainGangError::BadData(
-                    "Total out exceeds max satoshis".to_string(),
-                ));
-            }
+            total_output_value(&tx.outputs)?;
         }
         Ok(())
     }

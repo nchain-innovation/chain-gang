@@ -1,3 +1,4 @@
+use crate::network::Network;
 use crate::util::{sha256d, ChainGangError, Hash256, Serializable};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::cmp::min;
@@ -42,45 +43,112 @@ impl BlockHeader {
         sha256d(&v)
     }
 
-    /// Checks that the block header is valid
+    /// Checks the header as the node's `CheckBlockHeader` and the timestamp
+    /// part of `ContextualCheckBlockHeader`
+    ///
+    /// In the node's order:
+    /// - The proof of work: [`BlockHeader::check_proof_of_work`] for
+    ///   `network`, on the header's own hash (`high-hash`).
+    /// - The timestamp must be later than the median time past: the median
+    ///   timestamp of the last 11 of `prev_headers` (fewer if fewer are
+    ///   given), which should be in chain order and end with this header's
+    ///   parent (`time-too-old`). With no `prev_headers` there is no median
+    ///   and the timestamp is not checked, which is right only for a genesis
+    ///   header.
+    ///
+    /// Not checked, because they need more than these arguments: that `bits`
+    /// is the target the chain requires (`bad-diffbits`, which needs the
+    /// difficulty adjustment rules), that the timestamp is no more than two
+    /// hours ahead of network time (`time-too-new`), that the version is at
+    /// least 2, 3 or 4 from the BIP34, BIP66 and BIP65 heights
+    /// (`bad-version`, which needs the height), that the header is not on a
+    /// fork older than the last checkpoint, and that `prev_hash` links to
+    /// `prev_headers`.
     pub fn validate(
         &self,
-        hash: &Hash256,
+        network: Network,
         prev_headers: &[BlockHeader],
     ) -> Result<(), ChainGangError> {
-        // Timestamp > median timestamp of last 11 blocks
-        if !prev_headers.is_empty() {
-            let h = &prev_headers[prev_headers.len() - min(prev_headers.len(), 11)..];
-            let mut timestamps: Vec<u32> = h.iter().map(|x| x.timestamp).collect();
-            timestamps.sort();
-            if self.timestamp < timestamps[timestamps.len() / 2] {
-                let msg = format!("Timestamp is too old: {}", self.timestamp);
-                return Err(ChainGangError::BadData(msg));
+        self.check_proof_of_work(network)?;
+        if let Some(median) = median_time_past(prev_headers) {
+            if self.timestamp <= median {
+                return Err(ChainGangError::BadData(format!(
+                    "Timestamp {} is not after the median time past {median} (time-too-old)",
+                    self.timestamp
+                )));
             }
         }
-
-        // POW
-        let target = self.difficulty_target()?;
-        if hash > &target {
-            return Err(ChainGangError::BadData("Invalid POW".to_string()));
-        }
-
         Ok(())
     }
 
-    /// Calculates the target difficulty hash
-    fn difficulty_target(&self) -> Result<Hash256, ChainGangError> {
-        let exp = (self.bits >> 24) as usize;
-        if !(3..=32).contains(&exp) {
-            let msg = format!("Difficulty exponent out of range: {:?}", self.bits);
-            return Err(ChainGangError::BadArgument(msg));
+    /// Checks the header's proof of work, as the node's `CheckProofOfWork`
+    ///
+    /// The compact target in `bits` must decode as the node's `SetCompact`
+    /// does to a positive target no easier than the network's
+    /// [`Network::pow_limit`], and the header's own hash must not exceed it.
+    /// This does not check that `bits` is the target the chain requires at
+    /// this height (difficulty adjustment), which needs the previous headers.
+    pub fn check_proof_of_work(&self, network: Network) -> Result<(), ChainGangError> {
+        let target = compact_target(self.bits).ok_or_else(|| {
+            ChainGangError::BadData(format!(
+                "Bad compact target {:#010x} (high-hash)",
+                self.bits
+            ))
+        })?;
+        if target > network.pow_limit() {
+            return Err(ChainGangError::BadData(format!(
+                "Target {:#010x} is easier than the network allows (high-hash)",
+                self.bits
+            )));
         }
-        let mut difficulty = [0_u8; 32];
-        difficulty[exp - 1] = ((self.bits >> 16) & 0xff) as u8;
-        difficulty[exp - 2] = ((self.bits >> 8) & 0xff) as u8;
-        difficulty[exp - 3] = (self.bits & 0xff) as u8;
-        Ok(Hash256(difficulty))
+        if self.hash() > target {
+            return Err(ChainGangError::BadData(
+                "Proof of work failed (high-hash)".to_string(),
+            ));
+        }
+        Ok(())
     }
+}
+
+/// The median timestamp of the last 11 headers, as the node's
+/// `GetMedianTimePast`, or `None` for no headers
+fn median_time_past(prev_headers: &[BlockHeader]) -> Option<u32> {
+    let last = &prev_headers[prev_headers.len() - min(prev_headers.len(), 11)..];
+    let mut timestamps: Vec<u32> = last.iter().map(|h| h.timestamp).collect();
+    timestamps.sort_unstable();
+    timestamps.get(timestamps.len() / 2).copied()
+}
+
+/// Decodes a compact target as the node's `arith_uint256::SetCompact`
+///
+/// Returns `None` for a target the node's `CheckProofOfWork` rejects as out
+/// of range: negative (sign bit set with a non-zero mantissa), zero, or
+/// overflowing 256 bits.
+fn compact_target(bits: u32) -> Option<Hash256> {
+    let size = (bits >> 24) as usize;
+    let mut word = bits & 0x007f_ffff;
+    if word != 0 && bits & 0x0080_0000 != 0 {
+        return None;
+    }
+    if word != 0 && (size > 34 || (word > 0xff && size > 33) || (word > 0xffff && size > 32)) {
+        return None;
+    }
+    let mut target = [0u8; 32];
+    if size <= 3 {
+        word >>= 8 * (3 - size);
+        target[..3].copy_from_slice(&word.to_le_bytes()[..3]);
+    } else {
+        for (i, byte) in word.to_le_bytes()[..3].iter().enumerate() {
+            // The overflow check above leaves only zero bytes past the end.
+            if let Some(t) = target.get_mut(size - 3 + i) {
+                *t = *byte;
+            }
+        }
+    }
+    if target == [0u8; 32] {
+        return None;
+    }
+    Some(Hash256(target))
 }
 
 impl Serializable<BlockHeader> for BlockHeader {
@@ -116,6 +184,58 @@ impl Serializable<BlockHeader> for BlockHeader {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn compact_target_decodes_as_the_node() {
+        let t = |bits| compact_target(bits).map(|h| h.encode());
+        assert_eq!(
+            t(0x1d00ffff).unwrap(),
+            "00000000ffff0000000000000000000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            t(0x207fffff).unwrap(),
+            "7fffff0000000000000000000000000000000000000000000000000000000000"
+        );
+        // Sizes of 3 or less shift the mantissa right.
+        assert_eq!(t(0x03123456).unwrap(), format!("{:064x}", 0x123456));
+        assert_eq!(t(0x02123456).unwrap(), format!("{:064x}", 0x1234));
+        assert_eq!(t(0x01123456).unwrap(), format!("{:064x}", 0x12));
+        // At size 33 a two-byte mantissa still fits in 256 bits; three bytes
+        // do not.
+        assert!(t(0x2100ffff).is_some());
+        assert!(t(0x2101ffff).is_none());
+        // At size 34 only a one-byte mantissa fits.
+        assert!(t(0x220000ff).is_some());
+        assert!(t(0x220001ff).is_none());
+        // Negative, zero and overflowing targets are refused.
+        for bits in [
+            0x1d80ffff_u32,
+            0,
+            0x1d000000,
+            0x01003456,
+            0x23000001,
+            0x22000100,
+        ] {
+            assert!(t(bits).is_none(), "{bits:#010x}");
+        }
+    }
+
+    #[test]
+    fn genesis_headers_meet_their_network_limits() {
+        use crate::network::Network::*;
+        for net in [BSV_Mainnet, BSV_Testnet, BSV_STN, BSV_Regtest] {
+            net.genesis_block()
+                .header
+                .check_proof_of_work(net)
+                .unwrap_or_else(|e| panic!("{net:?}: {e}"));
+        }
+        // Regtest's target is far easier than mainnet allows.
+        assert!(BSV_Regtest
+            .genesis_block()
+            .header
+            .check_proof_of_work(BSV_Mainnet)
+            .is_err());
+    }
 
     #[test]
     fn write_read() {
@@ -185,18 +305,18 @@ mod tests {
             bits: 0x1a44b9f2,
             nonce: 0x9546a142,
         };
-        assert!(valid.validate(&valid.hash(), &headers).is_ok());
+        assert!(valid.validate(Network::BSV_Mainnet, &headers).is_ok());
 
         // Bad timestamp
         let h = valid.clone();
         for header in headers.iter_mut() {
             header.timestamp = valid.timestamp + 1;
         }
-        assert!(h.validate(&h.hash(), &headers).is_err());
+        assert!(h.validate(Network::BSV_Mainnet, &headers).is_err());
 
         // Bad POW
         let mut h = valid.clone();
         h.nonce = 0;
-        assert!(h.validate(&h.hash(), &headers).is_err());
+        assert!(h.validate(Network::BSV_Mainnet, &[]).is_err());
     }
 }

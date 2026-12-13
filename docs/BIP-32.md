@@ -11,11 +11,13 @@ Python class reference: [Python-API.md](Python-API.md#hdwallet). Rust API: `chai
 | Seed | 64-byte output of BIP-39 PBKDF2 (or any ≥16-byte seed for BIP-32 master) |
 | `xprv` / `xpub` | Base58 extended private / public keys |
 | Path `m/...` | Private derivation from master `xprv` (hardened steps allowed) |
-| Path `M/...` | Public derivation from `xpub` (no hardened children) |
+| Path `M/...` | Public derivation from an `xpub`, or from an `xprv`'s public key (no hardened children). `M` alone on an `xprv` gives its `xpub` |
 | `HdWallet` | Full wallet — derive signing keys and addresses |
 | `HdWatchWallet` | Watch-only from account-level `xpub` — addresses only |
 
 Invalid BIP-32 child indices are skipped automatically (next index is tried per the spec).
+
+Decoding an `xprv`/`xpub`, building an `HdWallet` or `HdWatchWallet` from an extended key, and deriving from one (`derive_extended_key`, `derive_private_key`, `derive_public_key`) check the key as BIP-32 requires: a known version, a private key in `[1, n-1]` with a `0x00` prefix, a public key on the curve, and a zero parent fingerprint and index at depth 0. Invalid keys are rejected.
 
 ## Rust
 
@@ -49,6 +51,12 @@ let same_addr = watch.address_at(true, 0)?;
 // Gap-limit scan (e.g. 20 unused indices after last used)
 let used = watch.scan_addresses(true, 20, |a| a == &addr)?;
 ```
+
+### BIP-39 mnemonics
+
+- A mnemonic must have 12, 15, 18, 21 or 24 words (`BIP39_WORD_COUNTS`). `mnemonic_encode` accepts only 16, 20, 24, 28 or 32 bytes of entropy (`BIP39_ENTROPY_LENGTHS`), returns a `Result`, and needs a 2048-word list.
+- The mnemonic and passphrase are NFKD-normalised, as BIP-39 requires, so composed and decomposed input (for example `é` as U+00E9 or as `e` + U+0301) give the same seed and match the wordlists. `mnemonic_parse` returns the words in NFKD form.
+- `mnemonic_to_seed_validated` and `HdWallet::from_mnemonic` derive the seed from the validated words joined by single spaces, so extra spaces, tabs, newlines or the Japanese ideographic space between words do not change it. `mnemonic_to_seed` does not validate and hashes its input as given, after NFKD.
 
 Core helpers without `HdWallet`:
 

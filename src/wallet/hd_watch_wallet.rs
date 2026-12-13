@@ -33,12 +33,15 @@ impl HdWatchWallet {
     }
 
     /// Creates a watch-only wallet from a master extended public key.
+    ///
+    /// The key is checked with [`ExtendedKey::validate`].
     pub fn from_master(master: ExtendedKey) -> Result<Self, ChainGangError> {
         if master.key_type()? != ExtendedKeyType::Public {
             return Err(ChainGangError::BadArgument(
                 "HdWatchWallet requires an extended public key".to_string(),
             ));
         }
+        master.validate()?;
         Ok(HdWatchWallet { master })
     }
 
@@ -135,6 +138,29 @@ mod tests {
 
     fn test_seed() -> Vec<u8> {
         hex::decode("000102030405060708090a0b0c0d0e0f").unwrap()
+    }
+
+    #[test]
+    fn from_master_validates_the_key() {
+        let hd = HdWallet::from_seed(Network::BSV_Mainnet, &test_seed()).unwrap();
+        let account_xpub = hd
+            .derive_path("m/0'")
+            .unwrap()
+            .extended_public_key()
+            .unwrap();
+        assert!(HdWatchWallet::from_master(account_xpub).is_ok());
+        // x = 0 is not on the curve
+        let mut k = account_xpub;
+        k.0[46..].fill(0);
+        assert!(HdWatchWallet::from_master(k).is_err());
+        // Key prefix 0x04
+        let mut k = account_xpub;
+        k.0[45] = 0x04;
+        assert!(HdWatchWallet::from_master(k).is_err());
+        // Depth 0 with a non-zero index
+        let mut k = hd.master().extended_public_key().unwrap();
+        k.0[12] = 1;
+        assert!(HdWatchWallet::from_master(k).is_err());
     }
 
     #[test]
