@@ -25,6 +25,7 @@
 //!
 use crate::network::Network;
 use crate::util::{sha256d, ChainGangError, Hash160};
+use crate::wallet::base58_checksum::base58_decode_error;
 
 /// Address type which is either P2PKH or P2SH
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +62,7 @@ pub fn addr_decode(
     // We will check the private key size later.
     let v = bs58::decode(input)
         .into_vec()
-        .map_err(|e| ChainGangError::Base58Error(format!("{e:?}")))?;
+        .map_err(base58_decode_error)?;
     if v.len() < 6 {
         let msg = format!("Base58 address not long enough: {}", v.len());
         return Err(ChainGangError::BadData(msg));
@@ -72,8 +73,11 @@ pub fn addr_decode(
     let v1 = &v[v.len() - 4..v.len()];
     let cs = sha256d(v0).0;
     if v1[0] != cs[0] || v1[1] != cs[1] || v1[2] != cs[2] || v1[3] != cs[3] {
-        let msg = format!("Bad checksum: {:?} != {:?}", &cs[..4], v1);
-        return Err(ChainGangError::BadData(msg));
+        // Don't print either checksum: a WIF passed here by mistake makes the
+        // computed one a value derived from the private key (#286).
+        return Err(ChainGangError::BadData(
+            "Base58 address checksum does not match.".to_string(),
+        ));
     }
 
     // Extract address type

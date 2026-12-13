@@ -19,7 +19,7 @@ use super::push::{
 use super::rules::{
     count_pregenesis_op, enforces_policy_rules, max_script_num_length,
     max_script_num_result_length, peek_locktime_operand, pop_bigint_for_eval, pop_bool_for_if,
-    pop_num_for_eval, substr_error, tx_enforces_malleability_rules, verif_branch_exec,
+    pop_size_operand, substr_error, tx_enforces_malleability_rules, verif_branch_exec,
 };
 use super::script_code::{checksig_script_code, multisig_script_code, TwoPhaseEvalContext};
 use super::{
@@ -272,23 +272,15 @@ pub fn core_eval<T: Checker>(
                 stack.push(copy);
             }
             OP_PICK => {
-                let n = pop_num_for_eval(&mut stack, policy)?;
-                if n < 0 {
-                    let msg = "OP_PICK failed, n negative".to_string();
-                    return Err(ChainGangError::ScriptError(msg));
-                }
-                check_stack_size(n as usize + 1, &stack)?;
-                let copy = stack[stack.len() - n as usize - 1].clone();
+                let n = pop_size_operand(&mut stack, max_num_len, policy, "OP_PICK")?;
+                check_stack_size(n.saturating_add(1), &stack)?;
+                let copy = stack[stack.len() - n - 1].clone();
                 stack.push(copy);
             }
             OP_ROLL => {
-                let n = pop_num_for_eval(&mut stack, policy)?;
-                if n < 0 {
-                    let msg = "OP_ROLL failed, n negative".to_string();
-                    return Err(ChainGangError::ScriptError(msg));
-                }
-                check_stack_size(n as usize + 1, &stack)?;
-                let index = stack.len() - n as usize - 1;
+                let n = pop_size_operand(&mut stack, max_num_len, policy, "OP_ROLL")?;
+                check_stack_size(n.saturating_add(1), &stack)?;
+                let index = stack.len() - n - 1;
                 let item = stack.remove(index);
                 stack.push(item);
             }
@@ -371,23 +363,23 @@ pub fn core_eval<T: Checker>(
             }
             OP_SPLIT => {
                 check_stack_size(2, &stack)?;
-                let n = pop_num_for_eval(&mut stack, policy)?;
+                let n = pop_size_operand(&mut stack, max_num_len, policy, "OP_SPLIT")?;
                 let x = stack.pop().unwrap();
-                if n < 0 {
-                    let msg = "OP_SPLIT failed, n negative".to_string();
-                    return Err(ChainGangError::ScriptError(msg));
-                } else if n > x.len() as i32 {
+                // The node also rejects a position past i32::MAX
+                // (interpreter.cpp OP_SPLIT). Only an element over 2 GiB can
+                // reach it, so no test covers this clause.
+                if n > x.len() || n > i32::MAX as usize {
                     let msg = "OP_SPLIT failed, n out of range".to_string();
                     return Err(ChainGangError::ScriptError(msg));
                 } else if n == 0 {
                     stack.push(encode_num(0)?);
                     stack.push(x);
-                } else if n as usize == x.len() {
+                } else if n == x.len() {
                     stack.push(x);
                     stack.push(encode_num(0)?);
                 } else {
-                    stack.push(x[..n as usize].to_vec());
-                    stack.push(x[n as usize..].to_vec());
+                    stack.push(x[..n].to_vec());
+                    stack.push(x[n..].to_vec());
                 }
             }
             OP_SUBSTR => {
@@ -511,23 +503,27 @@ pub fn core_eval<T: Checker>(
             }
             OP_LSHIFT => {
                 check_stack_size(2, &stack)?;
-                let n = pop_num_for_eval(&mut stack, policy)?;
-                if n < 0 {
-                    let msg = "n must be non-negative".to_string();
-                    return Err(ChainGangError::ScriptError(msg));
-                }
+                let n = pop_size_operand(&mut stack, max_num_len, policy, "OP_LSHIFT")?;
                 let v = stack.pop().unwrap();
-                stack.push(lshift(&v, n as usize));
+                // A shift past every bit clears the value, as the node's
+                // `n >= values.size() * 8` arm does.
+                if n >= v.len().saturating_mul(8) {
+                    stack.push(vec![0; v.len()]);
+                } else {
+                    stack.push(lshift(&v, n));
+                }
             }
             OP_RSHIFT => {
                 check_stack_size(2, &stack)?;
-                let n = pop_num_for_eval(&mut stack, policy)?;
-                if n < 0 {
-                    let msg = "n must be non-negative".to_string();
-                    return Err(ChainGangError::ScriptError(msg));
-                }
+                let n = pop_size_operand(&mut stack, max_num_len, policy, "OP_RSHIFT")?;
                 let v = stack.pop().unwrap();
-                stack.push(rshift(&v, n as usize));
+                // A shift past every bit clears the value, as the node's
+                // `n >= values.size() * 8` arm does.
+                if n >= v.len().saturating_mul(8) {
+                    stack.push(vec![0; v.len()]);
+                } else {
+                    stack.push(rshift(&v, n));
+                }
             }
             OP_EQUAL => {
                 check_stack_size(2, &stack)?;
@@ -751,12 +747,13 @@ pub fn core_eval<T: Checker>(
                 check_stack_size(2, &stack)?;
                 let size = pop_bigint_for_eval(&mut stack, max_num_len, policy)?;
                 // Before Genesis the node caps the size at its 520-byte element
-                // limit. After Genesis chain-gang keeps it to the script number
-                // limit, short of the node's i32::MAX.
+                // limit, and after it at i32::MAX. chain-gang capped it at the
+                // script number limit after Genesis, so it rejected `0
+                // 750001 NUM2BIN`, which the node accepts (#280).
                 let max_size = if pregenesis {
                     MAX_SCRIPT_ELEMENT_SIZE_PREGENESIS
                 } else {
-                    max_num_len
+                    i32::MAX as usize
                 };
                 let size = match size.to_usize() {
                     Some(size) if size <= max_size => size,
