@@ -58,6 +58,7 @@
 
 mod addr;
 mod authch;
+mod authresp;
 mod block;
 mod block_header;
 mod block_locator;
@@ -80,6 +81,7 @@ mod out_point;
 mod ping;
 mod protoconf;
 mod reject;
+mod revokemid;
 mod send_cmpct;
 mod sigops;
 mod streamack;
@@ -110,10 +112,10 @@ pub use self::inv_vect::{
 };
 pub use self::merkle_block::MerkleBlock;
 pub use self::message::{
-    commands, Message, Payload, MAX_GETBLOCKTXN_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE,
-    MAX_TX_PAYLOAD_SIZE, NO_CHECKSUM,
+    commands, Message, Payload, SendLimits, MAX_GETBLOCKTXN_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE,
+    MAX_PROTOCONF_PAYLOAD_SIZE, MAX_TX_PAYLOAD_SIZE, NO_CHECKSUM,
 };
-pub use self::message_header::MessageHeader;
+pub use self::message_header::{ExtendedMessageHeader, MessageHeader};
 pub use self::node_addr::NodeAddr;
 pub use self::node_addr_ex::NodeAddrEx;
 pub use self::out_point::{OutPoint, COINBASE_OUTPOINT_HASH, COINBASE_OUTPOINT_INDEX};
@@ -132,11 +134,15 @@ pub use self::tx::{Tx, MAX_SATOSHIS};
 pub use self::tx_in::TxIn;
 pub use self::tx_out::TxOut;
 pub use self::version::{
-    Version, MIN_SUPPORTED_PROTOCOL_VERSION, NODE_BITCOIN_CASH, NODE_NETWORK, NODE_NONE,
-    PROTOCOL_VERSION, UNKNOWN_IP,
+    Version, EXTENDED_PAYLOAD_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION, NODE_BITCOIN_CASH,
+    NODE_NETWORK, NODE_NONE, PROTOCOL_VERSION, UNKNOWN_IP,
 };
 
 pub use self::authch::Authch;
+pub use self::authresp::{
+    Authresp, AUTHRESP_MAX_SIGNATURE_LENGTH, AUTHRESP_MIN_SIGNATURE_LENGTH,
+    AUTHRESP_PUBLIC_KEY_LENGTH,
+};
 pub use self::blocktxn::Blocktxn;
 pub use self::cmpctblock::{Cmpctblock, PrefilledTransaction};
 pub use self::createstrm::{
@@ -144,5 +150,9 @@ pub use self::createstrm::{
     UUID_ASSOCIATION_ID_LENGTH,
 };
 pub use self::getblocktxn::Getblocktxn;
-pub use self::protoconf::Protoconf;
+pub use self::protoconf::{
+    Protoconf, DEFAULT_STREAM_POLICY, MAX_STREAM_POLICIES_LENGTH, MIN_MAX_RECV_PAYLOAD_LENGTH,
+    PROTOCONF_NUMBER_OF_FIELDS,
+};
+pub use self::revokemid::{Revokemid, REVOKEMID_KEY_LENGTH, REVOKEMID_VERSION};
 pub use self::streamack::Streamack;

@@ -10,8 +10,14 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io;
 use std::io::{Read, Write};
 
-/// Protocol version supported by this library
-pub const PROTOCOL_VERSION: u32 = 70015;
+/// Protocol version supported by this library: the node's (bitcoin-sv
+/// v1.2.3 `version.h`)
+pub const PROTOCOL_VERSION: u32 = 70016;
+
+/// The first protocol version that reads `extmsg`, the extended message
+/// header for payloads over `u32::MAX` bytes (the node's
+/// `EXTENDED_PAYLOAD_VERSION`)
+pub const EXTENDED_PAYLOAD_VERSION: u32 = 70016;
 
 /// Minimum protocol version supported by this library
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 70001;
