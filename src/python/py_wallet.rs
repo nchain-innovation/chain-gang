@@ -8,8 +8,8 @@ use crate::{
     transaction::sighash::{SIGHASH_ALL, SIGHASH_FORKID},
     util::ChainGangError,
     wallet::{
-        base58_checksum::{decode_base58_checksum, encode_base58_checksum},
-        wallet::{wif_to_network_and_private_key, Wallet, MAIN_PRIVATE_KEY, TEST_PRIVATE_KEY},
+        base58_checksum::decode_base58_checksum,
+        wallet::{encode_wif_bytes, wif_prefix, wif_to_network_and_private_key, Wallet},
     },
 };
 use k256::{ecdsa::SigningKey, elliptic_curve::Generate};
@@ -35,21 +35,7 @@ pub fn wif_to_bytes(wif: &str) -> Result<Vec<u8>, ChainGangError> {
 
 /// Encode 32 private-key bytes as a compressed WIF (appends `0x01` suffix).
 pub fn bytes_to_wif(key_as_bytes: &[u8], prefix_as_bytes: u8) -> String {
-    encode_wif(key_as_bytes, prefix_as_bytes, true)
-}
-
-/// Encode 32 private-key bytes as WIF, with the `0x01` suffix that marks a
-/// compressed public key only if `compressed`.
-fn encode_wif(key_as_bytes: &[u8], prefix_as_bytes: u8, compressed: bool) -> String {
-    let mut wif_bytes = Vec::new();
-    wif_bytes.push(prefix_as_bytes);
-    wif_bytes.extend_from_slice(key_as_bytes);
-    if compressed {
-        wif_bytes.push(0x01);
-    }
-
-    // Encode in Base58 with checksum
-    encode_base58_checksum(&wif_bytes)
+    encode_wif_bytes(key_as_bytes, prefix_as_bytes, true)
 }
 
 /// Derives a WIF private key from `password` and `nonce` for `network`.
@@ -75,36 +61,6 @@ pub fn generate_wif(
     .expect("HMAC can be initialized with any key length");
 
     Ok(bytes_to_wif(&dk, prefix))
-}
-
-/// WIF version byte for `network`, or an error where the crate defines none.
-///
-/// The single place the mapping lives, so the two WIF constructors cannot drift
-/// apart on what a network means.
-fn wif_prefix(network: Network) -> Result<u8, ChainGangError> {
-    match network {
-        Network::BSV_Mainnet => Ok(MAIN_PRIVATE_KEY),
-        // Regtest uses testnet's WIF version byte, as it does for addresses
-        Network::BSV_Testnet | Network::BSV_Regtest => Ok(TEST_PRIVATE_KEY),
-        Network::BSV_STN
-        | Network::BTC_Mainnet
-        | Network::BTC_Testnet
-        | Network::BCH_Mainnet
-        | Network::BCH_Testnet => Err(ChainGangError::BadData(format!(
-            "{network} does not correspond to a known network."
-        ))),
-    }
-}
-
-/// WIF for `private_key` on `network`, with the compressed-key suffix only if
-/// `compressed`.
-pub fn network_and_private_key_to_wif(
-    network: Network,
-    private_key: SigningKey,
-    compressed: bool,
-) -> Result<String, ChainGangError> {
-    let prefix = wif_prefix(network)?;
-    Ok(encode_wif(&private_key.to_bytes(), prefix, compressed))
 }
 
 /// Hex-decodes a private key without quoting it in the error.
@@ -288,11 +244,7 @@ impl PyWallet {
     /// The WIF for this key, compressed or not as the wallet's public key is,
     /// so a wallet made from an uncompressed WIF gives that WIF back.
     fn to_wif(&self) -> PyResult<String> {
-        Ok(network_and_private_key_to_wif(
-            self.wallet.network,
-            self.wallet.private_key.clone(),
-            self.wallet.compressed,
-        )?)
+        Ok(self.wallet.to_wif()?)
     }
 
     fn get_network(&self) -> String {
@@ -375,6 +327,8 @@ impl PyWallet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallet::base58_checksum::encode_base58_checksum;
+    use crate::wallet::{encode_wif, MAIN_PRIVATE_KEY};
 
     #[test]
     fn address_with_empty_payload_is_an_error() {
@@ -502,9 +456,9 @@ mod tests {
 
     #[test]
     fn generate_wif_rejects_networks_with_no_prefix() {
-        // Previously these produced a mainnet key without complaint
+        // Previously these produced a mainnet key without complaint. STN is
+        // not among them: it shares testnet's prefix, as in the node (#317).
         for net in [
-            Network::BSV_STN,
             Network::BTC_Mainnet,
             Network::BTC_Testnet,
             Network::BCH_Mainnet,
@@ -523,13 +477,14 @@ mod tests {
         for net in [
             Network::BSV_Mainnet,
             Network::BSV_Testnet,
+            Network::BSV_STN,
             Network::BSV_Regtest,
         ] {
             let from_password = generate_wif("pw", "nonce", net).unwrap();
             let key_bytes = wif_to_bytes(&from_password).unwrap();
             let signing = SigningKey::from_slice(&key_bytes).unwrap();
             assert_eq!(
-                network_and_private_key_to_wif(net, signing, true).unwrap(),
+                encode_wif(&signing, net, true).unwrap(),
                 from_password,
                 "{net} encodes differently through the two constructors"
             );
@@ -543,23 +498,21 @@ mod tests {
         // catch-all and this returned an error instead.
         let key = SecretKey::from_slice(&[7u8; 32]).unwrap();
         let signing = SigningKey::from(key);
-        let testnet =
-            network_and_private_key_to_wif(Network::BSV_Testnet, signing.clone(), true).unwrap();
-        let regtest =
-            network_and_private_key_to_wif(Network::BSV_Regtest, signing.clone(), true).unwrap();
+        let testnet = encode_wif(&signing.clone(), Network::BSV_Testnet, true).unwrap();
+        let regtest = encode_wif(&signing.clone(), Network::BSV_Regtest, true).unwrap();
         assert_eq!(regtest, testnet);
         assert_ne!(
             regtest,
-            network_and_private_key_to_wif(Network::BSV_Mainnet, signing, true).unwrap()
+            encode_wif(&signing, Network::BSV_Mainnet, true).unwrap()
         );
     }
 
     #[test]
     fn networks_without_a_wif_prefix_are_rejected() {
         let signing = SigningKey::from(SecretKey::from_slice(&[7u8; 32]).unwrap());
-        for net in [Network::BSV_STN, Network::BTC_Mainnet, Network::BCH_Testnet] {
+        for net in [Network::BTC_Mainnet, Network::BCH_Testnet] {
             assert!(
-                network_and_private_key_to_wif(net, signing.clone(), true).is_err(),
+                encode_wif(&signing.clone(), net, true).is_err(),
                 "{net} should be rejected"
             );
         }
