@@ -841,6 +841,20 @@ impl Checker for MockChecker {
     }
 }
 
+/// A script evaluated on its own is not held to the node's 500 kB mempool
+/// policy, which transaction validation applies (tests/script_size_policy.rs)
+#[test]
+fn bare_evaluation_has_no_script_size_policy() {
+    let mut script = vec![OP_1, OP_RETURN];
+    script.resize(500_001, 0);
+    eval(
+        &script,
+        &mut crate::script::TransactionlessChecker {},
+        NO_FLAGS,
+    )
+    .unwrap();
+}
+
 fn pass_with_version(script: &[u8], version: i32) {
     let mut c = MockChecker::with_tx_version(version);
     assert!(eval(script, &mut c, NO_FLAGS).is_ok());

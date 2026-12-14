@@ -431,6 +431,8 @@ impl Tx {
                     .and_then(|ctx| ctx.stack_memory_policy_limit),
                 stack_memory_consensus_limit: explicit_context
                     .and_then(|ctx| ctx.stack_memory_consensus_limit),
+                script_size_policy_limit: explicit_context
+                    .and_then(|ctx| ctx.script_size_policy_limit),
             };
 
             let era_flags = if pregenesis_utxo {
