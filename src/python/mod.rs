@@ -3,6 +3,7 @@ use pyo3::{prelude::*, types::PyBytes};
 
 mod py_hd_wallet;
 mod py_script;
+mod py_spv;
 mod py_stack;
 mod py_tx;
 mod py_wallet;
@@ -17,6 +18,7 @@ use crate::{
             PyHdWatchWallet,
         },
         py_script::PyScript,
+        py_spv::{PyBeef, PyMerklePath, PyTscProof},
         py_stack::{decode_num_stack, PyStack},
         py_tx::{PyTx, PyTxIn, PyTxOut},
         py_wallet::{
@@ -490,6 +492,10 @@ fn chain_gang(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHdWatchWallet>()?;
     // stack class
     m.add_class::<PyStack>()?;
+    // SPV proofs
+    m.add_class::<PyTscProof>()?;
+    m.add_class::<PyMerklePath>()?;
+    m.add_class::<PyBeef>()?;
 
     // Script-number-length limits — defined once here in the Rust core; the
     // pure-Python engine imports these (see engine/util.py) so they can't drift.
