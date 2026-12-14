@@ -81,6 +81,7 @@ mod ping;
 mod protoconf;
 mod reject;
 mod send_cmpct;
+mod sigops;
 mod streamack;
 mod tx;
 #[cfg(test)]
@@ -122,6 +123,9 @@ pub use self::reject::{
     REJECT_INVALID, REJECT_MALFORMED, REJECT_NONSTANDARD, REJECT_OBSOLETE,
 };
 pub use self::send_cmpct::SendCmpct;
+pub use self::sigops::{
+    MAX_BLOCK_SIGOPS_PER_MB_BEFORE_GENESIS, MAX_TX_SIGOPS_COUNT_BEFORE_GENESIS,
+};
 #[cfg(feature = "interface")]
 pub(crate) use self::tx::money_range;
 pub use self::tx::{Tx, MAX_SATOSHIS};

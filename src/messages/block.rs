@@ -1,5 +1,11 @@
+use crate::messages::block_header::median_time_past;
+use crate::messages::sigops::{
+    max_block_sigops_before_genesis, p2sh_sigops, tx_legacy_sigops,
+    MAX_TX_SIGOPS_COUNT_BEFORE_GENESIS,
+};
 use crate::messages::{BlockHeader, OutPoint, Payload, Tx, TxOut, MAX_SATOSHIS};
 use crate::network::Network;
+use crate::script::Script;
 use crate::util::{
     bounded_capacity, sha256d, var_int, ChainGangError, Hash256, Serializable,
     BITCOIN_CASH_FORK_HEIGHT_MAINNET, BITCOIN_CASH_FORK_HEIGHT_TESTNET,
@@ -24,6 +30,14 @@ pub const MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS: usize = 1_000_000;
 /// Largest transaction, in bytes, from Genesis (the node's
 /// `MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS`)
 pub const MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS: usize = 1_000_000_000;
+
+/// A lock time below this is a block height; from it, a Unix time (the
+/// node's `LOCKTIME_THRESHOLD`)
+const LOCKTIME_THRESHOLD: u32 = 500_000_000;
+
+/// The sequence number that makes an input ignore the lock time (the node's
+/// `CTxIn::SEQUENCE_FINAL`)
+const SEQUENCE_FINAL: u32 = 0xffff_ffff;
 
 fn bad(msg: impl Into<String>) -> ChainGangError {
     ChainGangError::BadData(msg.into())
@@ -71,20 +85,45 @@ impl Block {
         Ok(outputs)
     }
 
-    /// Checks the block as the node's `CheckBlock` and the parts of
-    /// `ConnectBlock` that the supplied outputs allow:
+    /// Checks the block as the node's `ContextualCheckBlockHeader`,
+    /// `CheckBlock`, `ContextualCheckBlock` and the parts of `ConnectBlock`
+    /// that the supplied outputs allow:
     /// - the header's proof of work against the network's limit
     ///   ([`BlockHeader::check_proof_of_work`]);
+    /// - the timestamp later than the median time past of `prev_headers`
+    ///   (as [`BlockHeader::validate`]);
+    /// - the version at least 2, 3 and 4 from the network's BIP34, BIP66 and
+    ///   BIP65 heights ([`Network::bip34_height`] and so on), except at
+    ///   height 0, which the node never checks;
     /// - the merkle root, and that no transactions were repeated without
     ///   changing it (CVE-2012-2459);
     /// - a coinbase first and only first, with a scriptSig of 2 to 100 bytes
     ///   and outputs in the money range;
     /// - each transaction's size against the era's consensus limit;
+    /// - before Genesis, sigops: at most
+    ///   [`MAX_TX_SIGOPS_COUNT_BEFORE_GENESIS`](crate::messages::MAX_TX_SIGOPS_COUNT_BEFORE_GENESIS)
+    ///   per transaction and
+    ///   [`MAX_BLOCK_SIGOPS_PER_MB_BEFORE_GENESIS`](crate::messages::MAX_BLOCK_SIGOPS_PER_MB_BEFORE_GENESIS)
+    ///   per started megabyte of the block, counting P2SH redeem scripts from
+    ///   the block after the network's [`Network::p2sh_height`];
+    /// - every transaction final: a lock time below the height, or below
+    ///   the cutoff time, or every input's sequence number final. From the
+    ///   network's [`Network::csv_height`] the cutoff is the median time past
+    ///   of `prev_headers` (BIP113), before it the block's timestamp;
+    /// - from the BIP34 height, a coinbase scriptSig that starts with the
+    ///   height, pushed as [`Script::append_num`] pushes it;
     /// - no outpoint spent twice in the block, no spend of an output created
     ///   later in the block, and no spend of this block's coinbase;
     /// - each other transaction against the supplied outputs, under consensus
     ///   rules;
     /// - the coinbase paying no more than the subsidy plus the fees.
+    ///
+    /// `prev_headers` must be the headers before this block, in chain order,
+    /// ending with its parent; the last 11 are used. Above height 0 it must
+    /// hold at least `min(height, 11)` headers, as many as the chain has up
+    /// to 11, or the block is rejected: with fewer, the median time past
+    /// would be wrong. At height 0 there is no previous block: pass none, and
+    /// the timestamp is not checked.
     ///
     /// `utxos` must hold every output the block spends, including those
     /// created earlier in the same block.
@@ -96,21 +135,29 @@ impl Block {
     /// transaction's own checks, where the node checks each transaction first
     /// (`CheckBlock`) and the spends later (`ConnectBlock`). Both reject.
     ///
-    /// Not checked, because they need more than these arguments: the header's
-    /// place in the chain (previous block, difficulty adjustment, timestamp),
-    /// the block size limit (node configuration), pre-Genesis sigop limits,
-    /// the BIP34 height in the coinbase, coinbase maturity for outputs from
-    /// earlier blocks, and transaction finality. For a time-based `nLockTime`
-    /// under BIP113, the finality check needs the previous block's median
-    /// time past.
+    /// Not checked, because they need more than these arguments: that
+    /// `bits` is the target the chain requires (difficulty adjustment), that
+    /// `prev_hash` links to `prev_headers`, that the timestamp is not too far
+    /// in the future (network time), the block size limit (node
+    /// configuration), coinbase maturity for outputs from earlier blocks,
+    /// and BIP68 relative lock times (both need the height each spent output
+    /// was created at).
     pub fn validate(
         &self,
         height: i32,
         network: Network,
+        prev_headers: &[BlockHeader],
         utxos: &LinkedHashMap<OutPoint, TxOut>,
         pregenesis_outputs: &HashSet<OutPoint>,
     ) -> Result<(), ChainGangError> {
-        self.validate_contextual(height, network, utxos, pregenesis_outputs, None)
+        self.validate_contextual(
+            height,
+            network,
+            prev_headers,
+            utxos,
+            pregenesis_outputs,
+            None,
+        )
     }
 
     /// Validate with complete Chronicle UTXO metadata and configurable activation.
@@ -124,12 +171,20 @@ impl Block {
         &self,
         height: i32,
         network: Network,
+        prev_headers: &[BlockHeader],
         utxos: &LinkedHashMap<OutPoint, TxOut>,
         pregenesis_outputs: &HashSet<OutPoint>,
         context: &crate::chronicle::ChronicleValidationContext<'_>,
     ) -> Result<(), ChainGangError> {
         check_context_height(height, context)?;
-        self.validate_contextual(height, network, utxos, pregenesis_outputs, Some(context))
+        self.validate_contextual(
+            height,
+            network,
+            prev_headers,
+            utxos,
+            pregenesis_outputs,
+            Some(context),
+        )
     }
 
     /// Checks everything [`Block::validate`] checks except the proof of work
@@ -142,10 +197,18 @@ impl Block {
         &self,
         height: i32,
         network: Network,
+        prev_headers: &[BlockHeader],
         utxos: &LinkedHashMap<OutPoint, TxOut>,
         pregenesis_outputs: &HashSet<OutPoint>,
     ) -> Result<(), ChainGangError> {
-        self.validate_body(height, network, utxos, pregenesis_outputs, None)
+        self.validate_body(
+            height,
+            network,
+            prev_headers,
+            utxos,
+            pregenesis_outputs,
+            None,
+        )
     }
 
     /// [`Block::validate_with_chronicle_context`] without the proof of work,
@@ -154,24 +217,40 @@ impl Block {
         &self,
         height: i32,
         network: Network,
+        prev_headers: &[BlockHeader],
         utxos: &LinkedHashMap<OutPoint, TxOut>,
         pregenesis_outputs: &HashSet<OutPoint>,
         context: &crate::chronicle::ChronicleValidationContext<'_>,
     ) -> Result<(), ChainGangError> {
         check_context_height(height, context)?;
-        self.validate_body(height, network, utxos, pregenesis_outputs, Some(context))
+        self.validate_body(
+            height,
+            network,
+            prev_headers,
+            utxos,
+            pregenesis_outputs,
+            Some(context),
+        )
     }
 
     fn validate_contextual(
         &self,
         height: i32,
         network: Network,
+        prev_headers: &[BlockHeader],
         utxos: &LinkedHashMap<OutPoint, TxOut>,
         pregenesis_outputs: &HashSet<OutPoint>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
     ) -> Result<(), ChainGangError> {
         self.header.check_proof_of_work(network)?;
-        self.validate_body(height, network, utxos, pregenesis_outputs, context)
+        self.validate_body(
+            height,
+            network,
+            prev_headers,
+            utxos,
+            pregenesis_outputs,
+            context,
+        )
     }
 
     /// Everything [`Block::validate`] checks except the proof of work
@@ -179,10 +258,44 @@ impl Block {
         &self,
         height: i32,
         network: Network,
+        prev_headers: &[BlockHeader],
         utxos: &LinkedHashMap<OutPoint, TxOut>,
         pregenesis_outputs: &HashSet<OutPoint>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
     ) -> Result<(), ChainGangError> {
+        // The median time past needs the 11 headers before the block, or all
+        // of them nearer the start of the chain.
+        let needed = usize::try_from(height).unwrap_or(0).min(11);
+        if prev_headers.len() < needed {
+            return Err(bad(format!(
+                "A block at height {height} needs the {needed} headers before it, got {}",
+                prev_headers.len()
+            )));
+        }
+        // The header in its chain, as the node's ContextualCheckBlockHeader,
+        // which runs before CheckBlock
+        let median = median_time_past(prev_headers);
+        if let Some(median) = median {
+            if self.header.timestamp <= median {
+                return Err(bad(format!(
+                    "Timestamp {} is not after the median time past {median} (time-too-old)",
+                    self.header.timestamp
+                )));
+            }
+        }
+        // The node reads the version as signed.
+        let version = self.header.version as i32;
+        if height > 0
+            && ((version < 2 && height >= network.bip34_height())
+                || (version < 3 && height >= network.bip66_height())
+                || (version < 4 && height >= network.bip65_height()))
+        {
+            return Err(bad(format!(
+                "Version {version} is too old at height {height} (bad-version({:#010x}))",
+                self.header.version
+            )));
+        }
+
         // In the node's order: the merkle root (zero for no transactions),
         // then the transaction count.
         let hashes: Vec<Hash256> = self.txns.iter().map(|tx| tx.hash()).collect();
@@ -242,7 +355,23 @@ impl Block {
             return Err(bad("First transaction is not a coinbase (bad-cb-missing)"));
         }
         check_size(coinbase)?;
+        let check_sigops = |sigops: u64| {
+            if sigops > MAX_TX_SIGOPS_COUNT_BEFORE_GENESIS {
+                return Err(bad(format!(
+                    "Transaction has {sigops} sigops, more than \
+                     {MAX_TX_SIGOPS_COUNT_BEFORE_GENESIS} (bad-txn-sigops)"
+                )));
+            }
+            Ok(())
+        };
         let coinbase_out = coinbase_value_out(coinbase)?;
+        // Sigops are counted only before Genesis, after the output values as
+        // in the node's CheckTransactionCommon.
+        let mut legacy_sigops = Vec::with_capacity(self.txns.len());
+        if !use_genesis_rules {
+            legacy_sigops.push(tx_legacy_sigops(coinbase));
+            check_sigops(legacy_sigops[0])?;
+        }
         let script_len = coinbase.inputs[0].unlock_script.0.len();
         if !(MIN_COINBASE_SCRIPTSIG_SIZE..=MAX_COINBASE_SCRIPTSIG_SIZE).contains(&script_len) {
             return Err(bad(format!(
@@ -258,6 +387,11 @@ impl Block {
                 return Err(bad("A coinbase that is not first (bad-tx-coinbase)"));
             }
             check_size(txn)?;
+            if !use_genesis_rules {
+                let sigops = tx_legacy_sigops(txn);
+                check_sigops(sigops)?;
+                legacy_sigops.push(sigops);
+            }
             let mut own = HashSet::with_capacity(txn.inputs.len());
             if !txn
                 .inputs
@@ -267,6 +401,44 @@ impl Block {
                 return Err(bad(
                     "Input spent twice in one transaction (bad-txns-inputs-duplicate)",
                 ));
+            }
+        }
+
+        // The block's sigops without P2SH, as the end of CheckBlock
+        let max_block_sigops = max_block_sigops_before_genesis(self.size());
+        let check_block_sigops = |sigops: u64| {
+            if sigops > max_block_sigops {
+                return Err(bad(format!(
+                    "Block has {sigops} sigops, more than {max_block_sigops} (bad-blk-sigops)"
+                )));
+            }
+            Ok(())
+        };
+        check_block_sigops(legacy_sigops.iter().sum())?;
+
+        // ContextualCheckBlock: every transaction final, then the BIP34
+        // height in the coinbase
+        let lock_time_cutoff = if height >= network.csv_height() {
+            median.unwrap_or(0)
+        } else {
+            self.header.timestamp
+        };
+        for txn in self.txns.iter() {
+            if !is_final(txn, height, lock_time_cutoff) {
+                return Err(bad(format!(
+                    "Transaction with lock time {} is not final at height {height}, \
+                     time {lock_time_cutoff} (bad-txns-nonfinal)",
+                    txn.lock_time
+                )));
+            }
+        }
+        if height >= network.bip34_height() {
+            let mut expected = Script::new();
+            expected.append_num(height)?;
+            if !coinbase.inputs[0].unlock_script.0.starts_with(&expected.0) {
+                return Err(bad(format!(
+                    "Coinbase does not start with the height {height} (bad-cb-height)"
+                )));
             }
         }
 
@@ -300,8 +472,33 @@ impl Block {
         // A negative height has no meaning on a chain, so treat it as 0, which
         // is pre-activation for all released-node defaults.
         let block_height = u64::try_from(height).unwrap_or(0);
+        // The node takes its P2SH flag from the previous block's height
+        // (GetBlockScriptFlags(pindex->GetPrev()) tests height >= p2shHeight),
+        // so the first block that counts redeem-script sigops is the one after
+        // p2shHeight.
+        let count_p2sh = !use_genesis_rules && height > network.p2sh_height();
+        let mut block_sigops = legacy_sigops.first().copied().unwrap_or(0);
         let mut fees: i128 = 0;
-        for txn in self.txns.iter().skip(1) {
+        for (i, txn) in self.txns.iter().enumerate().skip(1) {
+            // ConnectBlock counts sigops again with P2SH redeem scripts,
+            // before it runs the scripts. An input missing from utxos is
+            // left to the transaction checks below to report.
+            if !use_genesis_rules {
+                let mut sigops = legacy_sigops[i];
+                if count_p2sh {
+                    for input in txn.inputs.iter() {
+                        if let Some(spent) = utxos.get(&input.prev_output) {
+                            sigops +=
+                                p2sh_sigops(spent, &input.unlock_script.0).ok_or_else(|| {
+                                    bad("Bad sigop count in a redeem script (bad-txn-sigops)")
+                                })?;
+                        }
+                    }
+                }
+                check_sigops(sigops)?;
+                block_sigops += sigops;
+                check_block_sigops(block_sigops)?;
+            }
             // A block is held to consensus, not to the node's mempool policy.
             if let Some(context) = context {
                 txn.validate_with_chronicle_context(
@@ -352,6 +549,26 @@ impl Block {
         let hashes: Vec<Hash256> = self.txns.iter().map(|tx| tx.hash()).collect();
         merkle_root_and_mutation(&hashes).0
     }
+}
+
+/// Whether `tx` may be in a block at `height`, as the node's `IsFinalTx`: a
+/// lock time of 0, or below `height` (a height lock) or `cutoff` (a time
+/// lock), or every input's sequence number final
+fn is_final(tx: &Tx, height: i32, cutoff: u32) -> bool {
+    if tx.lock_time == 0 {
+        return true;
+    }
+    let limit = if tx.lock_time < LOCKTIME_THRESHOLD {
+        i64::from(height)
+    } else {
+        i64::from(cutoff)
+    };
+    if i64::from(tx.lock_time) < limit {
+        return true;
+    }
+    tx.inputs
+        .iter()
+        .all(|input| input.sequence == SEQUENCE_FINAL)
 }
 
 /// The Chronicle context must be for the block's own height
@@ -518,19 +735,39 @@ mod tests {
         }
     }
 
+    /// Eleven headers before a test block, all with timestamp 0, so a block
+    /// timestamped 1 or later is after their median time past
+    fn prev() -> Vec<BlockHeader> {
+        vec![BlockHeader::default(); 11]
+    }
+
     /// A block containing `spend`, with the merkle root its contents imply,
     /// mined to regtest's proof-of-work limit
     fn block_containing(spend: Tx) -> Block {
+        block_containing_at(spend, 0)
+    }
+
+    /// [`block_containing`] for a block at `height` on a network whose
+    /// upgrades are active there: a BIP9 version, and from a nonzero height
+    /// a coinbase that starts with the height (BIP34)
+    fn block_containing_at(spend: Tx, height: i32) -> Block {
+        let mut cb = coinbase();
+        if height > 0 {
+            let mut script = Script::new();
+            script.append_num(height).unwrap();
+            script.append(OP_2);
+            cb.inputs[0].unlock_script = script;
+        }
         let mut block = Block {
             header: BlockHeader {
-                version: 1,
+                version: 0x2000_0000,
                 prev_hash: Hash256([0; 32]),
                 merkle_root: Hash256([0; 32]),
-                timestamp: 0,
+                timestamp: 1,
                 bits: 0x207fffff,
                 nonce: 0,
             },
-            txns: vec![coinbase(), spend],
+            txns: vec![cb, spend],
         };
         block.header.merkle_root = block.merkle_root();
         // About half of all hashes meet regtest's limit; give up rather than
@@ -568,7 +805,10 @@ mod tests {
             cb.outputs[0].lock_script = Script(vec![0; size - overhead]);
             assert_eq!(cb.size(), size);
             let mut block = Block {
-                header: BlockHeader::default(),
+                header: BlockHeader {
+                    timestamp: 1,
+                    ..Default::default()
+                },
                 txns: vec![cb],
             };
             block.header.merkle_root = block.merkle_root();
@@ -578,16 +818,16 @@ mod tests {
         let utxos = LinkedHashMap::new();
         let height = 100_000;
         sized(1_000_000)
-            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
+            .validate_unmined(height, Network::BSV_Mainnet, &prev(), &utxos, &none)
             .unwrap();
         let over = sized(1_000_001);
         let err = over
-            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
+            .validate_unmined(height, Network::BSV_Mainnet, &prev(), &utxos, &none)
             .unwrap_err()
             .to_string();
         assert!(err.contains("bad-txns-oversize"), "{err}");
         // Regtest runs Genesis rules: the same coinbase is fine.
-        over.validate_unmined(1_000, Network::BSV_Regtest, &utxos, &none)
+        over.validate_unmined(1_000, Network::BSV_Regtest, &prev(), &utxos, &none)
             .unwrap();
     }
 
@@ -629,15 +869,16 @@ mod tests {
             }],
             lock_time: 0,
         };
-        let block = block_containing(spend);
+        let at = |height: i32| block_containing_at(spend.clone(), height);
 
         // A test cannot mine a header at mainnet difficulty, so this checks
         // everything but the proof of work, as a miner checks a template.
         assert!(
-            block
+            at(CHRONICLE_ACTIVATION_MAINNET as i32)
                 .validate_unmined(
                     CHRONICLE_ACTIVATION_MAINNET as i32,
                     Network::BSV_Mainnet,
+                    &prev(),
                     &utxos,
                     &HashSet::new()
                 )
@@ -645,10 +886,11 @@ mod tests {
             "Chronicle rules should apply at the activation height"
         );
         assert!(
-            block
+            at(CHRONICLE_ACTIVATION_MAINNET as i32 - 1)
                 .validate_unmined(
                     CHRONICLE_ACTIVATION_MAINNET as i32 - 1,
                     Network::BSV_Mainnet,
+                    &prev(),
                     &utxos,
                     &HashSet::new()
                 )
@@ -707,6 +949,7 @@ mod tests {
                     .validate_with_chronicle_context(
                         200,
                         Network::BSV_Regtest,
+                        &prev(),
                         &utxos,
                         &HashSet::new(),
                         &context
@@ -718,6 +961,7 @@ mod tests {
                 .validate_with_chronicle_context(
                     201,
                     Network::BSV_Regtest,
+                    &prev(),
                     &utxos,
                     &HashSet::new(),
                     &context
@@ -731,6 +975,7 @@ mod tests {
                 .validate_with_chronicle_context(
                     200,
                     Network::BSV_Regtest,
+                    &prev(),
                     &utxos,
                     &HashSet::new(),
                     &context
@@ -743,6 +988,7 @@ mod tests {
                     .validate_unmined_with_chronicle_context(
                         200,
                         Network::BSV_Regtest,
+                        &prev(),
                         &utxos,
                         &HashSet::new(),
                         &context
@@ -754,6 +1000,7 @@ mod tests {
                 .validate_unmined_with_chronicle_context(
                     201,
                     Network::BSV_Regtest,
+                    &prev(),
                     &utxos,
                     &HashSet::new(),
                     &context
@@ -819,7 +1066,7 @@ mod tests {
                 .validate_consensus(true, true, &utxos, &none)
                 .unwrap_or_else(|e| panic!("{policy_reason}: consensus accepts it, got {e}"));
             block_containing(spend)
-                .validate(1_000, Network::BSV_Regtest, &utxos, &none)
+                .validate(1_000, Network::BSV_Regtest, &prev(), &utxos, &none)
                 .unwrap_or_else(|e| panic!("{policy_reason}: the block is valid, got {e}"));
         }
     }
@@ -869,24 +1116,27 @@ mod tests {
         };
         let none = HashSet::new();
         let height = 100_000;
-        let at_limit = block_containing(sized(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS));
+        let at_limit = block_containing_at(sized(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS), height);
         at_limit
-            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
+            .validate_unmined(height, Network::BSV_Mainnet, &prev(), &utxos, &none)
             .unwrap();
-        let over = block_containing(sized(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS + 1));
-        let err = over
-            .validate_unmined(height, Network::BSV_Mainnet, &utxos, &none)
+        let over =
+            |height| block_containing_at(sized(MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS + 1), height);
+        let err = over(height)
+            .validate_unmined(height, Network::BSV_Mainnet, &prev(), &utxos, &none)
             .unwrap_err()
             .to_string();
         assert!(err.contains("bad-txns-oversize"), "{err}");
         // From Genesis the same transaction is fine.
-        over.validate_unmined(
-            crate::util::GENESIS_UPGRADE_HEIGHT_MAINNET,
-            Network::BSV_Mainnet,
-            &utxos,
-            &none,
-        )
-        .unwrap();
+        over(crate::util::GENESIS_UPGRADE_HEIGHT_MAINNET)
+            .validate_unmined(
+                crate::util::GENESIS_UPGRADE_HEIGHT_MAINNET,
+                Network::BSV_Mainnet,
+                &prev(),
+                &utxos,
+                &none,
+            )
+            .unwrap();
     }
 
     /// Mainnet block 1, which spends nothing, is valid at height 1.
@@ -894,10 +1144,13 @@ mod tests {
     fn mainnet_block_1_is_valid() {
         let b = hex::decode("010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e61bc6649ffff001d01e362990101000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0704ffff001d0104ffffffff0100f2052a0100000043410496b538e853519c726a2c91e61ec11600ae1390813a627c66fb8be7947be63c52da7589379515d4e0a604f8141781e62294721166bf621e73a82cbf2342c858eeac00000000").unwrap();
         let block = Block::read(&mut Cursor::new(&b)).unwrap();
+        // Height 1 needs its one previous header, the genesis block's.
+        let genesis = [Network::BSV_Mainnet.genesis_block().header];
         block
             .validate(
                 1,
                 Network::BSV_Mainnet,
+                &genesis,
                 &LinkedHashMap::new(),
                 &HashSet::new(),
             )
@@ -910,6 +1163,7 @@ mod tests {
             .validate_unmined(
                 1,
                 Network::BSV_Mainnet,
+                &genesis,
                 &LinkedHashMap::new(),
                 &HashSet::new(),
             )

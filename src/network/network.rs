@@ -291,6 +291,77 @@ impl Network {
         Hash256(limit)
     }
 
+    /// The height from which a block's coinbase must start with the height,
+    /// and its version must be at least 2 (BIP34)
+    ///
+    /// As the node's `consensus.BIP34Height`: 227,931 on mainnet, 21,111 on
+    /// testnet, and never (100,000,000) on STN and regtest.
+    pub fn bip34_height(&self) -> i32 {
+        match self {
+            Network::BSV_Mainnet | Network::BTC_Mainnet | Network::BCH_Mainnet => 227_931,
+            Network::BSV_Testnet | Network::BTC_Testnet | Network::BCH_Testnet => 21_111,
+            Network::BSV_STN | Network::BSV_Regtest => 100_000_000,
+        }
+    }
+
+    /// The height from which a block's version must be at least 3 (BIP66)
+    ///
+    /// As the node's `consensus.BIP66Height`: 363,725 on mainnet, 330,776 on
+    /// testnet, 1,251 on regtest. The node leaves STN's unset; chain-gang
+    /// takes it as 0, as it takes STN's other upgrades to be active from the
+    /// first block.
+    pub fn bip66_height(&self) -> i32 {
+        match self {
+            Network::BSV_Mainnet | Network::BTC_Mainnet | Network::BCH_Mainnet => 363_725,
+            Network::BSV_Testnet | Network::BTC_Testnet | Network::BCH_Testnet => 330_776,
+            Network::BSV_STN => 0,
+            Network::BSV_Regtest => 1_251,
+        }
+    }
+
+    /// The height from which a block's version must be at least 4 (BIP65)
+    ///
+    /// As the node's `consensus.BIP65Height`: 388,381 on mainnet, 581,885 on
+    /// testnet, 1,351 on regtest, and 0 on STN (see
+    /// [`Network::bip66_height`]).
+    pub fn bip65_height(&self) -> i32 {
+        match self {
+            Network::BSV_Mainnet | Network::BTC_Mainnet | Network::BCH_Mainnet => 388_381,
+            Network::BSV_Testnet | Network::BTC_Testnet | Network::BCH_Testnet => 581_885,
+            Network::BSV_STN => 0,
+            Network::BSV_Regtest => 1_351,
+        }
+    }
+
+    /// The height from which a time-based lock time is compared with the
+    /// median time past of the previous block rather than the block's own
+    /// timestamp (BIP113, part of the CSV deployment)
+    ///
+    /// As the node's `consensus.CSVHeight`: 419,328 on mainnet, 770,112 on
+    /// testnet, 576 on regtest, and 0 on STN (see [`Network::bip66_height`]).
+    pub fn csv_height(&self) -> i32 {
+        match self {
+            Network::BSV_Mainnet | Network::BTC_Mainnet | Network::BCH_Mainnet => 419_328,
+            Network::BSV_Testnet | Network::BTC_Testnet | Network::BCH_Testnet => 770_112,
+            Network::BSV_STN => 0,
+            Network::BSV_Regtest => 576,
+        }
+    }
+
+    /// The node's `consensus.p2shHeight` (BIP16): 173,805 on mainnet, 519 on
+    /// testnet, 1 on STN and regtest
+    ///
+    /// The node tests it against the previous block's height, so the block
+    /// after it is the first whose redeem-script sigops are counted before
+    /// Genesis.
+    pub fn p2sh_height(&self) -> i32 {
+        match self {
+            Network::BSV_Mainnet | Network::BTC_Mainnet | Network::BCH_Mainnet => 173_805,
+            Network::BSV_Testnet | Network::BTC_Testnet | Network::BCH_Testnet => 519,
+            Network::BSV_STN | Network::BSV_Regtest => 1,
+        }
+    }
+
     /// Blocks between halvings of the block subsidy
     ///
     /// As the node's `consensus.nSubsidyHalvingInterval`: 150 on regtest,
@@ -332,6 +403,38 @@ mod tests {
         Network::BCH_Mainnet,
         Network::BCH_Testnet,
     ];
+
+    /// The activation heights, written out from bitcoin-sv v1.2.3's
+    /// `src/chainparams.cpp` so a typo in any of them fails here. BTC and BCH
+    /// share BSV's history up to these heights. STN's BIP65, BIP66 and CSV
+    /// heights are never set in the node; chain-gang takes them as 0.
+    #[test]
+    fn activation_heights_are_the_nodes() {
+        // (network, BIP34, BIP66, BIP65, CSV, P2SH)
+        let main = (227_931, 363_725, 388_381, 419_328, 173_805);
+        let test = (21_111, 330_776, 581_885, 770_112, 519);
+        let expected = [
+            (Network::BSV_Mainnet, main),
+            (Network::BTC_Mainnet, main),
+            (Network::BCH_Mainnet, main),
+            (Network::BSV_Testnet, test),
+            (Network::BTC_Testnet, test),
+            (Network::BCH_Testnet, test),
+            (Network::BSV_STN, (100_000_000, 0, 0, 0, 1)),
+            (Network::BSV_Regtest, (100_000_000, 1_251, 1_351, 576, 1)),
+        ];
+        assert_eq!(expected.len(), ALL.len());
+        for (net, heights) in expected {
+            let actual = (
+                net.bip34_height(),
+                net.bip66_height(),
+                net.bip65_height(),
+                net.csv_height(),
+                net.p2sh_height(),
+            );
+            assert_eq!(actual, heights, "{net}");
+        }
+    }
 
     #[test]
     fn genesis_header_hashes_to_the_declared_genesis_hash() {
