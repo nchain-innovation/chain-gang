@@ -1020,6 +1020,34 @@ mod tests {
         assert!(!zv.check_sig(&[], &pk, &[]).unwrap());
     }
 
+    /// `ZChecker` has no transaction version, and the interpreter treats it as
+    /// a non-malleable transaction: a non-empty signature that fails breaks
+    /// NULLFAIL, and a high-S one breaks LOW_S, as in the node (#310).
+    #[test]
+    fn z_checker_applies_nullfail_and_low_s() {
+        let key = [42; 32];
+        let pk = verifying_key_as_bytes(SigningKey::from_slice(&key).unwrap().verifying_key());
+        let z = Hash256([9; 32]);
+        let sighash_type = SIGHASH_ALL | SIGHASH_FORKID;
+        let spend = |sig: &[u8]| {
+            let mut script = Script::new();
+            script.append_data(sig);
+            script.append_data(&pk);
+            script.append(OP_CHECKSIG);
+            script.append(OP_NOT);
+            script.eval(&mut ZChecker { z }, NO_FLAGS)
+        };
+
+        let wrong = generate_signature(&key, &Hash256([8; 32]), sighash_type).unwrap();
+        assert_fails_with(spend(&wrong), "NULLFAIL");
+
+        let right = generate_signature(&key, &z, sighash_type).unwrap();
+        let low = Signature::from_der(&right[..right.len() - 1]).unwrap();
+        let mut high = crate::test_util::flip_to_high_s(&low).to_der().to_vec();
+        high.push(sighash_type);
+        assert_fails_with(spend(&high), "S value is unnecessarily high");
+    }
+
     /// Spends a P2PKH output with a signature made under `sighash_type`, and
     /// returns the interpreter's verdict through a TransactionChecker.
     fn p2pkh_spend_with(
