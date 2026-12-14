@@ -476,7 +476,8 @@ impl Block {
         // (GetBlockScriptFlags(pindex->GetPrev()) tests height >= p2shHeight),
         // so the first block that counts redeem-script sigops is the one after
         // p2shHeight.
-        let count_p2sh = !use_genesis_rules && height > network.p2sh_height();
+        let p2sh_active = height > network.p2sh_height();
+        let count_p2sh = !use_genesis_rules && p2sh_active;
         let mut block_sigops = legacy_sigops.first().copied().unwrap_or(0);
         let mut fees: i128 = 0;
         for (i, txn) in self.txns.iter().enumerate().skip(1) {
@@ -501,12 +502,16 @@ impl Block {
             }
             // A block is held to consensus, not to the node's mempool policy.
             if let Some(context) = context {
+                let context = crate::chronicle::ChronicleValidationContext {
+                    p2sh_active,
+                    ..*context
+                };
                 txn.validate_with_chronicle_context(
                     require_sighash_forkid,
                     use_genesis_rules,
                     utxos,
                     pregenesis_outputs,
-                    context,
+                    &context,
                     true,
                 )?;
             } else {

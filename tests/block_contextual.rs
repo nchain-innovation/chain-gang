@@ -6,14 +6,16 @@
 //! Each case was accepted before. Reject reasons in brackets are the node's
 //! (bitcoin-sv v1.2.3 `src/validation.cpp`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use chain_gang::chronicle::ChronicleValidationContext;
 use chain_gang::messages::{
     Block, BlockHeader, OutPoint, Tx, TxIn, TxOut, COINBASE_OUTPOINT_HASH, COINBASE_OUTPOINT_INDEX,
 };
 use chain_gang::network::Network;
 use chain_gang::script::op_codes::{
-    OP_1, OP_2, OP_3, OP_CHECKMULTISIG, OP_CHECKSIG, OP_ENDIF, OP_EQUAL, OP_HASH160, OP_PUSHDATA2,
+    OP_0, OP_1, OP_2, OP_3, OP_CHECKMULTISIG, OP_CHECKSIG, OP_ENDIF, OP_EQUAL, OP_HASH160,
+    OP_PUSHDATA2,
 };
 use chain_gang::script::Script;
 use chain_gang::util::{hash160, Hash256};
@@ -542,6 +544,45 @@ fn a_p2sh_redeem_script_counts_from_the_block_after_the_p2sh_height() {
         check_testnet(&pre_genesis_block(vec![tx.clone()]), PRE_GENESIS, &utxos),
         "bad-txn-sigops",
     );
+}
+
+#[test]
+fn a_p2sh_redeem_script_runs_from_the_block_after_the_p2sh_height() {
+    // A redeem script that fails when run. The node's P2SH flag is set from
+    // the previous block's height, so on testnet (p2shHeight 519) the block
+    // at 519 spends the output as an ordinary script, and the block at 520
+    // runs the redeem script (#309).
+    let (lock, unlock) = p2sh(&[OP_0]);
+    let mut utxos = Utxos::new();
+    let tx = spend_with(1, &mut utxos, lock, unlock, Script(vec![OP_1]));
+    let block = blk(
+        1,
+        MTP + 1,
+        vec![coinbase_with(vec![OP_2, OP_3]), tx],
+        TESTNET,
+    );
+    check_testnet(&block, 519, &utxos).unwrap();
+    assert!(check_testnet(&block, 520, &utxos).is_err());
+
+    // The Chronicle context path takes the height from the block, whatever
+    // the context says.
+    let heights = HashMap::from_iter(utxos.keys().map(|op| (op.clone(), 0)));
+    let with_context = |height: i32, p2sh_active: bool| {
+        let context = ChronicleValidationContext::new(height as u64, 1_000_000, &heights, None)
+            .with_p2sh_active(p2sh_active);
+        block
+            .validate_unmined_with_chronicle_context(
+                height,
+                TESTNET,
+                &history(),
+                &utxos,
+                &HashSet::new(),
+                &context,
+            )
+            .map_err(|e| e.to_string())
+    };
+    with_context(519, true).unwrap();
+    assert!(with_context(520, false).is_err());
 }
 
 #[test]

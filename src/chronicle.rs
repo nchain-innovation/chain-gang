@@ -143,6 +143,15 @@ pub struct ChronicleValidationContext<'a> {
     /// as much as it likes (`0 <i32::MAX> OP_NUM2BIN` takes 2 GiB), so set one
     /// when validating untrusted transactions or blocks in consensus mode.
     pub stack_memory_consensus_limit: Option<u64>,
+    /// Whether BIP16 (P2SH) is active for the spending block: whether a
+    /// pre-Genesis output of the P2SH form runs its redeem script and needs a
+    /// push-only unlocking script. The node activates it from the block after
+    /// the network's [`Network::p2sh_height`]. `true` by default, as for every
+    /// block since 2012 on mainnet; [`Block::validate_with_chronicle_context`]
+    /// sets it from the block's height.
+    ///
+    /// [`Block::validate_with_chronicle_context`]: crate::messages::Block::validate_with_chronicle_context
+    pub p2sh_active: bool,
 }
 
 impl<'a> ChronicleValidationContext<'a> {
@@ -160,7 +169,15 @@ impl<'a> ChronicleValidationContext<'a> {
             script_num_policy_limit,
             stack_memory_policy_limit: None,
             stack_memory_consensus_limit: None,
+            p2sh_active: true,
         }
+    }
+
+    /// Sets whether BIP16 (P2SH) is active for the spending block. See
+    /// [`ChronicleValidationContext::p2sh_active`].
+    pub fn with_p2sh_active(mut self, active: bool) -> Self {
+        self.p2sh_active = active;
+        self
     }
 
     /// Sets the stack memory limits for policy and consensus mode, in bytes.
