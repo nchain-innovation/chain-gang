@@ -1,7 +1,7 @@
 //! `Block::validate` makes the node's contextual block checks (#305):
 //! the version by height, the timestamp against the median time past,
 //! transaction finality, the BIP34 height in the coinbase, and the
-//! pre-Genesis sigop limits.
+//! pre-Genesis sigop limits. Also the fork and Genesis heights (#308).
 //!
 //! Each case was accepted before. Reject reasons in brackets are the node's
 //! (bitcoin-sv v1.2.3 `src/validation.cpp`).
@@ -16,6 +16,8 @@ use chain_gang::script::op_codes::{
     OP_1, OP_2, OP_3, OP_CHECKMULTISIG, OP_CHECKSIG, OP_ENDIF, OP_EQUAL, OP_HASH160, OP_PUSHDATA2,
 };
 use chain_gang::script::Script;
+use chain_gang::transaction::generate_signature;
+use chain_gang::transaction::sighash::{sighash, SigHashCache, SIGHASH_ALL};
 use chain_gang::util::{hash160, Hash256};
 use linked_hash_map::LinkedHashMap;
 
@@ -129,8 +131,8 @@ fn blk(version: u32, timestamp: u32, txns: Vec<Tx>, net: Network) -> Block {
     b
 }
 
-/// Regtest is past Genesis from its first block, as chain-gang has it, and
-/// its BIP66, BIP65 and CSV heights are 1251, 1351 and 576.
+/// Regtest's default Genesis height is 10,000, and its BIP66, BIP65 and CSV
+/// heights are 1251, 1351 and 576.
 const REGTEST: Network = Network::BSV_Regtest;
 
 fn check_regtest(b: &Block, height: i32, utxos: &Utxos) -> Result<(), String> {
@@ -581,8 +583,10 @@ fn sigops_are_not_counted_after_genesis() {
     );
     let mut cb = coinbase_with(vec![OP_2, OP_3]);
     cb.outputs[0].lock_script = checksigs(20_001);
-    let b = blk(1, MTP + 1, vec![cb, tx], REGTEST);
-    check_regtest(&b, 1000, &utxos).unwrap();
+    let b = blk(4, MTP + 1, vec![cb, tx], REGTEST);
+    // Regtest's default Genesis height is 10,000 (#308).
+    check_regtest(&b, 10_000, &utxos).unwrap();
+    assert_err(check_regtest(&b, 9_999, &utxos), "bad-txn-sigops");
 }
 
 #[test]
@@ -609,4 +613,110 @@ fn the_block_total_includes_p2sh_and_coinbase_sigops() {
     let r = block_with(9_999);
     assert!(!r.as_ref().is_err_and(|e| e.contains("sigops")), "{r:?}");
     assert_err(block_with(10_000), "bad-blk-sigops");
+}
+
+// --- Fork and Genesis heights (#308) ---
+
+fn check_unmined(b: &Block, height: i32, net: Network, utxos: &Utxos) -> Result<(), String> {
+    b.validate_unmined(height, net, &history(), utxos, &HashSet::new())
+        .map_err(|e| e.to_string())
+}
+
+/// A pay-to-public-key spend signed with SIGHASH_ALL and no FORKID, as
+/// signatures were before the August 2017 fork
+fn pre_fork_spend(utxos: &mut Utxos) -> Tx {
+    let key = [5u8; 32];
+    let pk = k256::ecdsa::SigningKey::from_slice(&key)
+        .unwrap()
+        .verifying_key()
+        .to_sec1_bytes();
+    let mut lock = Script::new();
+    lock.append_data(&pk);
+    lock.append(OP_CHECKSIG);
+    let mut tx = spend_with(9, utxos, lock.clone(), Script::new(), Script(vec![OP_1]));
+    let digest = sighash(&tx, 0, &lock.0, 1000, SIGHASH_ALL, &mut SigHashCache::new()).unwrap();
+    let sig = generate_signature(&key, &digest, SIGHASH_ALL).unwrap();
+    tx.inputs[0].unlock_script.append_data(&sig);
+    tx
+}
+
+#[test]
+fn forkid_is_required_from_the_block_after_the_fork_height() {
+    // The node sets SCRIPT_ENABLE_SIGHASH_FORKID from the previous block's
+    // height (`height >= uahfHeight`), so the fork height's own block still
+    // takes a signature without FORKID, and the next one does not.
+    let mut utxos = Utxos::new();
+    let spend = pre_fork_spend(&mut utxos);
+    for (net, uahf) in [
+        (Network::BSV_Mainnet, 478_558),
+        (Network::BSV_Testnet, 1_155_875),
+        (Network::BCH_Mainnet, 478_558),
+        (Network::BSV_STN, 15),
+    ] {
+        assert_eq!(net.uahf_height(), Some(uahf));
+        let at = |height: i32| {
+            // BIP34 needs the height in the coinbase on mainnet and testnet;
+            // STN never activates it.
+            let cb = if net == Network::BSV_STN {
+                coinbase_with(vec![OP_2, OP_3])
+            } else {
+                coinbase_at(height)
+            };
+            check_unmined(
+                &blk(4, MTP + 1, vec![cb, spend.clone()], net),
+                height,
+                net,
+                &utxos,
+            )
+        };
+        at(uahf).unwrap_or_else(|e| panic!("{net} at {uahf}: {e}"));
+        assert!(at(uahf + 1).is_err(), "{net} at {}", uahf + 1);
+    }
+    // Regtest forked at 0, so every block after its genesis block needs it.
+    let b = blk(
+        1,
+        MTP + 1,
+        vec![coinbase_with(vec![OP_2, OP_3]), spend],
+        REGTEST,
+    );
+    assert!(check_unmined(&b, 1, REGTEST, &utxos).is_err());
+    // BTC never forked.
+    assert_eq!(Network::BTC_Mainnet.uahf_height(), None);
+}
+
+#[test]
+fn genesis_follows_the_nodes_default_heights() {
+    // 20,001 sigops in one transaction: over the limit before Genesis, not
+    // counted after it. STN's default Genesis height is 100 and regtest's
+    // 10,000; chain-gang used to run Genesis rules from their first block.
+    let mut utxos = Utxos::new();
+    let tx = spend_with(
+        1,
+        &mut utxos,
+        Script(vec![OP_1]),
+        Script::new(),
+        checksigs(20_001),
+    );
+    for (net, genesis) in [(Network::BSV_STN, 100), (REGTEST, 10_000)] {
+        assert_eq!(net.genesis_height(), Some(genesis));
+        let b = blk(
+            4,
+            MTP + 1,
+            vec![coinbase_with(vec![OP_2, OP_3]), tx.clone()],
+            net,
+        );
+        check_unmined(&b, genesis, net, &utxos).unwrap_or_else(|e| panic!("{net}: {e}"));
+        assert_err(
+            check_unmined(&b, genesis - 1, net, &utxos),
+            "bad-txn-sigops",
+        );
+    }
+    for net in [
+        Network::BTC_Mainnet,
+        Network::BTC_Testnet,
+        Network::BCH_Mainnet,
+        Network::BCH_Testnet,
+    ] {
+        assert_eq!(net.genesis_height(), None, "{net}");
+    }
 }
