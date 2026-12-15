@@ -141,8 +141,8 @@ Tx represents a bitcoin transaction. Chronicle validation (`validate`, `validate
 
 Tx has the following properties:
 * `version` - unsigned integer
-* `tx_ins` - array of `TxIn` classes,
-* `tx_outs` - array of `TxOut` classes
+* `tx_ins` - tuple of `TxIn` objects
+* `tx_outs` - tuple of `TxOut` objects
 * `locktime` - unsigned integer
 
 `tx_ins` and `tx_outs` hold the `TxIn` and `TxOut` objects themselves, so changing one changes the transaction:
@@ -152,7 +152,7 @@ tx.tx_ins[0].script_sig = unlock_script
 tx.tx_outs[1].amount -= 1
 ```
 
-A `TxIn` or `TxOut` given to two transactions is shared by both. Each read of `tx_ins` or `tx_outs` returns a new list of those objects, so changing the list itself (`tx.tx_ins.append(txin)`) does not change the transaction: assign a new list (`tx.tx_ins = [...]`) or use `add_tx_in` and `add_tx_out`. Up to 0.15.0 these properties returned copies, and changing an item had no effect.
+A `TxIn` or `TxOut` given to two transactions is shared by both. `tx_ins` and `tx_outs` are tuples, so `tx.tx_ins.append(txin)` raises an error instead of changing a copy: assign a new sequence (`tx.tx_ins = [...]`, or `tx.tx_ins = tx.tx_ins + (txin,)`) or use `add_tx_in` and `add_tx_out`. In earlier releases these properties were lists of copies: changing an item, or the list, had no effect.
 
 Tx has the following methods:
 
@@ -164,8 +164,8 @@ Tx has the following methods:
 * `to_hexstr(self) -> str` - Returns Tx as hex string
 * `copy(self) -> Tx` - Returns a copy of the Tx, with new `TxIn` and `TxOut` objects
 * `to_string(self) -> String` - return the Tx as a string. Note also that you can just print the tx (`print(tx)`).
-* `validate(self, [Tx]) -> Result` - provide the input txs, returns None on success and throws a RuntimeError exception on failure. Note can not validate coinbase or pre-genesis transactions. Chronicle rules apply when `version > 1` (block height ignored).
-* `validate_at_height(self, [Tx], block_height: int, network: str) -> Result` - like `validate`, but gates Chronicle rules on the documented activation height for `network` (`BSV_Mainnet`, `BSV_Testnet`, or `BSV_STN`). See [Chronicle-Python.md](Chronicle-Python.md#height-aware-validation).
+* `validate(self, [Tx]) -> Result` - provide the input txs, returns None on success and raises `ValueError` on failure. Note can not validate coinbase or pre-genesis transactions. Chronicle rules apply when `version > 1` (block height ignored).
+* `validate_at_height(self, [Tx], block_height: int, network: str) -> Result` - like `validate` (raising `ValueError` on failure), but gates Chronicle rules on the documented activation height for `network` (`BSV_Mainnet`, `BSV_Testnet`, or `BSV_STN`). See [Chronicle-Python.md](Chronicle-Python.md#height-aware-validation).
 
     
 Tx has the following class methods:

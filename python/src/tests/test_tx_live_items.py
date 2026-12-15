@@ -57,6 +57,26 @@ class LiveItemsTest(unittest.TestCase):
         self.assertEqual(len(tx.tx_ins), 1)
         self.assertIs(tx.tx_ins[0], txin)
 
+    def test_changing_the_sequence_itself_raises(self):
+        # A list would take these and change nothing; a tuple refuses them
+        tx = make_tx()
+        txin = TxIn(PREV, 5, Script([]))
+        self.assertIsInstance(tx.tx_ins, tuple)
+        self.assertIsInstance(tx.tx_outs, tuple)
+        with self.assertRaises(AttributeError):
+            tx.tx_ins.append(txin)
+        with self.assertRaises(AttributeError):
+            tx.tx_outs.pop()
+        with self.assertRaises(TypeError):
+            tx.tx_ins[0] = txin
+        with self.assertRaises(TypeError):
+            del tx.tx_outs[0]
+        self.assertEqual(len(tx.tx_ins), 2)
+        self.assertEqual(len(tx.tx_outs), 1)
+        # Assigning a new sequence works, tuple or list
+        tx.tx_ins = tx.tx_ins + (txin,)
+        self.assertIs(tx.tx_ins[2], txin)
+
     def test_copy_is_deep(self):
         tx = make_tx()
         copy = tx.copy()

@@ -219,12 +219,14 @@ class ChronicleTxValidateTest(unittest.TestCase):
         signed = wallet.sign_tx_sighash(
             0, fund, spend, int(SIGHASH.ALL_FORKID)
         )
+        # The spend is valid as signed, so the rejection below is the high S
+        self.assertIsNone(signed.validate([fund]))
         low_s_unlock = signed.tx_ins[0].script_sig
         high_s_unlock = replace_first_push_with_high_s(low_s_unlock)
         self.assertNotEqual(high_s_unlock, low_s_unlock)
         signed.tx_ins[0].script_sig = high_s_unlock
         self.assertEqual(signed.tx_ins[0].script_sig, high_s_unlock)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "S value is unnecessarily high"):
             signed.validate([fund])
 
 

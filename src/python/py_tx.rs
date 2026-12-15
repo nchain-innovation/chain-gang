@@ -8,7 +8,7 @@ use core::hash::Hash;
 use linked_hash_map::LinkedHashMap;
 use pyo3::{
     prelude::*,
-    types::{PyBytes, PyType},
+    types::{PyBytes, PyTuple, PyType},
     PyTraverseError, PyVisit,
 };
 use std::{
@@ -205,9 +205,9 @@ pub fn tx_as_pytx(tx: &Tx) -> PyResult<PyTx> {
 /// `tx_ins` and `tx_outs` hold the `TxIn` and `TxOut` objects themselves, as
 /// a Python list holds its items: `tx.tx_ins[0].script_sig = s` changes the
 /// transaction, and a `TxIn` given to two transactions is shared by both.
-/// Each read of `tx_ins` or `tx_outs` builds a new list of those objects, so
-/// changing the list itself (`tx.tx_ins.append(i)`) does not; assign a new
-/// list, or use `add_tx_in` and `add_tx_out`. `copy()` copies the items too.
+/// `tx_ins` and `tx_outs` are tuples, so `tx.tx_ins.append(i)` raises rather
+/// than changing a copy; assign a new sequence, or use `add_tx_in` and
+/// `add_tx_out`. `copy()` copies the items too.
 #[pyclass(name = "Tx", dict, from_py_object)]
 #[derive(Default)]
 pub struct PyTx {
@@ -330,10 +330,11 @@ impl PyTx {
         })
     }
 
-    /// The inputs: the `TxIn` objects themselves, in a new list
+    /// The inputs: the `TxIn` objects themselves, in a tuple, so that
+    /// `tx.tx_ins.append(i)` raises rather than changing a copy
     #[getter]
-    fn tx_ins(&self, py: Python<'_>) -> Vec<Py<PyTxIn>> {
-        self.tx_ins.iter().map(|x| x.clone_ref(py)).collect()
+    fn tx_ins<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.tx_ins.iter().map(|x| x.clone_ref(py)))
     }
 
     #[setter]
@@ -341,10 +342,10 @@ impl PyTx {
         self.tx_ins = tx_ins;
     }
 
-    /// The outputs: the `TxOut` objects themselves, in a new list
+    /// The outputs: the `TxOut` objects themselves, in a tuple, as `tx_ins`
     #[getter]
-    fn tx_outs(&self, py: Python<'_>) -> Vec<Py<PyTxOut>> {
-        self.tx_outs.iter().map(|x| x.clone_ref(py)).collect()
+    fn tx_outs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.tx_outs.iter().map(|x| x.clone_ref(py)))
     }
 
     #[setter]
