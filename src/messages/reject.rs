@@ -33,8 +33,10 @@ pub const REJECT_TOOBUSY: u8 = 0x44;
 /// An update to a non-final transaction came faster than the node's
 /// replacement rate allows ("non-final-txn-replacement-rate")
 pub const REJECT_RATE_EXCEEDED: u8 = 0x45;
-/// A `createstrm` could not set up the stream (the node's
-/// `REJECT_STREAM_SETUP`, in `net/net_types.h`)
+/// A stream could not be set up (the node's `REJECT_STREAM_SETUP`, in
+/// `net/net_types.h`). The node sends it, then disconnects, for a
+/// `createstrm` that fails and for a `version` whose association ID is
+/// malformed or does not match the one it sent.
 pub const REJECT_STREAM_SETUP: u8 = 0x60;
 
 /// Rejected message
