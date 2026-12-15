@@ -25,8 +25,8 @@ use crate::{
         },
     },
     script::{
-        check_final_stack, stack::Stack, two_phase_stacks, Checker, Script, TransactionlessChecker,
-        TxVersionChecker, ZChecker, ZVersionChecker, NO_FLAGS,
+        check_final_stack, stack::Stack, stopped_at_break, two_phase_stacks, Checker, Script,
+        TransactionlessChecker, TxVersionChecker, ZChecker, ZVersionChecker, NO_FLAGS,
     },
     transaction::sighash::{
         sig_hash_preimage, sig_hash_preimage_checksig_index, uses_constant_digest, SigHashCache,
@@ -107,26 +107,27 @@ fn eval_script_with_stack(
 
 /// Two-phase evaluation, stopping at byte offset `break_at` of the locking
 /// script if given. The final-stack checks are made only when the locking
-/// script ran to its end.
+/// script ran to its end, which the returned bool says.
 fn eval_two_phase_with_checker(
     unlock: &[u8],
     lock: &[u8],
     z: Option<Hash256>,
     tx_version: i32,
     break_at: Option<usize>,
-) -> Result<(Stack, Stack, Option<usize>), ChainGangError> {
+) -> Result<(Stack, Stack, Option<usize>, bool), ChainGangError> {
     fn run<T: Checker>(
         unlock: &[u8],
         lock: &[u8],
         checker: &mut T,
         break_at: Option<usize>,
-    ) -> Result<(Stack, Stack, Option<usize>), ChainGangError> {
+    ) -> Result<(Stack, Stack, Option<usize>, bool), ChainGangError> {
         let (stack, alt_stack, stopped_at) =
             two_phase_stacks(unlock, lock, checker, NO_FLAGS, break_at)?;
-        if !matches!(stopped_at, Some(at) if at < lock.len()) {
+        let ran_to_end = !stopped_at_break(stopped_at, break_at, lock.len());
+        if ran_to_end {
             check_final_stack(&stack, checker, NO_FLAGS)?;
         }
-        Ok((stack, alt_stack, stopped_at))
+        Ok((stack, alt_stack, stopped_at, ran_to_end))
     }
     match z {
         Some(z) => run(
@@ -242,7 +243,8 @@ fn py_script_eval_pystack(
 ///
 /// The locking script stops at byte offset `break_at`, if given, after the
 /// unlocking script has run; the final-stack checks are then skipped unless
-/// it reached the end. Returns the stacks and where evaluation stopped.
+/// it reached the end. Returns the stacks, where evaluation stopped, and
+/// whether it ran to the end (a script ended by `OP_RETURN` did).
 #[pyfunction]
 #[pyo3(signature = (unlock, lock, tx_version, z=None, stack_param=None, alt_stack_param=None, break_at=None))]
 fn py_script_eval_two_phase_pystack(
@@ -253,7 +255,7 @@ fn py_script_eval_two_phase_pystack(
     stack_param: Option<PyStack>,
     alt_stack_param: Option<PyStack>,
     break_at: Option<usize>,
-) -> PyResult<(PyStack, PyStack, Option<usize>)> {
+) -> PyResult<(PyStack, PyStack, Option<usize>, bool)> {
     if tx_version <= 1 {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
             "two-phase eval requires tx_version > 1",
@@ -270,12 +272,13 @@ fn py_script_eval_two_phase_pystack(
         Some(sig_hash) => Some(parse_z_bytes(sig_hash)?),
         None => None,
     };
-    let (main_stack, alt_stack, stopped_at) =
+    let (main_stack, alt_stack, stopped_at, ran_to_end) =
         eval_two_phase_with_checker(unlock, lock, z_hash, tx_version, break_at)?;
     Ok((
         PyStack::from_stack(main_stack),
         PyStack::from_stack(alt_stack),
         stopped_at,
+        ran_to_end,
     ))
 }
 

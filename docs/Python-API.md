@@ -94,7 +94,7 @@ The `Context` class is the environment in which bitcoin scripts are executed. Fo
 Context has the following properties:
 * `cmds` - the commands to execute
 * `ip_start` - the byte offset of where to start executing the script from (optional). Not supported with two-phase evaluation or a transaction, where `evaluate_core()` raises `ValueError`
-* `ip_limit` - the byte offset in the script at which to stop executing (optional). 0 or `None` means no limit, except with a transaction, where 0 stops before the locking script. With two-phase evaluation (`lock_script` and `tx_version > 1`) or a transaction, it is an offset into the locking script, and the unlocking script always runs in full
+* `ip_limit` - the byte offset in the script at which to stop executing (optional). 0 or `None` means no limit, except with a transaction, where 0 stops before the locking script. With two-phase evaluation (`lock_script` and `tx_version > 1`) or a transaction, it is an offset into the locking script, and the unlocking script always runs in full; stopped before the end of the locking script, `evaluate()` returns false, as the script has not been checked. A post-Genesis `OP_RETURN` before the limit ends the script, and the final stack is checked. `set_ip_limit()` takes the same values
 * `z` - the hash of the transaction
 * `tx_version` - optional transaction version for Chronicle opcodes and rules (optional)
 * `lock_script` - optional lock script for Chronicle two-phase eval when `tx_version > 1` (optional)

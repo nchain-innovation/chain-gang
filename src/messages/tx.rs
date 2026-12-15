@@ -4,8 +4,8 @@ use crate::messages::{OutPoint, TxIn, TxOut, COINBASE_OUTPOINT_HASH, COINBASE_OU
 use crate::network::Network;
 use crate::script::{
     check_final_stack, eval_p2sh, eval_two_phase, eval_unlock_then_lock, is_push_only, op_codes,
-    two_phase_stacks, uses_relaxed_malleability, ContextualTransactionChecker, Stack,
-    TransactionChecker, CONSENSUS_ONLY, DISCOURAGE_UPGRADABLE_NOPS,
+    stopped_at_break, two_phase_stacks, uses_relaxed_malleability, ContextualTransactionChecker,
+    Stack, TransactionChecker, CONSENSUS_ONLY, DISCOURAGE_UPGRADABLE_NOPS,
     EXPLICIT_UPGRADABLE_NOPS_POLICY, NO_FLAGS, PREGENESIS_RULES,
 };
 use crate::transaction::sighash::SigHashCache;
@@ -522,9 +522,10 @@ impl Tx {
         let lock = &prev_out.lock_script.0;
         let (stack, alt_stack, stopped_at) =
             two_phase_stacks(&tx_in.unlock_script.0, lock, &mut checker, flags, break_at)?;
-        let final_stack = match stopped_at {
-            Some(at) if at < lock.len() => None,
-            _ => Some(check_final_stack(&stack, &checker, flags)),
+        let final_stack = if stopped_at_break(stopped_at, break_at, lock.len()) {
+            None
+        } else {
+            Some(check_final_stack(&stack, &checker, flags))
         };
         Ok(InputEvaluation {
             stack,
@@ -1712,6 +1713,40 @@ mod tests {
             let end = tx.eval_input(0, &prev_out(), Some(lock_len)).unwrap();
             assert_eq!(end.stopped_at, Some(lock_len));
             assert!(matches!(end.final_stack, Some(Ok(()))));
+        }
+
+        /// A post-Genesis OP_RETURN ends the locking script early. With a
+        /// break past it, that is the end, not a stop, so the final stack is
+        /// checked as validate checks it (#337 review).
+        #[test]
+        fn a_break_past_an_op_return_runs_to_the_end() {
+            let tx = Tx {
+                inputs: vec![TxIn {
+                    prev_output: outpoint(),
+                    unlock_script: Script::new(),
+                    sequence: 0xffffffff,
+                }],
+                ..unsigned(1)
+            };
+            let spends = |lock: Vec<u8>| TxOut {
+                satoshis: AMOUNT,
+                lock_script: Script(lock),
+            };
+            // OP_1 OP_RETURN <07>: passes; OP_0 OP_RETURN: fails
+            let pass = spends(vec![op_codes::OP_1, op_codes::OP_RETURN, 1, 7]);
+            let fail = spends(vec![op_codes::OP_0, op_codes::OP_RETURN, 1, 7]);
+            for break_at in [None, Some(2), Some(4), Some(100)] {
+                let e = tx.eval_input(0, &pass, break_at).unwrap();
+                assert!(matches!(e.final_stack, Some(Ok(()))), "{break_at:?}: {e:?}");
+                let e = tx.eval_input(0, &fail, break_at).unwrap();
+                assert!(matches!(e.final_stack, Some(Err(_))), "{break_at:?}: {e:?}");
+            }
+            // A break at or before the OP_RETURN stops there
+            for break_at in [0, 1] {
+                let e = tx.eval_input(0, &pass, Some(break_at)).unwrap();
+                assert_eq!(e.stopped_at, Some(break_at));
+                assert!(e.final_stack.is_none(), "{break_at}");
+            }
         }
 
         #[test]

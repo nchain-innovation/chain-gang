@@ -38,7 +38,10 @@ class Context:
     script and None means no limit. With two-phase evaluation
     (``lock_script`` and ``tx_version > 1``) it is an offset into the
     locking script, after the unlocking script has run in full, and
-    ``ip_start`` is not supported.
+    ``ip_start`` is not supported; stopped before the end of the locking
+    script, ``evaluate()`` is False, as in a transaction context. A
+    post-Genesis ``OP_RETURN`` before the limit ends the script, which is
+    then checked. ``set_ip_limit()`` takes the same values.
     """
     def __init__(
         self,
@@ -148,7 +151,7 @@ class Context:
                     self.ip_limit,
                 )
             elif self._uses_two_phase():
-                (self.stack, self.alt_stack, finish_loc) = py_script_eval_two_phase_pystack(
+                (self.stack, self.alt_stack, finish_loc, self._ran_to_end) = py_script_eval_two_phase_pystack(
                     self.cmds,
                     self.lock_cmds,
                     self.tx_version,
@@ -193,13 +196,20 @@ class Context:
                 return False
             return True
 
-        # Partial execution for debugging: skip final-stack policy.
+        if self._uses_two_phase():
+            # Stopped at ip_limit: the script has not been checked, as with a
+            # transaction. Ran to the end (a limit at or past it, or an
+            # OP_RETURN): the final-stack checks have been made.
+            if not self._ran_to_end:
+                if not quiet:
+                    print("script_eval stopped at ip_limit; use evaluate_core() and get_stack() to inspect it")
+                return False
+            return self._stack_top_is_true()
+
+        # Partial execution for debugging: skip final-stack policy, but the
+        # top of the stack must be true.
         if self.ip_limit is not None:
-            if self.stack.size() == 0:
-                return False
-            if self.get_stack()[0] == [0] or self.get_stack()[0] == []:
-                return False
-            return True
+            return self._stack_top_is_true()
 
         if self.tx_version is not None and self.tx_version > 1:
             return self._stack_top_is_true()
@@ -239,4 +249,6 @@ class Context:
         self.ip_start = start
 
     def set_ip_limit(self, limit: int) -> None:
-        self.ip_limit = limit
+        # As __init__: 0 means no limit, except with a transaction, where it
+        # stops before the locking script
+        self.ip_limit = limit if limit or self._uses_tx() else None

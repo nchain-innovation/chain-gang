@@ -131,6 +131,35 @@ class ContextTxTest(unittest.TestCase):
         context = Context(tx=spend, index=0, prev_tx=fund, ip_limit=1_000)
         self.assertTrue(context.evaluate())
 
+    def test_an_op_return_with_ip_limit_is_the_end(self):
+        # OP_1 OP_RETURN ends the locking script; a limit past the OP_RETURN
+        # is the end, and validate agrees (#337 review)
+        for lock_hex, valid in (("516a", True), ("006a", False)):
+            lock = Script(list(bytes.fromhex(lock_hex)))
+            fund = Tx(version=1, tx_ins=[], tx_outs=[TxOut(amount=AMOUNT, script_pubkey=lock)])
+            spend = Tx(
+                version=1,
+                tx_ins=[TxIn(display_tx_hash(fund), 0, Script([]))],
+                tx_outs=[TxOut(amount=900, script_pubkey=Script([0x51]))],
+            )
+            self.assertEqual(self.validates(fund, spend), valid)
+            for limit in (None, 2, 100):
+                context = Context(tx=spend, index=0, prev_tx=fund, ip_limit=limit)
+                self.assertEqual(context.evaluate(quiet=True), valid, (lock_hex, limit))
+            # At the OP_RETURN, it stops there
+            context = Context(tx=spend, index=0, prev_tx=fund, ip_limit=1)
+            self.assertFalse(context.evaluate(quiet=True))
+
+    def test_set_ip_limit_0_stops_before_the_locking_script(self):
+        # As in the constructor: with a transaction, 0 is a stop, not no limit
+        fund, spend = self.spend()
+        context = Context(tx=spend, index=0, prev_tx=fund)
+        context.set_ip_limit(0)
+        self.assertEqual(context.ip_limit, 0)
+        self.assertTrue(context.evaluate_core())
+        self.assertEqual(context.get_stack().size(), 2)
+        self.assertFalse(context.evaluate(quiet=True))
+
     def test_ip_limit_can_stop_inside_an_if(self):
         # OP_1 OP_IF OP_1 OP_ENDIF, stopped before the inner OP_1
         lock = Script([0x51, 0x63, 0x51, 0x68])

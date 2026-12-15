@@ -33,7 +33,7 @@ pub use self::checker::{
     ZVersionChecker,
 };
 pub(crate) use self::interpreter::{
-    check_final_stack, eval_p2sh, next_op, next_op_cursor, two_phase_stacks,
+    check_final_stack, eval_p2sh, next_op, next_op_cursor, stopped_at_break, two_phase_stacks,
 };
 pub use self::interpreter::{
     eval_two_phase, eval_two_phase_with_stack, eval_unlock_then_lock, is_push_only,

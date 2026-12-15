@@ -274,6 +274,25 @@ pub(crate) fn two_phase_stacks<T: Checker>(
     )
 }
 
+/// Whether evaluation of a `len`-byte script stopped at `break_at` before its
+/// end, given the offset the interpreter returned (`stopped_at`).
+///
+/// A post-Genesis `OP_RETURN` outside an `IF` also ends evaluation before
+/// the script's last byte, and the interpreter returns its offset. That is
+/// the end of the script, not a stop. The interpreter checks the break before
+/// each opcode, so an `OP_RETURN` it ran is below `break_at`, and a stop at
+/// the break is at or past it (#337 review).
+pub(crate) fn stopped_at_break(
+    stopped_at: Option<usize>,
+    break_at: Option<usize>,
+    len: usize,
+) -> bool {
+    match (stopped_at, break_at) {
+        (Some(at), Some(break_at)) => at >= break_at && at < len,
+        _ => false,
+    }
+}
+
 /// The checks a script's final stack must pass: not empty, true on top, and,
 /// where `checker` and `flags` apply the policy rules, nothing else on it.
 pub(crate) fn check_final_stack<T: Checker>(
