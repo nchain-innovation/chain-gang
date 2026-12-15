@@ -77,6 +77,33 @@ class LiveItemsTest(unittest.TestCase):
         tx.tx_ins = tx.tx_ins + (txin,)
         self.assertIs(tx.tx_ins[2], txin)
 
+    def test_read_change_assign_needs_a_list(self):
+        # The pattern that worked when the getter returned a list of copies
+        # now raises at the change; making a list first is the replacement
+        # (#338 review)
+        tx = make_tx()
+        new = TxIn(PREV, 9, Script([]))
+        ins = tx.tx_ins
+        with self.assertRaises(TypeError):
+            ins[0] = new
+        with self.assertRaises(AttributeError):
+            ins.insert(0, new)
+        self.assertEqual(tx.tx_ins[0].prev_index, 0)
+        # As the docs give it
+        ins = list(tx.tx_ins)
+        ins[0] = new
+        del ins[1]
+        tx.tx_ins = ins
+        self.assertEqual(len(tx.tx_ins), 1)
+        self.assertIs(tx.tx_ins[0], new)
+        outs = list(tx.tx_outs)
+        outs.pop()
+        tx.tx_outs = outs
+        self.assertEqual(tx.tx_outs, ())
+        # A list compares unequal to the tuple
+        self.assertNotEqual(tx.tx_ins, [new])
+        self.assertEqual(list(tx.tx_ins), [new])
+
     def test_copy_is_deep(self):
         tx = make_tx()
         copy = tx.copy()

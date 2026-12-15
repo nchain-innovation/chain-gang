@@ -152,7 +152,18 @@ tx.tx_ins[0].script_sig = unlock_script
 tx.tx_outs[1].amount -= 1
 ```
 
-A `TxIn` or `TxOut` given to two transactions is shared by both. `tx_ins` and `tx_outs` are tuples, so `tx.tx_ins.append(txin)` raises an error instead of changing a copy: assign a new sequence (`tx.tx_ins = [...]`, or `tx.tx_ins = tx.tx_ins + (txin,)`) or use `add_tx_in` and `add_tx_out`. In earlier releases these properties were lists of copies: changing an item, or the list, had no effect.
+A `TxIn` or `TxOut` given to two transactions is shared by both. `tx_ins` and `tx_outs` are tuples, so `tx.tx_ins.append(txin)` raises an error instead of changing a copy: assign a new sequence (`tx.tx_ins = [...]`, or `tx.tx_ins = tx.tx_ins + (txin,)`) or use `add_tx_in` and `add_tx_out`.
+
+In earlier releases these properties were new lists of copies on every read. Changing an item had no effect, and nor did changing the list unless it was assigned back. Code that read the list, changed it and assigned it back now raises `TypeError` or `AttributeError` at the change, as the tuple can't be changed. Make a list first:
+
+```python
+# Before: ins = tx.tx_ins; ins[0] = new_txin; tx.tx_ins = ins
+ins = list(tx.tx_ins)
+ins[0] = new_txin      # or del ins[i], ins.insert(i, txin), ins.pop()
+tx.tx_ins = ins
+```
+
+Comparisons with a list are now False: `tx.tx_ins == [txin]` is `False`; compare with a tuple, or `list(tx.tx_ins)`.
 
 Tx has the following methods:
 

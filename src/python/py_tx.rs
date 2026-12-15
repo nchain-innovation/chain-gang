@@ -208,6 +208,10 @@ pub fn tx_as_pytx(tx: &Tx) -> PyResult<PyTx> {
 /// `tx_ins` and `tx_outs` are tuples, so `tx.tx_ins.append(i)` raises rather
 /// than changing a copy; assign a new sequence, or use `add_tx_in` and
 /// `add_tx_out`. `copy()` copies the items too.
+///
+/// Before #338 these were new lists of copies on every read, so code that
+/// read the list, changed it and assigned it back worked. Now the change
+/// raises: make a list first (`ins = list(tx.tx_ins)`).
 #[pyclass(name = "Tx", dict, from_py_object)]
 #[derive(Default)]
 pub struct PyTx {
