@@ -32,12 +32,22 @@ pub struct Authresp {
 }
 
 impl Authresp {
-    /// Checks the field lengths are those the node accepts
+    /// Checks the field lengths are those the node accepts, and that the
+    /// public key is a compressed key as the node's `ProcessAuthRespMessage`
+    /// checks it (`CPubKey::IsValid`): a 0x02 or 0x03 prefix. Like the node,
+    /// this does not check the point is on the curve; the signature check,
+    /// which chain-gang does not make, would fail for one that is not.
     pub fn validate(&self) -> Result<(), ChainGangError> {
         if self.public_key.len() != AUTHRESP_PUBLIC_KEY_LENGTH {
             return Err(ChainGangError::BadData(format!(
                 "authresp public key of {} bytes",
                 self.public_key.len()
+            )));
+        }
+        if !matches!(self.public_key[0], 0x02 | 0x03) {
+            return Err(ChainGangError::BadData(format!(
+                "authresp public key prefix {:#04x} is not a compressed key's",
+                self.public_key[0]
             )));
         }
         if !(AUTHRESP_MIN_SIGNATURE_LENGTH..=AUTHRESP_MAX_SIGNATURE_LENGTH)
@@ -129,6 +139,16 @@ mod tests {
         let mut short_key = sample(0x47);
         short_key.public_key.pop();
         assert!(short_key.validate().is_err());
+        // A 33-byte key needs a compressed key's prefix, as CPubKey::IsValid
+        for prefix in [0x00, 0x04, 0x05, 0x06, 0x07] {
+            let mut key = sample(0x47);
+            key.public_key[0] = prefix;
+            let err = key.validate().unwrap_err().to_string();
+            assert!(err.contains("not a compressed key"), "{prefix}: {err}");
+        }
+        let mut odd = sample(0x47);
+        odd.public_key[0] = 0x03;
+        odd.validate().unwrap();
         // Over-long fields are refused as they are read
         let mut long_key = sample(0x47);
         long_key.public_key.push(0);

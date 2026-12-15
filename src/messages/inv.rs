@@ -1,12 +1,15 @@
 use crate::messages::inv_vect::InvVect;
-use crate::messages::message::Payload;
-use crate::util::{var_int, ChainGangError, Serializable};
+use crate::messages::message::{Payload, MAX_PAYLOAD_SIZE};
+use crate::util::{bounded_capacity, var_int, ChainGangError, Serializable};
 use std::fmt;
 use std::io;
 use std::io::{Read, Write};
 
-/// Maximum number of objects in an inv message
-pub const MAX_INV_ENTRIES: usize = 50000;
+/// Maximum number of objects in an inv, getdata or notfound message: as many
+/// as fit in [`MAX_PAYLOAD_SIZE`], the limit `Peer` advertises in its
+/// protoconf. The node sizes the invs it sends from the advertised limit
+/// (`net_processing.cpp`), so a smaller cap here would refuse what it sends.
+pub const MAX_INV_ENTRIES: usize = (MAX_PAYLOAD_SIZE as usize - 9) / InvVect::SIZE;
 
 /// Inventory payload describing objects a node knows about
 #[derive(Default, PartialEq, Eq, Hash, Clone)]
@@ -22,7 +25,7 @@ impl Serializable<Inv> for Inv {
             let msg = format!("Num objects exceeded maximum: {num_objects}");
             return Err(ChainGangError::BadData(msg));
         }
-        let mut objects = Vec::with_capacity(num_objects);
+        let mut objects = Vec::with_capacity(bounded_capacity(num_objects as u64));
         for _ in 0..num_objects {
             objects.push(InvVect::read(reader)?);
         }
@@ -87,18 +90,34 @@ mod tests {
 
     #[test]
     fn too_many_objects() {
-        let mut inv = Inv {
-            objects: Vec::new(),
+        // Refused on the count alone, before any object is read
+        let mut v = Vec::new();
+        var_int::write(MAX_INV_ENTRIES as u64 + 1, &mut v).unwrap();
+        let err = Inv::read(&mut Cursor::new(&v)).unwrap_err().to_string();
+        assert!(err.contains("exceeded maximum"), "{err}");
+    }
+
+    /// The cap is as many entries as fit in the limit Peer advertises, so
+    /// the largest inv the node sends (sized from the smaller of its 8 MiB
+    /// send limit and our advertised limit) is read
+    #[test]
+    fn the_cap_follows_the_advertised_limit() {
+        let fits = |n: usize| var_int::size(n as u64) + n * InvVect::SIZE;
+        assert!(fits(MAX_INV_ENTRIES) <= MAX_PAYLOAD_SIZE as usize);
+        assert!(fits(MAX_INV_ENTRIES + 1) > MAX_PAYLOAD_SIZE as usize);
+        let nodes = (8 << 20) / InvVect::SIZE;
+        assert!(nodes > 50_000);
+        let inv = Inv {
+            objects: vec![
+                InvVect {
+                    obj_type: INV_VECT_TX,
+                    hash: Hash256([8; 32]),
+                };
+                nodes
+            ],
         };
-        for _i in 0..MAX_INV_ENTRIES + 1 {
-            let inv_vect = InvVect {
-                obj_type: INV_VECT_TX,
-                hash: Hash256([8; 32]),
-            };
-            inv.objects.push(inv_vect);
-        }
         let mut v = Vec::new();
         inv.write(&mut v).unwrap();
-        assert!(Inv::read(&mut Cursor::new(&v)).is_err());
+        assert_eq!(Inv::read(&mut Cursor::new(&v)).unwrap(), inv);
     }
 }

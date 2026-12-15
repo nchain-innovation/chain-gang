@@ -41,6 +41,13 @@ pub const NO_CHECKSUM: [u8; 4] = [0x5d, 0xf6, 0xe0, 0xe2];
 /// [`MessageHeader::max_payload_size`].
 pub const MAX_PAYLOAD_SIZE: u32 = 0x02000000;
 
+/// The largest block-like payload (`block`, `cmpctblock`, `blocktxn`)
+/// accepted or sent: 4 GiB, as before extmsg support. The node's maximum
+/// block size is unlimited by default, but chain-gang holds a payload in
+/// memory, so a peer must not be able to make it buffer without limit. An
+/// extmsg carrying a larger block is refused.
+pub const MAX_BLOCK_PAYLOAD_SIZE: u64 = u32::MAX as u64;
+
 /// Max payload size of a `tx` message: the consensus maximum transaction size
 /// after Genesis (1 GB), as the node's `GetMaxMessageLength`
 pub const MAX_TX_PAYLOAD_SIZE: u32 = 1_000_000_000;
@@ -301,8 +308,8 @@ impl Message {
         header: &MessageHeader,
     ) -> Result<Self, ChainGangError> {
         Self::check_payload_size(header)?;
-        // payload_size may be up to u32::MAX for block-like commands and
-        // 1 GB for tx (see MessageHeader::max_payload_size), so the buffer grows with the
+        // payload_size may be up to MAX_BLOCK_PAYLOAD_SIZE for block-like
+        // commands and 1 GB for tx (see MessageHeader::max_payload_len), so the buffer grows with the
         // bytes that arrive rather than being sized from it (#164).
         let payload = read_exact_vec(reader, header.payload_len(), "message payload")?;
         Self::from_payload(header, payload)
@@ -762,13 +769,19 @@ fn write_with_payload<T: Serializable<T>>(
     // header declares more than the command's limit (`CNetMessage::Read`).
     // Check the declared size before serialising, so an oversized payload
     // is refused without first being built in memory. Nothing is written to
-    // `writer` when the payload is refused.
-    let mut max = MessageHeader {
-        magic,
-        command,
-        ..Default::default()
-    }
-    .max_payload_len(limits.max_payload_size);
+    // `writer` when the payload is refused. Block-like commands are not
+    // limited to MAX_BLOCK_PAYLOAD_SIZE when sent: that limit guards what a
+    // peer can make chain-gang buffer, and the node's maximum block size is
+    // unlimited by default.
+    let mut max = match command {
+        commands::BLOCK | commands::CMPCTBLOCK | commands::BLOCKTXN => u64::MAX,
+        _ => MessageHeader {
+            magic,
+            command,
+            ..Default::default()
+        }
+        .max_payload_len(limits.max_payload_size),
+    };
     if !limits.extended {
         max = max.min(u64::from(u32::MAX));
     }
@@ -1473,15 +1486,32 @@ mod tests_314 {
                 payload_size,
             }),
         };
-        // Block-like commands: the node's maximum block size is unlimited
+        // Block-like commands: up to MAX_BLOCK_PAYLOAD_SIZE, so a peer
+        // cannot make chain-gang buffer without limit
         for command in [commands::BLOCK, commands::CMPCTBLOCK, commands::BLOCKTXN] {
-            h(command, u64::from(u32::MAX) + 1)
+            h(command, MAX_BLOCK_PAYLOAD_SIZE)
                 .validate(MAGIC, MAX_PAYLOAD_SIZE)
                 .unwrap();
-            h(command, u64::MAX)
+            assert!(h(command, MAX_BLOCK_PAYLOAD_SIZE + 1)
                 .validate(MAGIC, MAX_PAYLOAD_SIZE)
-                .unwrap();
+                .is_err());
+            assert!(h(command, u64::MAX)
+                .validate(MAGIC, MAX_PAYLOAD_SIZE)
+                .is_err());
         }
+        // Any command starting with extmsg is extended, as in the node
+        let mut odd = commands::EXTMSG;
+        odd[6] = b'x';
+        let mut v = Vec::new();
+        MessageHeader {
+            command: odd,
+            ..h(commands::PING, 8)
+        }
+        .write(&mut v)
+        .unwrap();
+        let read = MessageHeader::read(&mut Cursor::new(&v)).unwrap();
+        assert_eq!(read.message_command(), commands::PING);
+        assert_eq!(read.payload_len(), 8);
         // Everything else keeps its limit
         h(commands::TX, u64::from(MAX_TX_PAYLOAD_SIZE))
             .validate(MAGIC, MAX_PAYLOAD_SIZE)

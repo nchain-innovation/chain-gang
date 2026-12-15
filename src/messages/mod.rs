@@ -112,10 +112,10 @@ pub use self::inv_vect::{
 };
 pub use self::merkle_block::MerkleBlock;
 pub use self::message::{
-    commands, Message, Payload, SendLimits, MAX_GETBLOCKTXN_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE,
-    MAX_PROTOCONF_PAYLOAD_SIZE, MAX_TX_PAYLOAD_SIZE, NO_CHECKSUM,
+    commands, Message, Payload, SendLimits, MAX_BLOCK_PAYLOAD_SIZE, MAX_GETBLOCKTXN_PAYLOAD_SIZE,
+    MAX_PAYLOAD_SIZE, MAX_PROTOCONF_PAYLOAD_SIZE, MAX_TX_PAYLOAD_SIZE, NO_CHECKSUM,
 };
-pub use self::message_header::{ExtendedMessageHeader, MessageHeader};
+pub use self::message_header::{is_extmsg, ExtendedMessageHeader, MessageHeader};
 pub use self::node_addr::NodeAddr;
 pub use self::node_addr_ex::NodeAddrEx;
 pub use self::out_point::{OutPoint, COINBASE_OUTPOINT_HASH, COINBASE_OUTPOINT_INDEX};

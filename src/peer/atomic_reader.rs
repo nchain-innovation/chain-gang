@@ -1,7 +1,7 @@
 use std::io;
 use std::io::Read;
 
-use crate::messages::{commands, Message, MessageHeader, MAX_PAYLOAD_SIZE};
+use crate::messages::{is_extmsg, Message, MessageHeader, MAX_PAYLOAD_SIZE};
 use crate::util::{ChainGangError, Serializable};
 
 /// Most bytes asked of the socket in one read.
@@ -62,7 +62,11 @@ impl<'a> AtomicReader<'a> {
                 return timeout_or_error(e);
             }
             // An extmsg header has 20 more bytes: its command and 64-bit size
-            if self.buf[4..16] == commands::EXTMSG {
+            if is_extmsg(
+                self.buf[4..16]
+                    .try_into()
+                    .expect("a header has a 12-byte command"),
+            ) {
                 if let Err(e) = self.fill(MessageHeader::EXTENDED_SIZE) {
                     return timeout_or_error(e);
                 }

@@ -47,6 +47,13 @@ pub struct MessageHeader {
     pub extended: Option<ExtendedMessageHeader>,
 }
 
+/// Whether a header's command makes it an extended header: as the node's
+/// `CMessageHeader::IsExtended` (`protocol.cpp`), any command starting with
+/// `extmsg`
+pub fn is_extmsg(command: &[u8; 12]) -> bool {
+    command.starts_with(b"extmsg")
+}
+
 impl MessageHeader {
     /// Size of the message header in bytes
     pub const SIZE: usize = 24;
@@ -97,13 +104,14 @@ impl MessageHeader {
     }
 
     /// The largest payload accepted for this header's command, as
-    /// [`MessageHeader::max_payload_size`], except that block-like commands
-    /// carried in an `extmsg` are not limited to `u32::MAX`: the node's
-    /// default maximum block size is unlimited
+    /// [`MessageHeader::max_payload_size`], with block-like commands limited
+    /// to [`MAX_BLOCK_PAYLOAD_SIZE`]
+    ///
+    /// [`MAX_BLOCK_PAYLOAD_SIZE`]: messages::MAX_BLOCK_PAYLOAD_SIZE
     pub fn max_payload_len(&self, default_max: u32) -> u64 {
         use messages::commands::{BLOCK, BLOCKTXN, CMPCTBLOCK};
         match self.message_command() {
-            BLOCK | CMPCTBLOCK | BLOCKTXN => u64::MAX,
+            BLOCK | CMPCTBLOCK | BLOCKTXN => messages::MAX_BLOCK_PAYLOAD_SIZE,
             _ => u64::from(self.max_payload_size(default_max)),
         }
     }
@@ -182,7 +190,7 @@ impl Serializable<MessageHeader> for MessageHeader {
         ret.payload_size = c.read_u32::<LittleEndian>()?;
         c.read_exact(&mut ret.checksum)?;
 
-        if ret.command == messages::commands::EXTMSG {
+        if is_extmsg(&ret.command) {
             let mut p = [0u8; MessageHeader::EXTENDED_SIZE - MessageHeader::SIZE];
             reader.read_exact(&mut p)?;
             let mut c = Cursor::new(p);
