@@ -14,6 +14,8 @@ pub const REJECT_INVALID: u8 = 0x10;
 pub const REJECT_OBSOLETE: u8 = 0x11;
 /// Message is a duplicate of one already seen
 pub const REJECT_DUPLICATE: u8 = 0x12;
+/// Transaction spends a frozen output (the node's `REJECT_SOFT_CONSENSUS_FREEZE`)
+pub const REJECT_SOFT_CONSENSUS_FREEZE: u8 = 0x13;
 /// Transaction or message is non-standard
 pub const REJECT_NONSTANDARD: u8 = 0x40;
 /// Transaction output is below the dust threshold
@@ -22,6 +24,13 @@ pub const REJECT_DUST: u8 = 0x41;
 pub const REJECT_INSUFFICIENT_FEE: u8 = 0x42;
 /// Block conflicts with a hardcoded checkpoint
 pub const REJECT_CHECKPOINT: u8 = 0x43;
+/// The node is too busy to process the transaction
+pub const REJECT_TOOBUSY: u8 = 0x44;
+/// The peer sent transactions faster than the node's rate limit allows
+pub const REJECT_RATE_EXCEEDED: u8 = 0x45;
+/// A `createstrm` could not set up the stream (the node's
+/// `REJECT_STREAM_SETUP`, in `net/net_types.h`)
+pub const REJECT_STREAM_SETUP: u8 = 0x60;
 
 /// Rejected message
 #[derive(Default, PartialEq, Eq, Hash, Clone)]
