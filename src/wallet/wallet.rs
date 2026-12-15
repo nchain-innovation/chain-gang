@@ -1,4 +1,5 @@
 use k256::ecdsa::{SigningKey, VerifyingKey};
+use zeroize::Zeroizing;
 
 use crate::{
     messages::Tx,
@@ -24,8 +25,54 @@ pub const TEST_PRIVATE_KEY: u8 = 0xef;
 const MAIN_PUBKEY_HASH: u8 = 0x00;
 const TEST_PUBKEY_HASH: u8 = 0x6f;
 
+/// The WIF version byte for `network`: 0x80 on mainnet, and 0xef on testnet,
+/// STN and regtest, which share it as in the node's chainparams. BTC and BCH
+/// networks are an error: chain-gang defines no keys for them.
+pub fn wif_prefix(network: Network) -> Result<u8, ChainGangError> {
+    match network {
+        Network::BSV_Mainnet => Ok(MAIN_PRIVATE_KEY),
+        Network::BSV_Testnet | Network::BSV_STN | Network::BSV_Regtest => Ok(TEST_PRIVATE_KEY),
+        Network::BTC_Mainnet
+        | Network::BTC_Testnet
+        | Network::BCH_Mainnet
+        | Network::BCH_Testnet => Err(ChainGangError::BadArgument(format!(
+            "{network} has no WIF version byte in chain-gang"
+        ))),
+    }
+}
+
+/// Encodes a private key as WIF for `network`, with the `0x01` suffix that
+/// marks a compressed public key only if `compressed`. The inverse of
+/// [`decode_wif`].
+pub fn encode_wif(
+    private_key: &SigningKey,
+    network: Network,
+    compressed: bool,
+) -> Result<String, ChainGangError> {
+    Ok(encode_wif_bytes(
+        &private_key.to_bytes(),
+        wif_prefix(network)?,
+        compressed,
+    ))
+}
+
+/// Encodes 32 private-key bytes as WIF under `prefix`. The copy made on the
+/// way is wiped when dropped.
+pub(crate) fn encode_wif_bytes(key: &[u8], prefix: u8, compressed: bool) -> String {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(34));
+    bytes.push(prefix);
+    bytes.extend_from_slice(key);
+    if compressed {
+        bytes.push(0x01);
+    }
+    encode_base58_checksum(&bytes)
+}
+
 /// Decodes a WIF string into its network, signing key and whether the key's
 /// public key is compressed.
+///
+/// The version byte 0xef is shared by testnet, STN and regtest, so a WIF for
+/// any of them decodes as [`Network::BSV_Testnet`].
 ///
 /// As in the node (`CBitcoinSecret::IsValid`), the payload after the version
 /// byte must be 32 bytes (an uncompressed key) or 33 ending in `0x01` (a
@@ -76,16 +123,15 @@ pub fn public_key_to_address(
 ) -> Result<String, ChainGangError> {
     let prefix_as_bytes: u8 = match network {
         Network::BSV_Mainnet => MAIN_PUBKEY_HASH,
-        // Regtest uses testnet's address version byte, per Network::addr_pubkeyhash_flag
-        Network::BSV_Testnet | Network::BSV_Regtest => TEST_PUBKEY_HASH,
-        Network::BSV_STN
-        | Network::BTC_Mainnet
+        // STN and regtest use testnet's address version byte, as in the
+        // node's chainparams and Network::addr_pubkeyhash_flag
+        Network::BSV_Testnet | Network::BSV_STN | Network::BSV_Regtest => TEST_PUBKEY_HASH,
+        Network::BTC_Mainnet
         | Network::BTC_Testnet
         | Network::BCH_Mainnet
         | Network::BCH_Testnet => {
             return Err(ChainGangError::BadArgument(format!(
-                "{} unknnown network.",
-                network
+                "{network} has no address version byte in chain-gang"
             )));
         }
     };
@@ -182,6 +228,12 @@ impl Wallet {
             network,
             compressed,
         })
+    }
+
+    /// The WIF for this wallet's key, compressed or not as its public key is,
+    /// so a wallet made from a WIF gives that WIF back.
+    pub fn to_wif(&self) -> Result<String, ChainGangError> {
+        encode_wif(&self.private_key, self.network, self.compressed)
     }
 
     /// Creates a wallet from an existing key pair and network, with a
@@ -387,10 +439,85 @@ mod tests {
         );
     }
 
+    /// STN uses testnet's address version byte too, as in the node's
+    /// chainparams (111). It used to be rejected (#317).
+    #[test]
+    fn stn_addresses_match_testnet() {
+        assert_eq!(
+            public_key_to_address(&PUBKEY, Network::BSV_STN).unwrap(),
+            public_key_to_address(&PUBKEY, Network::BSV_Testnet).unwrap()
+        );
+    }
+
+    /// The WIF for private key 1, from the node's base58 vectors and the
+    /// usual references: mainnet compressed and uncompressed.
+    #[test]
+    fn encode_wif_matches_known_wifs() {
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        let key = SigningKey::from_slice(&one).unwrap();
+        assert_eq!(
+            encode_wif(&key, Network::BSV_Mainnet, true).unwrap(),
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
+        );
+        assert_eq!(
+            encode_wif(&key, Network::BSV_Mainnet, false).unwrap(),
+            "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf"
+        );
+    }
+
+    /// `encode_wif` and `decode_wif` round-trip the key and the compression
+    /// flag. The test networks share one version byte (239), so all three
+    /// decode as testnet.
+    #[test]
+    fn encode_wif_round_trips() {
+        let key = SigningKey::from_slice(&[7; 32]).unwrap();
+        for (net, decoded) in [
+            (Network::BSV_Mainnet, Network::BSV_Mainnet),
+            (Network::BSV_Testnet, Network::BSV_Testnet),
+            (Network::BSV_STN, Network::BSV_Testnet),
+            (Network::BSV_Regtest, Network::BSV_Testnet),
+        ] {
+            for compressed in [true, false] {
+                let wif = encode_wif(&key, net, compressed).unwrap();
+                let (network, private_key, flag) = decode_wif(&wif).unwrap();
+                assert_eq!((network, flag), (decoded, compressed), "{net} {compressed}");
+                assert_eq!(private_key, key);
+                assert_eq!(
+                    wif_prefix(net).unwrap(),
+                    if net == Network::BSV_Mainnet {
+                        MAIN_PRIVATE_KEY
+                    } else {
+                        TEST_PRIVATE_KEY
+                    }
+                );
+            }
+        }
+        for net in [
+            Network::BTC_Mainnet,
+            Network::BTC_Testnet,
+            Network::BCH_Mainnet,
+            Network::BCH_Testnet,
+        ] {
+            assert!(encode_wif(&key, net, true).is_err(), "{net}");
+        }
+    }
+
+    /// `Wallet::to_wif` gives back the WIF the wallet was made from,
+    /// compressed or not.
+    #[test]
+    fn wallet_to_wif_round_trips() {
+        for wif in [
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
+            "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf",
+        ] {
+            assert_eq!(Wallet::from_wif(wif).unwrap().to_wif().unwrap(), wif);
+        }
+    }
+
     #[test]
     fn networks_without_an_address_prefix_are_rejected() {
         for net in [
-            Network::BSV_STN,
             Network::BTC_Mainnet,
             Network::BTC_Testnet,
             Network::BCH_Mainnet,

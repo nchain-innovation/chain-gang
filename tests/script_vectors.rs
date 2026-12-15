@@ -8,10 +8,10 @@
 //! chain-gang's transaction validation the same question.
 //!
 //! chain-gang does not take the node's flags one by one. It has an era
-//! (pre- or post-Genesis, per output), a policy/consensus switch and the
-//! sighash FORKID requirement and independently selected upgradeable NOP
-//! policy, so each row's flags are mapped onto those (see
-//! `Mode::from_flags`). Of the 1483 rows, 1396 agree with the node. The rest
+//! (pre- or post-Genesis, per output), a policy/consensus switch, the
+//! sighash FORKID requirement, BIP16 (P2SH) and independently selected
+//! upgradeable NOP policy, so each row's flags are mapped onto those (see
+//! `Mode::from_flags`). Of the 1483 rows, 1398 agree with the node. The rest
 //! are listed, each under its reason, in one of two places:
 //!
 //! - `MODELLING_GAPS`: the verdict turns on a flag chain-gang does not take
@@ -232,6 +232,8 @@ struct Mode {
     discourage_upgradable_nops: bool,
     /// `SIGHASH_FORKID`.
     require_forkid: bool,
+    /// `P2SH`: BIP16, which chain-gang takes per block (#309).
+    p2sh: bool,
 }
 
 impl Mode {
@@ -246,6 +248,7 @@ impl Mode {
                 .any(|f| set.contains(f)),
             discourage_upgradable_nops: set.contains("DISCOURAGE_UPGRADABLE_NOPS"),
             require_forkid: set.contains("SIGHASH_FORKID"),
+            p2sh: set.contains("P2SH"),
         }
     }
 }
@@ -354,12 +357,17 @@ fn chain_gang_verdict(row: &Row) -> Result<(), String> {
         pregenesis.insert(outpoint);
     }
 
+    // A context at Chronicle's activation, with the output created there too,
+    // is what `validate_with_nop_policy` assumes; it also carries the P2SH flag.
+    let heights = HashMap::from([(spend.inputs[0].prev_output.clone(), 0)]);
+    let context = ChronicleValidationContext::new(0, 0, &heights, None).with_p2sh_active(mode.p2sh);
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        spend.validate_with_nop_policy(
+        spend.validate_with_chronicle_context_and_nop_policy(
             mode.require_forkid,
             mode.genesis_tx,
             &utxos,
             &pregenesis,
+            &context,
             !mode.policy,
             mode.discourage_upgradable_nops,
         )
@@ -391,11 +399,6 @@ const MODELLING_GAPS: &[(&str, &[usize])] = &[
         "Without the node's CHECKLOCKTIMEVERIFY and CHECKSEQUENCEVERIFY \
          flags, and before Chronicle, NOP2 to NOP8 do nothing. chain-gang always runs CLTV and CSV in those slots.",
         &[332, 333, 506, 507],
-    ),
-    (
-        "chain-gang always spends a pre-Genesis P2SH output as P2SH. These \
-         rows leave the node's P2SH flag off.",
-        &[1379, 1449],
     ),
     (
         "Tx::validate requires a push-only unlocking script wherever the \

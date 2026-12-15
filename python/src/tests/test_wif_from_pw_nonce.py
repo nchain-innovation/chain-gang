@@ -42,9 +42,16 @@ class WifFromPwNonceTest(unittest.TestCase):
 
     def test_network_without_a_wif_prefix_raises(self):
         # Parses as a Network, but the crate defines no WIF prefix for it
-        for name in ["BSV_STN", "BTC_Mainnet", "BCH_Testnet"]:
+        for name in ["BTC_Mainnet", "BCH_Testnet"]:
             with self.assertRaises(Exception, msg=f"{name} should be rejected"):
                 wif_from_pw_nonce("password", "nonce", name)
+
+    def test_stn_shares_the_testnet_prefix(self):
+        # STN's WIF version byte is testnet's, as in the node (#317)
+        self.assertEqual(
+            wif_from_pw_nonce("password", "nonce", "BSV_STN"),
+            wif_from_pw_nonce("password", "nonce", "BSV_Testnet"),
+        )
 
 
 if __name__ == "__main__":
