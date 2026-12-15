@@ -35,7 +35,10 @@ class Context:
 
     ``ip_limit`` is a byte offset into the script. In the first mode, 0 (or
     None) means no limit; with a transaction, 0 stops before the locking
-    script and None means no limit.
+    script and None means no limit. With two-phase evaluation
+    (``lock_script`` and ``tx_version > 1``) it is an offset into the
+    locking script, after the unlocking script has run in full, and
+    ``ip_start`` is not supported.
     """
     def __init__(
         self,
@@ -133,6 +136,8 @@ class Context:
 
         if self._uses_tx() and self.ip_start is not None:
             raise ValueError("ip_start is not supported with a transaction context")
+        if not self._uses_tx() and self._uses_two_phase() and self.ip_start is not None:
+            raise ValueError("ip_start is not supported with two-phase evaluation")
 
         try:
             if self._uses_tx():
@@ -150,6 +155,7 @@ class Context:
                     self.z,
                     None,
                     None,
+                    self.ip_limit,
                 )
             else:
                 (self.stack, self.alt_stack, finish_loc) = py_script_eval_pystack(

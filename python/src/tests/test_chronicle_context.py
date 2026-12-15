@@ -73,6 +73,57 @@ class ChronicleContextTest(unittest.TestCase):
         self.assertTrue(ctx.evaluate())
         self.assertEqual(ctx.get_altstack().size(), 0)
 
+    def test_two_phase_ip_limit_stops_in_the_locking_script(self):
+        # The unlocking script leaves 5; the locking script is OP_5 OP_EQUAL
+        unlock = Script.parse_string("OP_2 OP_3 OP_ADD")
+        lock = Script.parse_string("OP_5 OP_EQUAL")
+        ctx = Context(script=unlock, lock_script=lock, tx_version=2, ip_limit=1)
+        self.assertTrue(ctx.evaluate_core())
+        self.assertEqual(ctx.get_stack().size(), 2)
+        # At or past the end it runs to the end
+        for limit in (2, 100):
+            ctx = Context(script=unlock, lock_script=lock, tx_version=2, ip_limit=limit)
+            self.assertTrue(ctx.evaluate())
+            self.assertEqual(ctx.get_stack().size(), 1)
+
+    def test_two_phase_ip_limit_can_stop_inside_an_if(self):
+        unlock = Script.parse_string("OP_5")
+        lock = Script([OP_1, OP_IF, OP_1, OP_ENDIF])
+        ctx = Context(script=unlock, lock_script=lock, tx_version=2, ip_limit=2)
+        self.assertTrue(ctx.evaluate_core())
+        self.assertEqual(ctx.get_stack().size(), 1)
+        # A script that fails after the limit is not run that far
+        lock = Script.parse_string("OP_5 OP_6 OP_EQUALVERIFY")
+        ctx = Context(script=unlock, lock_script=lock, tx_version=2, ip_limit=2)
+        self.assertTrue(ctx.evaluate_core())
+        self.assertEqual(ctx.get_stack().size(), 3)
+        self.assertFalse(
+            Context(script=unlock, lock_script=lock, tx_version=2).evaluate_core(quiet=True)
+        )
+
+    def test_two_phase_final_stack_is_checked_only_at_the_end(self):
+        unlock = Script.parse_string("OP_5")
+        # Stopped with a false value on top: the stacks so far, no error
+        lock = Script.parse_string("OP_0 OP_DROP OP_1")
+        ctx = Context(script=unlock, lock_script=lock, tx_version=2, ip_limit=1)
+        self.assertTrue(ctx.evaluate_core())
+        self.assertEqual(ctx.get_stack().size(), 2)
+        # Run to the end with a false value on top: an error, limit or not
+        lock = Script.parse_string("OP_5 OP_EQUAL OP_0")
+        for limit in (None, 100):
+            ctx = Context(script=unlock, lock_script=lock, tx_version=2, ip_limit=limit)
+            self.assertFalse(ctx.evaluate_core(quiet=True), limit)
+
+    def test_two_phase_ip_start_is_refused(self):
+        unlock = Script.parse_string("OP_2 OP_3 OP_ADD")
+        lock = Script.parse_string("OP_5 OP_EQUAL")
+        with self.assertRaises(ValueError):
+            Context(script=unlock, lock_script=lock, tx_version=2, ip_start=1).evaluate_core()
+        ctx = Context(script=unlock, lock_script=lock, tx_version=2)
+        ctx.set_ip_start(1)
+        with self.assertRaises(ValueError):
+            ctx.evaluate_core()
+
     def test_relaxed_clean_stack(self):
         script = Script.parse_string("OP_1 OP_2 OP_1")
         self.assertFalse(Context(script=script, tx_version=1).evaluate())

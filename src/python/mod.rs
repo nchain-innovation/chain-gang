@@ -25,8 +25,8 @@ use crate::{
         },
     },
     script::{
-        eval_two_phase_with_stack, stack::Stack, Script, TransactionlessChecker, TxVersionChecker,
-        ZChecker, ZVersionChecker, NO_FLAGS,
+        check_final_stack, stack::Stack, two_phase_stacks, Checker, Script, TransactionlessChecker,
+        TxVersionChecker, ZChecker, ZVersionChecker, NO_FLAGS,
     },
     transaction::sighash::{
         sig_hash_preimage, sig_hash_preimage_checksig_index, uses_constant_digest, SigHashCache,
@@ -105,21 +105,37 @@ fn eval_script_with_stack(
     }
 }
 
+/// Two-phase evaluation, stopping at byte offset `break_at` of the locking
+/// script if given. The final-stack checks are made only when the locking
+/// script ran to its end.
 fn eval_two_phase_with_checker(
     unlock: &[u8],
     lock: &[u8],
     z: Option<Hash256>,
     tx_version: i32,
-) -> Result<(Stack, Stack), ChainGangError> {
+    break_at: Option<usize>,
+) -> Result<(Stack, Stack, Option<usize>), ChainGangError> {
+    fn run<T: Checker>(
+        unlock: &[u8],
+        lock: &[u8],
+        checker: &mut T,
+        break_at: Option<usize>,
+    ) -> Result<(Stack, Stack, Option<usize>), ChainGangError> {
+        let (stack, alt_stack, stopped_at) =
+            two_phase_stacks(unlock, lock, checker, NO_FLAGS, break_at)?;
+        if !matches!(stopped_at, Some(at) if at < lock.len()) {
+            check_final_stack(&stack, checker, NO_FLAGS)?;
+        }
+        Ok((stack, alt_stack, stopped_at))
+    }
     match z {
-        Some(z) => {
-            let mut checker = ZVersionChecker { z, tx_version };
-            eval_two_phase_with_stack(unlock, lock, &mut checker, NO_FLAGS)
-        }
-        None => {
-            let mut checker = TxVersionChecker { tx_version };
-            eval_two_phase_with_stack(unlock, lock, &mut checker, NO_FLAGS)
-        }
+        Some(z) => run(
+            unlock,
+            lock,
+            &mut ZVersionChecker { z, tx_version },
+            break_at,
+        ),
+        None => run(unlock, lock, &mut TxVersionChecker { tx_version }, break_at),
     }
 }
 
@@ -223,8 +239,12 @@ fn py_script_eval_pystack(
 }
 
 /// Evaluates unlock and lock scripts in separate phases (Chronicle, `tx.version > 1`).
+///
+/// The locking script stops at byte offset `break_at`, if given, after the
+/// unlocking script has run; the final-stack checks are then skipped unless
+/// it reached the end. Returns the stacks and where evaluation stopped.
 #[pyfunction]
-#[pyo3(signature = (unlock, lock, tx_version, z=None, stack_param=None, alt_stack_param=None))]
+#[pyo3(signature = (unlock, lock, tx_version, z=None, stack_param=None, alt_stack_param=None, break_at=None))]
 fn py_script_eval_two_phase_pystack(
     unlock: &[u8],
     lock: &[u8],
@@ -232,6 +252,7 @@ fn py_script_eval_two_phase_pystack(
     z: Option<&[u8]>,
     stack_param: Option<PyStack>,
     alt_stack_param: Option<PyStack>,
+    break_at: Option<usize>,
 ) -> PyResult<(PyStack, PyStack, Option<usize>)> {
     if tx_version <= 1 {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -249,11 +270,12 @@ fn py_script_eval_two_phase_pystack(
         Some(sig_hash) => Some(parse_z_bytes(sig_hash)?),
         None => None,
     };
-    let (main_stack, alt_stack) = eval_two_phase_with_checker(unlock, lock, z_hash, tx_version)?;
+    let (main_stack, alt_stack, stopped_at) =
+        eval_two_phase_with_checker(unlock, lock, z_hash, tx_version, break_at)?;
     Ok((
         PyStack::from_stack(main_stack),
         PyStack::from_stack(alt_stack),
-        None,
+        stopped_at,
     ))
 }
 
