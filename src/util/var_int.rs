@@ -18,6 +18,10 @@ pub fn size(n: u64) -> usize {
 }
 
 /// Writes the var int to bytes
+///
+/// Values above [`MAX_SIZE`] are written in the 9-byte form, for 64-bit fields
+/// such as BIP155 `addrv2` services. The node refuses them as a count or
+/// length, and [`read`] does too, so a count or length must not exceed it.
 pub fn write(n: u64, writer: &mut dyn Write) -> io::Result<()> {
     if n <= 252 {
         writer.write_u8(n as u8)?;
