@@ -9,8 +9,7 @@
 //! - `getblocktxn`: an estimate from the maximum block size, plus a header;
 //! - everything else: the configured receive limit.
 //!
-//! chain-gang follows this for the commands it parses. It neither parses nor
-//! requests `datareftx` or `hdrsen`, so it keeps those at the default limit.
+//! chain-gang follows this, `datareftx` and `hdrsen` included.
 //!
 //! chain-gang used to exempt only `block` from its 32 MiB limit, so a valid
 //! `tx`, `cmpctblock` or `blocktxn` over 32 MiB made it drop the peer.
@@ -116,24 +115,30 @@ fn a_cmpctblock_over_32_mib_is_received() {
 }
 
 #[test]
-fn tx_is_limited_to_the_consensus_tx_size() {
+fn tx_and_datareftx_are_limited_to_the_consensus_tx_size() {
     assert_eq!(MAX_TX_PAYLOAD_SIZE, 1_000_000_000);
-    let c = commands::TX;
-    assert!(header(c, MAX_TX_PAYLOAD_SIZE)
-        .validate(MAGIC, MAX_PAYLOAD_SIZE)
-        .is_ok());
-    assert!(is_bad_size(
-        header(c, MAX_TX_PAYLOAD_SIZE + 1).validate(MAGIC, MAX_PAYLOAD_SIZE)
-    ));
-    // The consensus limit holds whatever the caller's default is.
-    assert!(is_bad_size(
-        header(c, MAX_TX_PAYLOAD_SIZE + 1).validate(MAGIC, u32::MAX)
-    ));
+    for c in [commands::TX, commands::DATAREFTX] {
+        assert!(header(c, MAX_TX_PAYLOAD_SIZE)
+            .validate(MAGIC, MAX_PAYLOAD_SIZE)
+            .is_ok());
+        assert!(is_bad_size(
+            header(c, MAX_TX_PAYLOAD_SIZE + 1).validate(MAGIC, MAX_PAYLOAD_SIZE)
+        ));
+        // The consensus limit holds whatever the caller's default is.
+        assert!(is_bad_size(
+            header(c, MAX_TX_PAYLOAD_SIZE + 1).validate(MAGIC, u32::MAX)
+        ));
+    }
 }
 
 #[test]
 fn block_like_commands_are_not_limited_by_the_default() {
-    for c in [commands::BLOCK, commands::CMPCTBLOCK, commands::BLOCKTXN] {
+    for c in [
+        commands::BLOCK,
+        commands::CMPCTBLOCK,
+        commands::BLOCKTXN,
+        commands::HDRSEN,
+    ] {
         assert!(
             header(c, u32::MAX)
                 .validate(MAGIC, MAX_PAYLOAD_SIZE)
@@ -163,10 +168,7 @@ fn other_commands_keep_the_default_limit() {
         commands::INV,
         commands::HEADERS,
         commands::ADDR,
-        // Not parsed or requested by chain-gang; the node gives these the
-        // tx and block limits.
-        command("datareftx"),
-        command("hdrsen"),
+        commands::DSDETECTED,
         command("unknown"),
     ] {
         assert!(header(c, MAX_PAYLOAD_SIZE)

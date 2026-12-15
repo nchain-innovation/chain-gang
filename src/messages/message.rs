@@ -19,7 +19,10 @@ use crate::messages::Authresp;
 use crate::messages::Blocktxn;
 use crate::messages::Cmpctblock;
 use crate::messages::Createstrm;
+use crate::messages::Datareftx;
+use crate::messages::Dsdetected;
 use crate::messages::Getblocktxn;
+use crate::messages::HdrsEn;
 use crate::messages::Revokemid;
 use crate::messages::Streamack;
 
@@ -274,6 +277,12 @@ pub enum Message {
     GetHdrsEn(BlockLocator),
     /// Requests that new blocks be announced with enriched headers
     SendHdrsEn,
+    /// Enriched block headers, the answer to `gethdrsen`
+    HdrsEn(HdrsEn),
+    /// A notice that blocks holding a double spend attempt were seen
+    Dsdetected(Dsdetected),
+    /// A miner ID data reference transaction and its merkle proof
+    Datareftx(Datareftx),
 }
 
 impl Message {
@@ -586,6 +595,24 @@ impl Message {
             return Ok(Message::SendHdrsEn);
         }
 
+        if command == commands::HDRSEN {
+            header.verify_checksum(&payload)?;
+            let hdrsen = HdrsEn::read(&mut Cursor::new(payload))?;
+            return Ok(Message::HdrsEn(hdrsen));
+        }
+
+        if command == commands::DSDETECTED {
+            header.verify_checksum(&payload)?;
+            let dsdetected = Dsdetected::read(&mut Cursor::new(payload))?;
+            return Ok(Message::Dsdetected(dsdetected));
+        }
+
+        if command == commands::DATAREFTX {
+            header.verify_checksum(&payload)?;
+            let datareftx = Datareftx::read(&mut Cursor::new(payload))?;
+            return Ok(Message::Datareftx(datareftx));
+        }
+
         // Unknown message
         if !payload.is_empty() {
             header.verify_checksum(&payload)?;
@@ -653,6 +680,9 @@ impl Message {
             Message::Revokemid(p) => write_with_payload(writer, REVOKEMID, p, magic, limits),
             Message::GetHdrsEn(p) => write_with_payload(writer, GETHDRSEN, p, magic, limits),
             Message::SendHdrsEn => write_without_payload(writer, SENDHDRSEN, magic),
+            Message::HdrsEn(p) => write_with_payload(writer, HDRSEN, p, magic, limits),
+            Message::Dsdetected(p) => write_with_payload(writer, DSDETECTED, p, magic, limits),
+            Message::Datareftx(p) => write_with_payload(writer, DATAREFTX, p, magic, limits),
         }
     }
 }
@@ -714,6 +744,9 @@ impl fmt::Debug for Message {
                 .field("hash_stop", &p.hash_stop)
                 .finish(),
             Message::SendHdrsEn => f.write_str("SendHdrsEn"),
+            Message::HdrsEn(p) => f.write_str(&format!("{p:#?}")),
+            Message::Dsdetected(p) => f.write_str(&format!("{p:#?}")),
+            Message::Datareftx(p) => f.write_str(&format!("{p:#?}")),
         }
     }
 }
@@ -774,7 +807,7 @@ fn write_with_payload<T: Serializable<T>>(
     // peer can make chain-gang buffer, and the node's maximum block size is
     // unlimited by default.
     let mut max = match command {
-        commands::BLOCK | commands::CMPCTBLOCK | commands::BLOCKTXN => u64::MAX,
+        commands::BLOCK | commands::CMPCTBLOCK | commands::BLOCKTXN | commands::HDRSEN => u64::MAX,
         _ => MessageHeader {
             magic,
             command,
@@ -1745,24 +1778,87 @@ mod tests_314 {
     }
 
     #[test]
-    fn commands_chain_gang_does_not_parse_are_other() {
-        for (command, name) in [
-            (commands::HDRSEN, "hdrsen"),
-            (commands::DSDETECTED, "dsdetected"),
-            (commands::DATAREFTX, "datareftx"),
-        ] {
-            let payload = [1, 2, 3];
-            let header = MessageHeader {
-                magic: MAGIC,
-                command,
-                payload_size: 3,
-                checksum: checksum(&payload),
-                extended: None,
-            };
-            match Message::from_payload(&header, payload.to_vec()).unwrap() {
-                Message::Other(c) => assert_eq!(c.trim_end_matches('\0'), name),
-                m => panic!("{m:?}"),
-            }
-        }
+    fn hdrsen_dsdetected_and_datareftx_are_read() {
+        use crate::messages::datareftx::tests::datareftx;
+        use crate::messages::dsdetected::tests::dsdetected;
+        use crate::messages::hdrsen::tests::hdrsen;
+        round_trip(Message::HdrsEn(hdrsen()));
+        round_trip(Message::Dsdetected(dsdetected()));
+        round_trip(Message::Datareftx(datareftx()));
+    }
+
+    #[test]
+    fn a_bad_dsdetected_is_an_error_not_other() {
+        use crate::messages::dsdetected::tests::dsdetected;
+        let mut m = dsdetected();
+        m.blocks.truncate(1);
+        let mut payload = Vec::new();
+        m.write(&mut payload).unwrap();
+        let header = MessageHeader {
+            magic: MAGIC,
+            command: commands::DSDETECTED,
+            payload_size: payload.len() as u32,
+            checksum: checksum(&payload),
+            extended: None,
+        };
+        assert!(Message::from_payload(&header, payload).is_err());
+    }
+
+    #[test]
+    fn datareftx_has_the_tx_limit_and_hdrsen_the_block_limit() {
+        let header = |command| MessageHeader {
+            magic: MAGIC,
+            command,
+            payload_size: 0,
+            checksum: [0; 4],
+            extended: None,
+        };
+        let default_max = 1000;
+        assert_eq!(
+            header(commands::DATAREFTX).max_payload_size(default_max),
+            header(commands::TX).max_payload_size(default_max)
+        );
+        assert_eq!(
+            header(commands::DATAREFTX).max_payload_len(default_max),
+            u64::from(MAX_TX_PAYLOAD_SIZE)
+        );
+        assert_eq!(
+            header(commands::HDRSEN).max_payload_size(default_max),
+            u32::MAX
+        );
+        assert_eq!(
+            header(commands::HDRSEN).max_payload_len(default_max),
+            MAX_BLOCK_PAYLOAD_SIZE
+        );
+        assert_eq!(
+            header(commands::DSDETECTED).max_payload_size(default_max),
+            default_max
+        );
+        // A received hdrsen may be larger than the default limit
+        let mut h = header(commands::HDRSEN);
+        h.payload_size = MAX_PAYLOAD_SIZE + 1;
+        assert!(h.validate(MAGIC, MAX_PAYLOAD_SIZE).is_ok());
+        let mut h = header(commands::DSDETECTED);
+        h.payload_size = MAX_PAYLOAD_SIZE + 1;
+        assert!(h.validate(MAGIC, MAX_PAYLOAD_SIZE).is_err());
+    }
+
+    #[test]
+    fn an_hdrsen_over_the_receivers_default_limit_is_sent() {
+        use crate::messages::hdrsen::tests::hdrsen;
+        let m = Message::HdrsEn(hdrsen());
+        let limits = SendLimits {
+            max_payload_size: 10,
+            extended: true,
+        };
+        let mut v = Vec::new();
+        m.write_with_limits(&mut v, MAGIC, &limits).unwrap();
+        assert_eq!(Message::read(&mut Cursor::new(&v), MAGIC).unwrap(), m);
+        // A dsdetected is held to it
+        use crate::messages::dsdetected::tests::dsdetected;
+        let m = Message::Dsdetected(dsdetected());
+        assert!(m
+            .write_with_limits(&mut Vec::new(), MAGIC, &limits)
+            .is_err());
     }
 }

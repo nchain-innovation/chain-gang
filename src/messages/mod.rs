@@ -65,14 +65,18 @@ mod block_locator;
 mod blocktxn;
 mod cmpctblock;
 mod createstrm;
+mod datareftx;
+mod dsdetected;
 mod fee_filter;
 mod filter_add;
 mod filter_load;
 mod getblocktxn;
+mod hdrsen;
 mod headers;
 mod inv;
 mod inv_vect;
 mod merkle_block;
+mod merkle_proof;
 mod message;
 mod message_header;
 mod node_addr;
@@ -149,7 +153,10 @@ pub use self::createstrm::{
     Createstrm, ASSOCIATION_ID_TYPE_UUID, MAX_SUPPORTED_STREAM_TYPE, MIN_SUPPORTED_STREAM_TYPE,
     UUID_ASSOCIATION_ID_LENGTH,
 };
+pub use self::datareftx::Datareftx;
+pub use self::dsdetected::{Dsdetected, DsdetectedBlock, DSDETECTED_VERSION};
 pub use self::getblocktxn::Getblocktxn;
+pub use self::hdrsen::{EnrichedHeader, HdrsEn, TxAndProof};
 pub use self::protoconf::{
     Protoconf, DEFAULT_STREAM_POLICY, MAX_STREAM_POLICIES_LENGTH, MIN_MAX_RECV_PAYLOAD_LENGTH,
     PROTOCONF_NUMBER_OF_FIELDS,
