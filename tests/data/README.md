@@ -12,6 +12,8 @@ of the consensus rules (CS-491).
 | `base58_encode_decode.json` | `src/test/data/base58_encode_decode.json` | `2c56f0292ffe76083430557700a095e72e1e0483343667159700e6942795810f` |
 | `base58_keys_valid.json` | `src/test/data/base58_keys_valid.json` | `b0531bd28c931a105539d1cc26b9b8d0a866c91fe24bb46c96ac13149aa4ae78` |
 | `base58_keys_invalid.json` | `src/test/data/base58_keys_invalid.json` | `5e49887829b551d20190154695579c4c23e62fbd2c1de069a2299161daa8eeae` |
+| `tx_valid.json` | `src/test/data/tx_valid.json` | `20e42308ead38db645454c4def763288e8cef2e5c47a4d9088e53dc7fc01419d` |
+| `tx_invalid.json` | `src/test/data/tx_invalid.json` | `536a533f00714374d15fb24f601b989a87f9447a7a414a6532380e41c09c4fbe` |
 
 Taken from commit
 [`879fc8b42168dd0e608dafd51b39c6dabad37d4d`](https://github.com/bitcoin-sv/bitcoin-sv/tree/879fc8b42168dd0e608dafd51b39c6dabad37d4d/src/test/data)
@@ -64,6 +66,14 @@ in this directory, out of the published crate.
   their reasons: 104 whose verdict turns on a flag chain-gang does not take
   one by one (`MODELLING_GAPS`), and 44 where chain-gang appears to be wrong
   (`KNOWN_DIFFERENCES`).
+- `tx_valid.json` and `tx_invalid.json` — `tests/tx_vectors.rs`, run by
+  `cargo test --test tx_vectors`. Each row's transaction goes through
+  `Tx::validate` once per flag set, with the flags mapped as for
+  `script_tests.json`; a coinbase goes through `Block::validate_unmined` in a
+  block of its own. 122 of the 178 valid pairs are accepted; the other 56 are
+  rejected under a rule the node's harness leaves off but its validation
+  applies (`MODELLING_GAPS`). All 88 invalid pairs are rejected, 7 of them
+  only for low S (`AGREE_FOR_ANOTHER_REASON`).
 - `base58_*.json` — `tests/base58_vectors.rs` (`cargo test --test
   base58_vectors`) through the Rust address and WIF functions, and
   `python/src/tests/test_base58_vectors.py` through the Python ones.
