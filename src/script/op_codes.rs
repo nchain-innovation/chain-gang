@@ -367,10 +367,11 @@ mod tests {
     /// Every opcode in bitcoin-sv v1.2.3's `enum opcodetype`
     /// (`src/script/opcodes.h`), with the node's value. The node also names
     /// `OP_NOP2` to `OP_NOP8`, as aliases of CLTV, CSV and the five Chronicle
-    /// opcodes that took their slots, and two solver pseudo-opcodes,
-    /// `OP_SMALLINTEGER` (0xfa) and `OP_PUBKEYS` (0xfb), which only match
-    /// script templates and never appear in a script. chain-gang has none of
-    /// those nine names.
+    /// opcodes that took their slots, and four template-matching
+    /// pseudo-opcodes, which never appear in a script: `OP_SMALLINTEGER`
+    /// (0xfa), `OP_PUBKEYS` (0xfb), `OP_PUBKEYHASH` (0xfd) and `OP_PUBKEY`
+    /// (0xfe). chain-gang has the last two, pinned below, and none of the
+    /// other nine names.
     #[test]
     fn opcodes_are_the_nodes() {
         let node: &[(u8, u8)] = &[

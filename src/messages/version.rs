@@ -29,7 +29,8 @@ pub const NODE_NETWORK: u64 = 1;
 pub const NODE_GETUTXO: u64 = 1 << 1;
 
 /// Service flag that node handles bloom-filtered connections (BIP 111).
-/// Without it, the node treats a `filterload` as misbehaviour.
+/// Without it, the node bans a peer that sends `filterload` or `filteradd`,
+/// or disconnects it if its protocol version is below 70011.
 pub const NODE_BLOOM: u64 = 1 << 2;
 
 /// Service flag that node supports Xtreme Thinblocks

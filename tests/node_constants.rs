@@ -40,7 +40,8 @@ fn wire(name: &str) -> [u8; 12] {
 /// `NetMsgType` in `src/protocol.cpp`. chain-gang does not define the node's
 /// BSV-only `gethdrsen`, `hdrsen`, `sendhdrsen`, `dsdetected`, `extmsg`,
 /// `revokemid`, `authresp` and `datareftx` (#314, #329). It also defines
-/// `alert`, which the node no longer has and does not answer.
+/// `alert`, which the node no longer handles, though it still sends a final
+/// alert to a peer at protocol version 70012 or lower.
 #[test]
 fn commands_are_the_nodes() {
     let ours = [
