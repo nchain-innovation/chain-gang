@@ -369,14 +369,17 @@ impl Tx {
         };
         // BIP16, as the node's SCRIPT_VERIFY_P2SH: from the block after the
         // network's p2sh_height, as the node tests the previous block's height
-        // (#309). Without a height, assume a block after activation.
-        let p2sh_active = match era {
-            ValidationEra::AssumeActive => true,
-            ValidationEra::AtHeight(height, network) => {
-                i64::try_from(height).unwrap_or(i64::MAX) > i64::from(network.p2sh_height())
-            }
-            ValidationEra::Explicit(ctx) => ctx.p2sh_active,
-        };
+        // (#309). Without a height, assume a block after activation. Policy
+        // mode always applies it, as the node's mempool does: P2SH is among
+        // its mandatory script flags whatever the height.
+        let p2sh_active = !consensus_only
+            || match era {
+                ValidationEra::AssumeActive => true,
+                ValidationEra::AtHeight(height, network) => {
+                    i64::try_from(height).unwrap_or(i64::MAX) > i64::from(network.p2sh_height())
+                }
+                ValidationEra::Explicit(ctx) => ctx.p2sh_active,
+            };
         let number_policy_limit = explicit_context.and_then(|ctx| ctx.script_num_policy_limit);
         if !consensus_only && number_policy_limit.is_some_and(|limit| limit != 0 && limit < 4) {
             return Err(ChainGangError::BadArgument(
@@ -1080,6 +1083,14 @@ mod tests {
             for unlock in [&pushed, &not_push_only] {
                 at(unlock, p2sh_height).unwrap();
             }
+            // Policy mode applies BIP16 at any height, as the node's mempool
+            // does.
+            assert!(
+                spend(&pushed)
+                    .validate_at_height(false, false, &utxos, &none, p2sh_height, network)
+                    .is_err(),
+                "{network:?}: policy mode runs the redeem script"
+            );
             assert!(
                 at(&pushed, p2sh_height + 1).is_err(),
                 "{network:?}: redeem script runs"

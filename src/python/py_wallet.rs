@@ -247,6 +247,8 @@ impl PyWallet {
         Ok(self.wallet.to_wif()?)
     }
 
+    /// The wallet's network. A wallet made from a WIF for testnet, STN or
+    /// regtest reports ``BSV_Testnet``: the three share one WIF version byte.
     fn get_network(&self) -> String {
         format!("{}", self.wallet.network)
     }

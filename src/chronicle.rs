@@ -127,6 +127,11 @@ pub struct ChronicleValidationContext<'a> {
     /// Height of the block containing the spending transaction.
     pub block_height: u64,
     /// Network activation height, or an explicit private-chain override.
+    ///
+    /// An override below the network's Genesis height (10,000 on regtest)
+    /// gives pre-Genesis rules with Chronicle active for blocks between the
+    /// two, a combination no BSV network has run and that this library does
+    /// not model as the node would. Keep an override at or above it.
     pub activation_height: u64,
     /// Creation heights of spent outputs (including same-block outputs).
     pub utxo_heights: &'a std::collections::HashMap<crate::messages::OutPoint, u64>,
@@ -148,7 +153,8 @@ pub struct ChronicleValidationContext<'a> {
     /// push-only unlocking script. The node activates it from the block after
     /// the network's [`Network::p2sh_height`]. `true` by default, as for every
     /// block since 2012 on mainnet; [`Block::validate_with_chronicle_context`]
-    /// sets it from the block's height.
+    /// sets it from the block's height. Policy mode applies BIP16 whatever
+    /// this says, as the node's mempool does.
     ///
     /// [`Block::validate_with_chronicle_context`]: crate::messages::Block::validate_with_chronicle_context
     pub p2sh_active: bool,

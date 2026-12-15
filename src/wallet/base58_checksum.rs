@@ -63,6 +63,17 @@ pub(crate) fn decode_base58_checksum_zeroizing(
     }
 }
 
+/// [`encode_base58_checksum`] for secret values such as a WIF: the copy
+/// with the checksum appended is wiped when dropped. The string returned is
+/// the caller's to protect.
+pub(crate) fn encode_base58_checksum_zeroizing(input: &[u8]) -> String {
+    let mut data: Zeroizing<Vec<u8>> =
+        Zeroizing::new(Vec::with_capacity(input.len() + CHECKSUM_LEN));
+    data.extend_from_slice(input);
+    data.extend_from_slice(&sha256d(input).0[..CHECKSUM_LEN]);
+    bs58::encode(&data[..]).into_string()
+}
+
 /// Return base58 with checksum
 /// Used to turn public key into an address
 pub fn encode_base58_checksum(input: &[u8]) -> String {
@@ -76,6 +87,16 @@ pub fn encode_base58_checksum(input: &[u8]) -> String {
 mod tests {
     use super::*;
     use hex;
+
+    #[test]
+    fn the_zeroizing_encoder_gives_the_same_string() {
+        for input in [&[][..], &[0x80; 33][..], &[1, 2, 3][..]] {
+            assert_eq!(
+                encode_base58_checksum_zeroizing(input),
+                encode_base58_checksum(input)
+            );
+        }
+    }
 
     #[test]
     fn short_sha256d_test() {
