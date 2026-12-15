@@ -17,6 +17,12 @@ class HdWalletTest(unittest.TestCase):
     """ HdWallet Python API
     """
 
+    def test_btc_and_bch_are_refused(self):
+        # An HD wallet's addresses are BSV's, so BTC and BCH are refused (#318)
+        for network in ["BTC_Mainnet", "BTC_Testnet", "BCH_Mainnet", "BCH_Testnet"]:
+            with self.assertRaisesRegex(ValueError, "not a BSV network"):
+                HdWallet.from_seed(network, bytes([7] * 32))
+
     def test_mnemonic_to_seed_vector(self):
         seed = mnemonic_to_seed(ABANDON_MNEMONIC, "")
         self.assertEqual(len(seed), 64)

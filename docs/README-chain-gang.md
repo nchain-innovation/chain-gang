@@ -15,15 +15,17 @@ Features (all blockchains)
 * Network parameters (magic, ports, seeds, genesis block)
 * P2P protocol messages (construction and serialization)
 * Node connections and basic message handling
+* Block header checks (`BlockHeader::validate`: proof of work and median time past)
+* BIP-32 extended keys
 
-chain-gang does not read segwit transactions, has no bech32 or cashaddr addresses, and does not apply BTC's or BCH's own rules. Validation and address functions refuse a BTC or BCH network rather than give a BSV answer for it.
+chain-gang does not read segwit transactions, has no bech32 or cashaddr addresses, and does not apply BTC's or BCH's own rules. Transaction and block validation, addresses, WIFs and HD wallets refuse a BTC or BCH network rather than give a BSV answer for it. Header checks don't check a chain's difficulty adjustment on any network.
 
 BSV only Features
 * Address and WIF encoding and decoding
 * Transaction and block validation
 * Transaction signing 
 * Script evaluation 
-* Wallet key derivation, BIP-32 HD wallets (`HdWallet`), and mnemonic parsing
+* HD wallets (`HdWallet`) and mnemonic parsing
 * Various Bitcoin primitives
 * Genesis upgrade support
 * [Chronicle upgrade](https://github.com/nchain-innovation/chain-gang/blob/main/docs/Chronicle.md) (OTDA sighash, opcodes, two-phase eval, `tx.version > 1` rules)

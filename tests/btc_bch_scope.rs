@@ -11,6 +11,7 @@ use chain_gang::messages::{OutPoint, Tx, TxIn, TxOut};
 use chain_gang::network::Network;
 use chain_gang::script::Script;
 use chain_gang::util::{ChainGangError, Hash256};
+use chain_gang::wallet::{master_extended_key_from_seed, HdWallet};
 use linked_hash_map::LinkedHashMap;
 
 const BSV: [Network; 4] = [
@@ -121,5 +122,45 @@ fn transaction_validation_at_a_height_refuses_btc_and_bch() {
                 assert_refused(result, network);
             }
         }
+    }
+}
+
+/// The refusal comes before the proof of work, so it does not depend on the
+/// block: a BTC block that fails its proof of work is refused for its network
+#[test]
+fn a_block_is_refused_before_its_proof_of_work() {
+    let utxos = LinkedHashMap::new();
+    let pregenesis = HashSet::new();
+    let heights = HashMap::new();
+    let context = ChronicleValidationContext::new(0, 0, &heights, None);
+    for network in OTHERS {
+        let mut block = network.genesis_block();
+        block.header.nonce = block.header.nonce.wrapping_add(1);
+        assert!(block.header.check_proof_of_work(network).is_err());
+        assert_refused(
+            block.validate(0, network, &[], &utxos, &pregenesis),
+            network,
+        );
+        assert_refused(
+            block.validate_with_chronicle_context(0, network, &[], &utxos, &pregenesis, &context),
+            network,
+        );
+    }
+}
+
+/// An HD wallet's addresses are BSV's, so it refuses BTC and BCH. A BIP-32
+/// key on its own works on every network.
+#[test]
+fn an_hd_wallet_refuses_btc_and_bch() {
+    let seed = [7u8; 32];
+    for network in BSV {
+        HdWallet::from_seed(network, &seed).unwrap_or_else(|e| panic!("{network}: {e:?}"));
+    }
+    for network in OTHERS {
+        assert_refused(HdWallet::from_seed(network, &seed), network);
+        assert!(
+            master_extended_key_from_seed(network, &seed).is_ok(),
+            "{network}"
+        );
     }
 }

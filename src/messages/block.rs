@@ -243,6 +243,8 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
     ) -> Result<(), ChainGangError> {
+        // Before the proof of work, so the refusal does not depend on the block
+        network.require_bsv_rules("Block validation")?;
         self.header.check_proof_of_work(network)?;
         self.validate_body(
             height,

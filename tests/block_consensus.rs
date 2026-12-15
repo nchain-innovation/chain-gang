@@ -13,7 +13,7 @@ use chain_gang::messages::{
 use chain_gang::network::Network;
 use chain_gang::script::op_codes::{OP_1, OP_2, OP_3};
 use chain_gang::script::Script;
-use chain_gang::util::Hash256;
+use chain_gang::util::{ChainGangError, Hash256};
 use linked_hash_map::LinkedHashMap;
 
 const NET: Network = Network::BSV_Regtest;
@@ -149,7 +149,12 @@ fn every_genesis_block_is_valid() {
         if net.is_bsv() {
             result.unwrap_or_else(|e| panic!("{net:?}: {e}"));
         } else {
-            assert!(result.is_err(), "{net:?}");
+            match result {
+                Err(ChainGangError::BadArgument(m)) => {
+                    assert!(m.contains("not a BSV network"), "{net:?}: {m}")
+                }
+                other => panic!("{net:?}: expected a BadArgument, got {other:?}"),
+            }
         }
     }
 }

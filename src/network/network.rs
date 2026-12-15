@@ -41,9 +41,10 @@ const GENESIS_MERKLE_ROOT: &str =
 ///
 /// The BTC and BCH networks have their parameters (magic, ports, seeds,
 /// genesis block, proof-of-work limit and the like) for P2P framing and
-/// connections. chain-gang does not read segwit transactions or encode
-/// bech32 or cashaddr addresses, and its transaction, block and address
-/// functions follow BSV's rules: they refuse a BTC or BCH network rather
+/// connections, block header checks and BIP-32 extended keys. chain-gang
+/// does not read segwit transactions or encode bech32 or cashaddr
+/// addresses, and its transaction and block validation, addresses, WIFs and
+/// HD wallets follow BSV's rules: they refuse a BTC or BCH network rather
 /// than give a BSV answer for it (#318).
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 pub enum Network {

@@ -19,11 +19,11 @@ Full documentation index: [docs/README.md](docs/README.md).
 
 **Python `Context` debugger:** pass optional `tx_version` and `lock_script` for Chronicle two-phase eval, relaxed clean stack, and `OP_VER`. `Context` does not enforce block-height activation; for full transaction checks use `Tx.validate()` (version-only) or `Tx.validate_at_height()` with a BSV network name.
 
-**All chains:** network parameters, P2P messages and node connections.
+**All chains:** network parameters, P2P messages and node connections, block header checks (`BlockHeader::validate`: proof of work and median time past), and BIP-32 extended keys.
 
-**BSV only:** addresses and WIFs, transaction signing, script evaluation, transaction and block validation, wallet/key derivation (BIP-32 HD wallets), Genesis upgrade, [Chronicle upgrade](docs/Chronicle.md) (OTDA sighash, opcodes, two-phase eval, `tx.version > 1` rules).
+**BSV only:** addresses and WIFs, transaction signing, script evaluation, transaction and block validation, HD wallets (`HdWallet`), Genesis upgrade, [Chronicle upgrade](docs/Chronicle.md) (OTDA sighash, opcodes, two-phase eval, `tx.version > 1` rules).
 
-chain-gang does not read segwit transactions, has no bech32 or cashaddr addresses, and does not apply BTC's or BCH's own rules. Validation and address functions refuse a BTC or BCH network rather than give a BSV answer for it.
+chain-gang does not read segwit transactions, has no bech32 or cashaddr addresses, and does not apply BTC's or BCH's own rules. Transaction and block validation, addresses, WIFs and HD wallets refuse a BTC or BCH network rather than give a BSV answer for it. Header checks don't check a chain's difficulty adjustment on any network.
 
 ## Rust usage
 
