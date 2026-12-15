@@ -182,6 +182,12 @@ pub trait Checker {
     fn check_sequence(&self, sequence: i64) -> Result<bool, ChainGangError>;
 
     /// Returns the executing transaction version for Chronicle OP_VER opcodes
+    ///
+    /// The default returns an error, meaning the checker cannot give the
+    /// version. Such a checker is treated as a non-malleable transaction, as
+    /// the node treats a signature checker without one: NULLFAIL and LOW_S
+    /// apply to it, as for version 1. A custom checker for a Chronicle
+    /// transaction above version 1 must override this to relax them.
     fn tx_version(&self) -> Result<i32, ChainGangError> {
         Err(ChainGangError::IllegalState(
             "Illegal transaction version check".to_string(),
