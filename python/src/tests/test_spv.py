@@ -113,6 +113,11 @@ class BeefTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             beef.verify(lambda r, h: True, network="not a network")
 
+    def test_tip_height_and_median_time_past(self):
+        beef = Beef.from_hex(BEEF_HEX)
+        beef.verify(lambda r, h: True, tip_height=1_000_000, median_time_past=1_700_000_000)
+        beef.verify(lambda r, h: True, tip_height=None, median_time_past=None)
+
     def test_bump_round_trip_and_verify(self):
         bump = Beef.from_hex(BEEF_HEX).bumps()[0]
         again = MerklePath.from_hex(bump.to_hex())
@@ -128,6 +133,14 @@ class WocVerifiedProofTest(unittest.TestCase):
         with mock.patch.object(woc, "get_merkle_proof", return_value=[proof_json()]):
             proof = woc.get_verified_merkle_proof(display(A), display(ROOT))
         self.assertEqual(proof.txid, display(A))
+
+    def test_txid_case_does_not_matter(self):
+        # Hex letters, so upper and lower case differ
+        c = bytes([0xAB]) * 32
+        root = hash256d(c + B)
+        with mock.patch.object(woc, "get_merkle_proof", return_value=[proof_json(txid=c, root=root)]):
+            proof = woc.get_verified_merkle_proof(display(c).upper(), display(root))
+        self.assertEqual(proof.txid, display(c))
 
     def test_rejects_a_proof_under_another_root(self):
         with mock.patch.object(woc, "get_merkle_proof", return_value=[proof_json()]):

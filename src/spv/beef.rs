@@ -3,7 +3,7 @@
 //! to verify them by SPV
 
 use crate::chronicle::{activation_height, ChronicleValidationContext};
-use crate::messages::Tx;
+use crate::messages::{is_final, OutPoint, Tx};
 use crate::network::Network;
 use crate::spv::MerklePath;
 use crate::util::{var_int, ChainGangError, Hash256, Serializable};
@@ -17,6 +17,10 @@ pub const BEEF_V1: u32 = 0xEFBE_0001;
 pub const BEEF_V2: u32 = 0xEFBE_0002;
 /// The prefix of Atomic BEEF, `01010101`
 pub const ATOMIC_BEEF_PREFIX: u32 = 0x0101_0101;
+
+/// Blocks before a coinbase output can be spent (the node's
+/// `COINBASE_MATURITY`)
+const COINBASE_MATURITY: u64 = 100;
 
 fn bad(msg: impl Into<String>) -> ChainGangError {
     ChainGangError::BadData(msg.into())
@@ -49,6 +53,17 @@ pub struct VerifyOptions {
     /// The network whose Genesis and Chronicle heights give each parent's
     /// era, from the height of the block its BUMP is in. Mainnet by default.
     pub network: Network,
+    /// The height of the chain tip the caller trusts. Each unmined
+    /// transaction is checked as if mined in the block after it. `None` by
+    /// default, which takes the block after the highest BUMP, and at least
+    /// the network's Chronicle height: a height that can lag the real tip,
+    /// so a height lock the tip has passed may be refused.
+    pub tip_height: Option<u64>,
+    /// The median time past of that tip, which a time-based `nLockTime`
+    /// must be below, as the node's mempool checks it. `None` by default,
+    /// and then an unmined transaction with a time-based lock that is not
+    /// final by its sequence numbers is an error.
+    pub median_time_past: Option<u32>,
 }
 
 impl Default for VerifyOptions {
@@ -57,6 +72,8 @@ impl Default for VerifyOptions {
             verify_scripts: true,
             allow_txid_only: false,
             network: Network::BSV_Mainnet,
+            tip_height: None,
+            median_time_past: None,
         }
     }
 }
@@ -181,10 +198,19 @@ impl Beef {
     ///   the Genesis height, pre-Chronicle below the Chronicle height. An
     ///   unmined parent's outputs are taken to be current. A transaction
     ///   spending a txid-only entry cannot be checked so, and is an error;
+    /// - each other transaction could be mined in the next block: its
+    ///   `nLockTime` is final there, as the node's `IsFinalTx` decides (see
+    ///   [`VerifyOptions::tip_height`] and
+    ///   [`VerifyOptions::median_time_past`]), and any coinbase it spends is
+    ///   at least 100 blocks deep. After Genesis the node does not apply
+    ///   BIP68 sequence locks, so neither does this;
+    /// - no two transactions in the BEEF spend the same output, since at
+    ///   most one of them could be mined;
     /// - for Atomic BEEF, the subject transaction is in it and every other
     ///   transaction is one of its ancestors.
     ///
-    /// Nothing here shows that an output has not already been spent.
+    /// Nothing here shows that an output has not already been spent on the
+    /// chain.
     pub fn verify_with<C: ChainTracker + ?Sized>(
         &self,
         chain: &C,
@@ -204,19 +230,39 @@ impl Beef {
         // Each BUMP's root once, checked with the chain, and its level-0
         // hashes, so finding a transaction in it is not a scan
         let mut roots: HashMap<usize, HashSet<Hash256>> = HashMap::new();
-        // A transaction mined now: after every BUMP, and under Chronicle
+        // A transaction mined now: in the block after the tip, after every
+        // BUMP, and under Chronicle
         let spend_height = self
             .bumps
             .iter()
             .map(|b| b.block_height.saturating_add(1))
+            .chain(options.tip_height.map(|h| h.saturating_add(1)))
             .max()
             .unwrap_or(0)
             .max(chronicle_height);
+        // Every output a transaction in the BEEF spends, so a second spend
+        // of one is found
+        let mut spent: HashSet<OutPoint> = HashSet::new();
         // Each transaction before this one, with its block height if mined
         let mut known: HashMap<Hash256, Option<(&Tx, u64)>> =
             HashMap::with_capacity(self.txs.len());
         for entry in self.txs.iter() {
             let txid = entry.txid();
+            if let BeefTx::Raw { tx, .. } = entry {
+                // A coinbase spends no output
+                if !tx.coinbase() {
+                    for input in tx.inputs.iter() {
+                        if !spent.insert(input.prev_output.clone()) {
+                            return Err(bad(format!(
+                                "{} spends {}:{}, which another transaction in the BEEF spends",
+                                txid.encode(),
+                                input.prev_output.hash.encode(),
+                                input.prev_output.index
+                            )));
+                        }
+                    }
+                }
+            }
             match entry {
                 BeefTx::TxidOnly(_) => {
                     if !options.allow_txid_only {
@@ -262,6 +308,7 @@ impl Beef {
                             txid.encode()
                         )));
                     }
+                    check_final(tx, &txid, spend_height, options.median_time_past)?;
                     let mut utxos = LinkedHashMap::new();
                     let mut heights = HashMap::new();
                     let mut pregenesis = HashSet::new();
@@ -287,6 +334,15 @@ impl Beef {
                                             parent.outputs.len()
                                         ))
                                     })?;
+                                if parent.coinbase()
+                                    && spend_height.saturating_sub(*height) < COINBASE_MATURITY
+                                {
+                                    return Err(bad(format!(
+                                        "{} spends coinbase {} from height {height} at height {spend_height}, before it matures (bad-txns-premature-spend-of-coinbase)",
+                                        txid.encode(),
+                                        prev.hash.encode()
+                                    )));
+                                }
                                 utxos.insert(prev.clone(), out.clone());
                                 heights.insert(prev.clone(), *height);
                                 if *height < genesis_height {
@@ -341,12 +397,10 @@ impl Beef {
         }
         let mut ancestors = HashSet::from([*subject]);
         let mut stack = vec![*subject];
+        // Through mined transactions too: a mined parent's own parents are
+        // ancestors of the subject, though SPV does not need them
         while let Some(txid) = stack.pop() {
-            if let Some(BeefTx::Raw {
-                tx,
-                bump_index: None,
-            }) = by_txid.get(&txid)
-            {
+            if let Some(BeefTx::Raw { tx, .. }) = by_txid.get(&txid) {
                 for input in tx.inputs.iter() {
                     if ancestors.insert(input.prev_output.hash) {
                         stack.push(input.prev_output.hash);
@@ -380,14 +434,53 @@ impl Beef {
         Ok(beef)
     }
 
-    /// Encodes the BEEF as hex
-    pub fn to_hex(&self) -> String {
+    /// Encodes the BEEF as hex. An error if a BUMP in it cannot be written
+    /// (see [`MerklePath::to_hex`]).
+    pub fn to_hex(&self) -> Result<String, ChainGangError> {
+        for (i, bump) in self.bumps.iter().enumerate() {
+            bump.root()
+                .map_err(|e| bad(format!("BUMP {i} cannot be written: {e}")))?;
+        }
         let mut bytes = Vec::new();
-        self.write(&mut bytes)
-            .expect("writing to a Vec cannot fail");
-        hex::encode(bytes)
+        self.write(&mut bytes)?;
+        Ok(hex::encode(bytes))
     }
 }
+
+/// An unmined transaction must be final in the block at `height`, as the
+/// node's `IsFinalTx` decides for its mempool: a height lock against
+/// `height`, a time lock against the tip's median time past
+fn check_final(
+    tx: &Tx,
+    txid: &Hash256,
+    height: u64,
+    median_time_past: Option<u32>,
+) -> Result<(), ChainGangError> {
+    let height = i32::try_from(height).unwrap_or(i32::MAX);
+    let time_lock = tx.lock_time >= LOCKTIME_THRESHOLD;
+    // With no time given, a time lock is final only by its sequence numbers
+    let cutoff = median_time_past.unwrap_or(0);
+    if is_final(tx, height, cutoff) {
+        return Ok(());
+    }
+    Err(bad(if time_lock && median_time_past.is_none() {
+        format!(
+            "{} has time lock {} and non-final inputs; give median_time_past to check it",
+            txid.encode(),
+            tx.lock_time
+        )
+    } else {
+        format!(
+            "{} is not final in block {height}: lock time {} (bad-txns-nonfinal)",
+            txid.encode(),
+            tx.lock_time
+        )
+    }))
+}
+
+/// `nLockTime` values from this up are times; below it, heights (the node's
+/// `LOCKTIME_THRESHOLD`)
+const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 
 fn read_u32(reader: &mut dyn Read) -> io::Result<u32> {
     let mut b = [0u8; 4];

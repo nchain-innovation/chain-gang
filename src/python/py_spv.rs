@@ -122,12 +122,12 @@ impl PyMerklePath {
         })
     }
 
-    fn to_hex(&self) -> String {
-        self.path.to_hex()
+    fn to_hex(&self) -> PyResult<String> {
+        Ok(self.path.to_hex()?)
     }
 
-    fn to_json(&self) -> String {
-        self.path.to_json()
+    fn to_json(&self) -> PyResult<String> {
+        Ok(self.path.to_json()?)
     }
 
     /// The height of the block the transactions are in
@@ -172,8 +172,8 @@ impl PyBeef {
         })
     }
 
-    fn to_hex(&self) -> String {
-        self.beef.to_hex()
+    fn to_hex(&self) -> PyResult<String> {
+        Ok(self.beef.to_hex()?)
     }
 
     /// The txids of its transactions, parents first, as hex
@@ -201,19 +201,26 @@ impl PyBeef {
     /// caller trusts. With `verify_scripts`, each unmined transaction's
     /// scripts are run against its parents' outputs, each parent in the era
     /// its block height gives on `network`. A txid-only entry is an error
-    /// unless `allow_txid_only`. Raises if it does not verify.
-    #[pyo3(signature = (is_valid_root, verify_scripts=true, allow_txid_only=false, network="BSV_Mainnet"))]
+    /// unless `allow_txid_only`. Each unmined transaction must be final in
+    /// the block after `tip_height`, with a time lock checked against
+    /// `median_time_past` (see the Rust `VerifyOptions`). Raises if it does
+    /// not verify.
+    #[pyo3(signature = (is_valid_root, verify_scripts=true, allow_txid_only=false, network="BSV_Mainnet", tip_height=None, median_time_past=None))]
     fn verify(
         &self,
         is_valid_root: &Bound<'_, PyAny>,
         verify_scripts: bool,
         allow_txid_only: bool,
         network: &str,
+        tip_height: Option<u64>,
+        median_time_past: Option<u32>,
     ) -> PyResult<()> {
         let options = VerifyOptions {
             verify_scripts,
             allow_txid_only,
             network: network.parse::<Network>()?,
+            tip_height,
+            median_time_past,
         };
         // A Python exception in the callback is kept and raised in place of
         // a plain "not valid"

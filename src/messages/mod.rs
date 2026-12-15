@@ -97,6 +97,7 @@ mod tx_out;
 mod version;
 
 pub use self::addr::Addr;
+pub(crate) use self::block::is_final;
 pub use self::block::{
     Block, MAX_COINBASE_SCRIPTSIG_SIZE, MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS,
     MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS, MIN_COINBASE_SCRIPTSIG_SIZE,
