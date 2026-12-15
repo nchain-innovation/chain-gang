@@ -20,7 +20,8 @@ pub const AUTHRESP_MAX_SIGNATURE_LENGTH: usize = 0x48;
 /// signature of the challenge and nonce
 ///
 /// Read as the node's `ProcessAuthRespMessage`: a 33-byte public key and a
-/// 70- to 72-byte signature, each with a varint length.
+/// 70- to 72-byte signature, each with a varint length. Reading checks
+/// these with [`Authresp::validate`].
 #[derive(Debug, Default, PartialEq, Eq, Hash, Clone)]
 pub struct Authresp {
     /// The compressed public key
@@ -79,11 +80,13 @@ impl Serializable<Authresp> for Authresp {
         let public_key = read_limited(reader, AUTHRESP_PUBLIC_KEY_LENGTH, "authresp public key")?;
         let client_nonce = reader.read_u64::<LittleEndian>()?;
         let signature = read_limited(reader, AUTHRESP_MAX_SIGNATURE_LENGTH, "authresp signature")?;
-        Ok(Authresp {
+        let ret = Authresp {
             public_key,
             client_nonce,
             signature,
-        })
+        };
+        ret.validate()?;
+        Ok(ret)
     }
 
     fn write(&self, writer: &mut dyn Write) -> io::Result<()> {
@@ -158,5 +161,27 @@ mod tests {
         let mut v = Vec::new();
         sample(0x49).write(&mut v).unwrap();
         assert!(Authresp::read(&mut Cursor::new(&v)).is_err());
+    }
+
+    /// Reading checks what validate checks, so a caller of read alone never
+    /// gets an authresp the node would refuse
+    #[test]
+    fn read_validates() {
+        let read = |a: &Authresp| {
+            let mut v = Vec::new();
+            a.write(&mut v).unwrap();
+            Authresp::read(&mut Cursor::new(&v))
+        };
+        let mut uncompressed = sample(0x47);
+        uncompressed.public_key[0] = 0x04;
+        let err = read(&uncompressed).unwrap_err().to_string();
+        assert!(err.contains("not a compressed key"), "{err}");
+        let err = read(&sample(0x45)).unwrap_err().to_string();
+        assert!(err.contains("signature of 69 bytes"), "{err}");
+        let mut short_key = sample(0x47);
+        short_key.public_key.pop();
+        let err = read(&short_key).unwrap_err().to_string();
+        assert!(err.contains("public key of 32 bytes"), "{err}");
+        assert_eq!(read(&sample(0x46)).unwrap(), sample(0x46));
     }
 }
