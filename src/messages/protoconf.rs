@@ -79,6 +79,11 @@ impl Protoconf {
         Ok(())
     }
 
+    /// The number of fields written: at most the two known here
+    fn fields_written(&self) -> u64 {
+        self.number_of_fields.min(PROTOCONF_NUMBER_OF_FIELDS)
+    }
+
     /// The stream policies as written: empty if absent
     fn policies(&self) -> &str {
         self.stream_policies.as_deref().unwrap_or("")
@@ -113,6 +118,9 @@ impl Serializable<Protoconf> for Protoconf {
         })
     }
 
+    /// Refuses what [`Protoconf::read`] would: no fields, or stream policies
+    /// over [`MAX_STREAM_POLICIES_LENGTH`]. A count over two is written as
+    /// two, since only two fields are written.
     fn write(&self, writer: &mut dyn Write) -> io::Result<()> {
         if self.number_of_fields == 0 {
             return Err(io::Error::new(
@@ -120,10 +128,21 @@ impl Serializable<Protoconf> for Protoconf {
                 "Protoconf has no fields",
             ));
         }
-        var_int::write(self.number_of_fields, writer)?;
+        // Only the two fields known here are written, so the count says two
+        // even for a later node's protoconf that was read with more
+        var_int::write(self.fields_written(), writer)?;
         writer.write_u32::<LittleEndian>(self.max_recv_payload_length)?;
         if self.number_of_fields >= 2 {
             let policies = self.policies();
+            if policies.len() as u64 > MAX_STREAM_POLICIES_LENGTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Protoconf stream policies of {} bytes, over {MAX_STREAM_POLICIES_LENGTH}",
+                        policies.len()
+                    ),
+                ));
+            }
             var_int::write(policies.len() as u64, writer)?;
             writer.write_all(policies.as_bytes())?;
         }
@@ -133,7 +152,7 @@ impl Serializable<Protoconf> for Protoconf {
 
 impl Payload<Protoconf> for Protoconf {
     fn size(&self) -> usize {
-        let mut size = var_int::size(self.number_of_fields) + 4;
+        let mut size = var_int::size(self.fields_written()) + 4;
         if self.number_of_fields >= 2 {
             let policies = self.policies();
             size += var_int::size(policies.len() as u64) + policies.len();
@@ -198,6 +217,13 @@ mod tests {
         assert_eq!(p.number_of_fields, 3);
         assert_eq!(p.stream_policies.as_deref(), Some("Default"));
         p.validate().unwrap();
+        // Written with the two fields it has, and a count of two
+        let written = bytes(&p);
+        assert_eq!(written[0], 2);
+        assert_eq!(written[1..], v[1..v.len() - 2]);
+        let back = Protoconf::read(&mut Cursor::new(&written)).unwrap();
+        assert_eq!(back.number_of_fields, 2);
+        assert_eq!(back.stream_policies, p.stream_policies);
     }
 
     #[test]
@@ -220,8 +246,17 @@ mod tests {
         assert_eq!(Protoconf::read(&mut Cursor::new(bytes(&p))).unwrap(), p);
         p.validate().unwrap();
         let too_long = Protoconf::new(MIN_MAX_RECV_PAYLOAD_LENGTH, &format!("{longest}a"));
-        assert!(Protoconf::read(&mut Cursor::new(bytes(&too_long))).is_err());
         assert!(too_long.validate().is_err());
+        // Not written, so nothing is sent that read refuses
+        let mut v = Vec::new();
+        let err = too_long.write(&mut v).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("651 bytes"), "{err}");
+        // And refused when read
+        let mut v = vec![2, 0, 0, 0x10, 0, 0xfd];
+        v.extend(651u16.to_le_bytes());
+        v.extend(format!("{longest}a").as_bytes());
+        assert!(Protoconf::read(&mut Cursor::new(&v)).is_err());
         // The declared length is refused before any of it is read
         let mut v = vec![2, 0, 0, 0x10, 0, 0xfd];
         v.extend(651u16.to_le_bytes());

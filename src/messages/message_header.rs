@@ -203,7 +203,17 @@ impl Serializable<MessageHeader> for MessageHeader {
         Ok(ret)
     }
 
+    /// Refuses a header whose `extended` fields disagree with its command,
+    /// since [`MessageHeader::read`] reads the extended fields exactly when
+    /// the command starts with `extmsg`. Nothing is written when it is
+    /// refused.
     fn write(&self, writer: &mut dyn Write) -> io::Result<()> {
+        if is_extmsg(&self.command) != self.extended.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an extmsg header needs its extended fields, and only an extmsg header has them",
+            ));
+        }
         writer.write_all(&self.magic)?;
         writer.write_all(&self.command)?;
         writer.write_u32::<LittleEndian>(self.payload_size)?;
@@ -245,6 +255,48 @@ mod tests {
     use super::*;
     use hex;
     use std::io::Cursor;
+
+    /// The extended fields are written exactly when the command is extmsg,
+    /// as read expects; a header where they disagree is not written
+    #[test]
+    fn extended_fields_must_agree_with_the_command() {
+        let ext = Some(ExtendedMessageHeader {
+            command: messages::commands::PING,
+            payload_size: 8,
+        });
+        for (command, extended) in [
+            (messages::commands::EXTMSG, None),
+            (messages::commands::PING, ext.clone()),
+        ] {
+            let h = MessageHeader {
+                command,
+                extended,
+                ..Default::default()
+            };
+            let mut v = Vec::new();
+            let err = h.write(&mut v).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(v.is_empty(), "nothing may be written");
+        }
+        for (command, extended, len) in [
+            (
+                messages::commands::EXTMSG,
+                ext,
+                MessageHeader::EXTENDED_SIZE,
+            ),
+            (messages::commands::PING, None, MessageHeader::SIZE),
+        ] {
+            let h = MessageHeader {
+                command,
+                extended,
+                ..Default::default()
+            };
+            let mut v = Vec::new();
+            h.write(&mut v).unwrap();
+            assert_eq!(v.len(), len);
+            assert_eq!(MessageHeader::read(&mut Cursor::new(&v)).unwrap(), h);
+        }
+    }
 
     #[test]
     fn read_bytes() {
