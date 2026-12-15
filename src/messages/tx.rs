@@ -102,6 +102,15 @@ impl Tx {
     /// check before broadcast, since the node rejects a policy failure there
     /// anyway. A transaction in a block is held to consensus only; use
     /// [`Tx::validate_consensus`] for that.
+    ///
+    /// Policy mode also limits each post-Genesis script it runs to the
+    /// node's default `-maxscriptsizepolicy`, 500 kB, as the node's mempool
+    /// does; a larger script fails here though a block may contain it. Use
+    /// [`Tx::validate_with_chronicle_context`] with
+    /// [`ChronicleValidationContext::with_script_size_policy_limit`] for
+    /// another limit.
+    ///
+    /// [`ChronicleValidationContext::with_script_size_policy_limit`]: crate::chronicle::ChronicleValidationContext::with_script_size_policy_limit
     pub fn validate(
         &self,
         require_sighash_forkid: bool,

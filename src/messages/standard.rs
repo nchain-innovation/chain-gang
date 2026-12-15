@@ -65,6 +65,10 @@ impl Default for StandardPolicy {
 impl StandardPolicy {
     /// Sets [`StandardPolicy::max_tx_size`]. As the node's setting, 0 is the
     /// consensus limit of 1 GB.
+    ///
+    /// The node refuses to start with `-maxtxsizepolicy` below 99,999 bytes
+    /// or above the 1 GB consensus limit. This accepts any value, so a policy
+    /// set outside that range is one no node runs.
     pub fn with_max_tx_size(mut self, max_tx_size: u64) -> Self {
         self.max_tx_size = if max_tx_size == 0 {
             MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS
@@ -365,6 +369,9 @@ impl Tx {
     ///   multisig, data carrier, or before Genesis P2SH (`scriptpubkey`).
     ///   After Genesis, the node accepts a transaction whose only fault is
     ///   this one, by default ([`StandardPolicy::accept_non_standard_outputs`]).
+    ///   A P2SH output created after Genesis passes here with that default:
+    ///   it is [`Tx::validate`] that rejects it, as the node rejects it
+    ///   (`bad-txns-vout-p2sh`) whatever its standardness settings.
     ///
     /// The node applies this only where it requires standard transactions:
     /// by default on mainnet, and not on testnet, STN or regtest
