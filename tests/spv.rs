@@ -1,0 +1,602 @@
+//! TSC proofs, BUMPs and BEEF (#313), checked against merkle roots that
+//! `Block::merkle_root` computes as the node does, and against the BRC
+//! examples.
+
+use chain_gang::messages::{Block, BlockHeader, OutPoint, Tx, TxIn, TxOut};
+use chain_gang::network::Network;
+use chain_gang::script::op_codes::{OP_0, OP_EQUAL, OP_HASH160};
+use chain_gang::script::Script;
+use chain_gang::spv::{
+    Beef, BeefTx, MerklePath, MerklePathLeaf, TscNode, TscProof, TscTarget, TxOrId, VerifyOptions,
+    BEEF_V2,
+};
+use chain_gang::util::{sha256d, Hash256};
+
+fn txs(n: usize) -> Vec<Tx> {
+    (0..n)
+        .map(|i| Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_output: OutPoint {
+                    hash: Hash256([i as u8 + 1; 32]),
+                    index: 0,
+                },
+                unlock_script: Script(vec![]),
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOut {
+                satoshis: i as i64,
+                lock_script: Script(vec![]),
+            }],
+            lock_time: 0,
+        })
+        .collect()
+}
+
+fn block_of(n: usize) -> Block {
+    let mut b = Block {
+        header: BlockHeader::default(),
+        txns: txs(n),
+    };
+    b.header.merkle_root = b.merkle_root();
+    b
+}
+
+fn parent(l: &Hash256, r: &Hash256) -> Hash256 {
+    sha256d(&[l.0, r.0].concat())
+}
+
+/// The levels of the block's merkle tree, as the node builds it: an odd
+/// last node is paired with itself
+fn levels(block: &Block) -> Vec<Vec<Hash256>> {
+    let mut levels = vec![block.txns.iter().map(Tx::hash).collect::<Vec<_>>()];
+    while levels.last().unwrap().len() > 1 {
+        let row = levels.last().unwrap();
+        let next = row
+            .chunks(2)
+            .map(|pair| parent(&pair[0], pair.get(1).unwrap_or(&pair[0])))
+            .collect();
+        levels.push(next);
+    }
+    levels
+}
+
+/// The TSC branch for transaction `index`
+fn tsc_for(block: &Block, index: usize) -> TscProof {
+    let levels = levels(block);
+    let mut nodes = Vec::new();
+    let mut i = index;
+    for row in &levels[..levels.len() - 1] {
+        let sibling = i ^ 1;
+        nodes.push(match row.get(sibling) {
+            Some(h) => TscNode::Hash(*h),
+            None => TscNode::Duplicate,
+        });
+        i >>= 1;
+    }
+    TscProof {
+        index: index as u64,
+        tx_or_id: TxOrId::Id(block.txns[index].hash()),
+        target: TscTarget::BlockHash(block.header.hash()),
+        nodes,
+    }
+}
+
+/// A BUMP proving every transaction of the block, stored in full
+fn bump_for(block: &Block, height: u64) -> MerklePath {
+    let levels = levels(block);
+    let mut path = Vec::new();
+    for (h, row) in levels[..levels.len() - 1].iter().enumerate() {
+        let mut level: Vec<MerklePathLeaf> = row
+            .iter()
+            .enumerate()
+            .map(|(offset, hash)| MerklePathLeaf {
+                offset: offset as u64,
+                hash: Some(*hash),
+                txid: h == 0,
+            })
+            .collect();
+        if row.len() % 2 == 1 && row.len() > 1 {
+            level.push(MerklePathLeaf {
+                offset: row.len() as u64,
+                hash: None,
+                txid: false,
+            });
+        }
+        path.push(level);
+    }
+    if path.is_empty() {
+        path.push(vec![MerklePathLeaf {
+            offset: 0,
+            hash: Some(levels[0][0]),
+            txid: true,
+        }]);
+    }
+    MerklePath {
+        block_height: height,
+        path,
+    }
+}
+
+// --- TSC ---
+
+#[test]
+fn tsc_proofs_give_the_nodes_merkle_root() {
+    for n in 1..=9 {
+        let block = block_of(n);
+        for index in 0..n {
+            let proof = tsc_for(&block, index);
+            assert_eq!(
+                proof.compute_root().unwrap(),
+                block.header.merkle_root,
+                "{n} transactions, index {index}"
+            );
+            proof.verify(&block.header).unwrap();
+            // Both encodings round-trip
+            assert_eq!(TscProof::from_json(&proof.to_json()).unwrap(), proof);
+            assert_eq!(TscProof::from_hex(&proof.to_hex()).unwrap(), proof);
+        }
+    }
+}
+
+#[test]
+fn a_tsc_proof_for_another_block_or_index_fails() {
+    let block = block_of(6);
+    let other = block_of(7);
+    let proof = tsc_for(&block, 2);
+    assert!(proof.verify(&other.header).is_err());
+    let mut moved = proof.clone();
+    moved.index = 3;
+    assert!(moved.verify(&block.header).is_err());
+    // An index beyond the tree the nodes describe
+    let mut beyond = proof.clone();
+    beyond.index = 2 + (1 << 3);
+    assert!(beyond.compute_root().is_err());
+    // A target that is not this header, even with the right nodes
+    let mut wrong_target = proof.clone();
+    wrong_target.target = TscTarget::BlockHash(other.header.hash());
+    assert!(wrong_target.verify(&block.header).is_err());
+    let mut wrong_root = proof.clone();
+    wrong_root.target = TscTarget::MerkleRoot(other.header.merkle_root);
+    assert!(wrong_root.verify(&block.header).is_err());
+    let mut wrong_header = proof.clone();
+    wrong_header.target = TscTarget::Header(other.header.clone());
+    assert!(wrong_header.verify(&block.header).is_err());
+    let mut header_target = proof.clone();
+    header_target.target = TscTarget::Header(block.header.clone());
+    header_target.verify(&block.header).unwrap();
+    let mut root_target = proof;
+    root_target.target = TscTarget::MerkleRoot(block.header.merkle_root);
+    root_target.verify(&block.header).unwrap();
+}
+
+#[test]
+fn a_tsc_duplicate_must_be_a_left_node() {
+    // In a block of 3 the last transaction is paired with itself
+    let block = block_of(3);
+    let proof = tsc_for(&block, 2);
+    assert_eq!(proof.nodes[0], TscNode::Duplicate);
+    proof.verify(&block.header).unwrap();
+    // A right node equal to its sibling cannot happen (CVE-2012-2459)
+    let mut right = tsc_for(&block, 1);
+    right.nodes[0] = TscNode::Duplicate;
+    assert!(right.compute_root().is_err());
+    right.nodes[0] = TscNode::Hash(block.txns[1].hash());
+    assert!(right.compute_root().is_err());
+}
+
+#[test]
+fn a_tsc_proof_may_carry_the_whole_transaction() {
+    let block = block_of(5);
+    let mut proof = tsc_for(&block, 4);
+    proof.tx_or_id = TxOrId::Tx(block.txns[4].clone());
+    proof.verify(&block.header).unwrap();
+    assert_eq!(TscProof::from_json(&proof.to_json()).unwrap(), proof);
+    assert_eq!(TscProof::from_hex(&proof.to_hex()).unwrap(), proof);
+    proof.tx_or_id = TxOrId::Tx(block.txns[3].clone());
+    assert!(proof.verify(&block.header).is_err());
+}
+
+#[test]
+fn tsc_json_reads_whatsonchains_form() {
+    let block = block_of(4);
+    let proof = tsc_for(&block, 1);
+    let json = format!(
+        r#"[{{"index":1,"txOrId":"{}","target":"{}","nodes":["{}","{}"]}}]"#,
+        block.txns[1].hash().encode(),
+        block.header.hash().encode(),
+        block.txns[0].hash().encode(),
+        parent(&block.txns[2].hash(), &block.txns[3].hash()).encode(),
+    );
+    assert_eq!(
+        TscProof::from_json_list(&json).unwrap(),
+        vec![proof.clone()]
+    );
+    // A single object too
+    assert_eq!(
+        TscProof::from_json_list(&json[1..json.len() - 1]).unwrap(),
+        vec![proof]
+    );
+    // Trees and composite proofs are not supported
+    for extra in [r#","proofType":"tree""#, r#","composite":true"#] {
+        let j = json[1..json.len() - 2].to_string() + extra + "}";
+        assert!(TscProof::from_json(&j).is_err(), "{extra}");
+    }
+    // A height target (BRC-11) needs a number
+    let j = json[1..json.len() - 2].replace(
+        &format!(r#""target":"{}""#, block.header.hash().encode()),
+        r#""target":42,"targetType":"height""#,
+    ) + "}";
+    assert_eq!(
+        TscProof::from_json(&j).unwrap().target,
+        TscTarget::Height(42)
+    );
+}
+
+#[test]
+fn the_tsc_binary_form_is_the_standards() {
+    // The standard's example, in its JSON form and its binary form built
+    // from the layout it gives: flags 00, index 0c, txid, block hash, five
+    // hash nodes, each hash byte-reversed from the JSON
+    let json = r#"{"index":12,"txOrId":"ffeff11c25cde7c06d407490d81ef4d0db64aad6ab3d14393530701561a465ef","target":"75edb0a69eb195cdd81e310553aa4d25e18450e08f168532a2c2e9cf447bf169","nodes":["b9ef07a62553ef8b0898a79c291b92c60f7932260888bde0dab2dd2610d8668e","0fc1c12fb1b57b38140442927fbadb3d1e5a5039a5d6db355ea25486374f104d","60b0e75dd5b8d48f2d069229f20399e07766dd651ceeed55ee3c040aa2812547","c0d8dbda46366c2050b430a05508a3d96dc0ed55aea685bb3d9a993f8b97cc6f","391e62b3419d8a943f7dbc7bddc90e30ec724c033000dc0c8872253c27b03a42"]}"#;
+    let proof = TscProof::from_json(json).unwrap();
+    let rev = |h: &str| {
+        let mut b = hex::decode(h).unwrap();
+        b.reverse();
+        hex::encode(b)
+    };
+    let mut binary = String::from("000c");
+    binary += &rev("ffeff11c25cde7c06d407490d81ef4d0db64aad6ab3d14393530701561a465ef");
+    binary += &rev("75edb0a69eb195cdd81e310553aa4d25e18450e08f168532a2c2e9cf447bf169");
+    binary += "05";
+    for node in [
+        "b9ef07a62553ef8b0898a79c291b92c60f7932260888bde0dab2dd2610d8668e",
+        "0fc1c12fb1b57b38140442927fbadb3d1e5a5039a5d6db355ea25486374f104d",
+        "60b0e75dd5b8d48f2d069229f20399e07766dd651ceeed55ee3c040aa2812547",
+        "c0d8dbda46366c2050b430a05508a3d96dc0ed55aea685bb3d9a993f8b97cc6f",
+        "391e62b3419d8a943f7dbc7bddc90e30ec724c033000dc0c8872253c27b03a42",
+    ] {
+        binary += "00";
+        binary += &rev(node);
+    }
+    assert!(binary.starts_with("000cef65a461"));
+    assert_eq!(proof.to_hex(), binary);
+    assert_eq!(TscProof::from_hex(&binary).unwrap(), proof);
+    // Tree and composite flags are refused
+    assert!(TscProof::from_hex(&format!("08{}", &binary[2..])).is_err());
+    assert!(TscProof::from_hex(&format!("10{}", &binary[2..])).is_err());
+    assert!(TscProof::from_hex(&format!("{binary}00")).is_err());
+}
+
+// --- BUMP ---
+
+#[test]
+fn bumps_give_the_nodes_merkle_root() {
+    for n in 1..=9 {
+        let block = block_of(n);
+        let bump = bump_for(&block, 100);
+        for tx in block.txns.iter() {
+            assert_eq!(
+                bump.compute_root(&tx.hash()).unwrap(),
+                block.header.merkle_root,
+                "{n} transactions"
+            );
+            bump.verify_header(&tx.hash(), &block.header).unwrap();
+        }
+        assert_eq!(MerklePath::from_hex(&bump.to_hex()).unwrap(), bump);
+        assert_eq!(MerklePath::from_json(&bump.to_json()).unwrap(), bump);
+    }
+}
+
+#[test]
+fn a_trimmed_bump_computes_the_nodes_it_leaves_out() {
+    // Level 0 holds all 4 transactions; level 1 is empty, as @bsv/sdk trims
+    // it, and both its nodes are computed from their children
+    let block = block_of(4);
+    let mut bump = bump_for(&block, 1);
+    bump.path[1].clear();
+    for tx in block.txns.iter() {
+        assert_eq!(
+            bump.compute_root(&tx.hash()).unwrap(),
+            block.header.merkle_root
+        );
+    }
+}
+
+// --- BEEF ---
+
+const BRC62_EXAMPLE: &str = include_str!("data/brc62_beef.hex");
+
+#[test]
+fn the_brc_62_example_parses_and_verifies() {
+    let beef = Beef::from_hex(BRC62_EXAMPLE.trim()).unwrap();
+    assert_eq!(beef.bumps.len(), 1);
+    assert_eq!(beef.txs.len(), 2);
+    assert_eq!(beef.to_hex(), BRC62_EXAMPLE.trim());
+    let BeefTx::Raw {
+        tx: parent_tx,
+        bump_index: Some(0),
+    } = &beef.txs[0]
+    else {
+        panic!("the parent is mined");
+    };
+    let root = beef.bumps[0].compute_root(&parent_tx.hash()).unwrap();
+    let height = beef.bumps[0].block_height;
+    let trusted = |r: &Hash256, h: u64| *r == root && h == height;
+    // The child's signature is checked against the parent's output
+    beef.verify(&trusted, true).unwrap();
+    // A chain that does not know the root rejects it
+    let unknown = |_: &Hash256, _: u64| false;
+    assert!(beef.verify(&unknown, false).is_err());
+    // A changed child no longer matches its signature
+    let mut changed = beef.clone();
+    if let BeefTx::Raw { tx, .. } = &mut changed.txs[1] {
+        tx.outputs[0].satoshis -= 1;
+    }
+    assert!(changed.verify(&trusted, true).is_err());
+    changed.verify(&trusted, false).unwrap();
+}
+
+#[test]
+fn a_child_must_follow_its_parent() {
+    let beef = Beef::from_hex(BRC62_EXAMPLE.trim()).unwrap();
+    let mut swapped = beef.clone();
+    swapped.txs.swap(0, 1);
+    let any = |_: &Hash256, _: u64| true;
+    assert!(swapped.verify(&any, false).is_err());
+    // An unproven transaction with no parent in the BEEF
+    let mut orphan = beef;
+    orphan.txs.remove(0);
+    assert!(orphan.verify(&any, false).is_err());
+}
+
+#[test]
+fn atomic_beef_is_about_one_transaction() {
+    let mut beef = Beef::from_hex(BRC62_EXAMPLE.trim()).unwrap();
+    let any = |_: &Hash256, _: u64| true;
+    let child = beef.last_txid().unwrap();
+    beef.atomic_txid = Some(child);
+    let hex = beef.to_hex();
+    assert!(hex.starts_with("01010101"));
+    let parsed = Beef::from_hex(&hex).unwrap();
+    assert_eq!(parsed, beef);
+    parsed.verify(&any, true).unwrap();
+    // The subject must be in it, and everything must be its ancestor
+    let mut parent_only = beef.clone();
+    parent_only.atomic_txid = Some(beef.txs[0].txid());
+    assert!(parent_only.verify(&any, false).is_err());
+    let mut missing = beef;
+    missing.atomic_txid = Some(Hash256([7; 32]));
+    let err = missing.verify(&any, false).unwrap_err().to_string();
+    assert!(err.contains("is not in it"), "{err}");
+}
+
+#[test]
+fn beef_v2_carries_txid_only_entries() {
+    let beef = Beef::from_hex(BRC62_EXAMPLE.trim()).unwrap();
+    let any = |_: &Hash256, _: u64| true;
+    let mut v2 = beef.clone();
+    v2.version = BEEF_V2;
+    assert_eq!(Beef::from_hex(&v2.to_hex()).unwrap(), v2);
+    v2.verify(&any, true).unwrap();
+    // The parent by its txid alone: the child's spend is taken on trust,
+    // so its scripts cannot be checked
+    v2.txs[0] = BeefTx::TxidOnly(beef.txs[0].txid());
+    v2.bumps.clear();
+    let parsed = Beef::from_hex(&v2.to_hex()).unwrap();
+    assert_eq!(parsed, v2);
+    // Nothing in it is proven, so it is rejected unless txid-only entries
+    // are allowed, as in `@bsv/sdk`
+    let err = parsed.verify(&any, false).unwrap_err().to_string();
+    assert!(err.contains("is txid-only"), "{err}");
+    let allow = |verify_scripts| VerifyOptions {
+        verify_scripts,
+        allow_txid_only: true,
+        ..VerifyOptions::default()
+    };
+    parsed.verify_with(&any, &allow(false)).unwrap();
+    let err = parsed
+        .verify_with(&any, &allow(true))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("spends a txid-only transaction"), "{err}");
+    // An Atomic BEEF whose subject is txid-only never asks the chain
+    let asked = std::cell::Cell::new(false);
+    let watching = |_: &Hash256, _: u64| {
+        asked.set(true);
+        true
+    };
+    let subject = Beef {
+        version: BEEF_V2,
+        bumps: vec![],
+        txs: vec![BeefTx::TxidOnly(Hash256([5; 32]))],
+        atomic_txid: Some(Hash256([5; 32])),
+    };
+    assert!(subject.verify(&watching, false).is_err());
+    subject.verify_with(&watching, &allow(false)).unwrap();
+    assert!(!asked.get());
+    // Version 1 has no txid-only entries
+    let mut v1 = v2;
+    v1.version = chain_gang::spv::BEEF_V1;
+    assert!(v1.check().is_err());
+}
+
+#[test]
+fn a_bump_must_give_one_root_for_all_its_transactions() {
+    let block = block_of(4);
+    let mut bump = bump_for(&block, 100);
+    let entries = |bump: &MerklePath| Beef {
+        version: chain_gang::spv::BEEF_V1,
+        bumps: vec![bump.clone()],
+        txs: vec![
+            BeefTx::Raw {
+                tx: block.txns[0].clone(),
+                bump_index: Some(0),
+            },
+            BeefTx::Raw {
+                tx: block.txns[2].clone(),
+                bump_index: Some(0),
+            },
+        ],
+        atomic_txid: None,
+    };
+    let root = block.header.merkle_root;
+    let trusted = |r: &Hash256, h: u64| *r == root && h == 100;
+    entries(&bump).verify(&trusted, false).unwrap();
+    // A wrong stored node on the first transaction's path only: the chain
+    // is asked about the first root alone, so the BUMP itself must agree
+    let any = |_: &Hash256, _: u64| true;
+    let right = bump.path[1].iter_mut().find(|l| l.offset == 1).unwrap();
+    right.hash = Some(Hash256([9; 32]));
+    let err = entries(&bump).verify(&any, false).unwrap_err().to_string();
+    assert!(err.contains("for others"), "{err}");
+}
+
+/// An unmined transaction with no inputs rests on nothing, so it cannot be
+/// the root of a chain of unmined transactions
+#[test]
+fn an_unmined_transaction_needs_inputs() {
+    let root = Tx {
+        version: 1,
+        inputs: vec![],
+        outputs: vec![TxOut {
+            satoshis: 100,
+            lock_script: Script(vec![]),
+        }],
+        lock_time: 0,
+    };
+    let child = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: OutPoint {
+                hash: root.hash(),
+                index: 0,
+            },
+            unlock_script: Script(vec![]),
+            sequence: 0xffff_ffff,
+        }],
+        outputs: vec![],
+        lock_time: 0,
+    };
+    let beef = Beef {
+        version: chain_gang::spv::BEEF_V1,
+        bumps: vec![],
+        txs: vec![
+            BeefTx::Raw {
+                tx: root,
+                bump_index: None,
+            },
+            BeefTx::Raw {
+                tx: child,
+                bump_index: None,
+            },
+        ],
+        atomic_txid: None,
+    };
+    let any = |_: &Hash256, _: u64| true;
+    let err = beef.verify(&any, false).unwrap_err().to_string();
+    assert!(err.contains("has no inputs and no BUMP"), "{err}");
+}
+
+/// A parent mined before Genesis is checked as pre-Genesis: its P2SH output
+/// runs its redeem script
+#[test]
+fn a_parent_is_checked_in_the_era_of_its_block() {
+    // A P2SH output whose redeem script, OP_0, fails when run
+    let redeem = vec![OP_0];
+    let mut lock = vec![OP_HASH160, 20];
+    lock.extend_from_slice(&chain_gang::util::hash160(&redeem).0);
+    lock.push(OP_EQUAL);
+    let parent = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: OutPoint {
+                hash: Hash256([3; 32]),
+                index: 0,
+            },
+            unlock_script: Script(vec![]),
+            sequence: 0xffff_ffff,
+        }],
+        outputs: vec![TxOut {
+            satoshis: 1_000,
+            lock_script: Script(lock),
+        }],
+        lock_time: 0,
+    };
+    let child = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: OutPoint {
+                hash: parent.hash(),
+                index: 0,
+            },
+            unlock_script: Script(vec![1, OP_0]),
+            sequence: 0xffff_ffff,
+        }],
+        outputs: vec![TxOut {
+            satoshis: 900,
+            lock_script: Script(vec![]),
+        }],
+        lock_time: 0,
+    };
+    let txid = parent.hash();
+    let beef_at = |height: u64| Beef {
+        version: chain_gang::spv::BEEF_V1,
+        bumps: vec![MerklePath {
+            block_height: height,
+            path: vec![vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(txid),
+                txid: true,
+            }]],
+        }],
+        txs: vec![
+            BeefTx::Raw {
+                tx: parent.clone(),
+                bump_index: Some(0),
+            },
+            BeefTx::Raw {
+                tx: child.clone(),
+                bump_index: None,
+            },
+        ],
+        atomic_txid: None,
+    };
+    let any = |_: &Hash256, _: u64| true;
+    let genesis = Network::BSV_Mainnet.genesis_height().unwrap() as u64;
+    // Mined after Genesis, the output is a plain hash check, which passes
+    beef_at(genesis).verify(&any, true).unwrap();
+    // Mined before it, BIP16 runs the redeem script, which fails
+    assert!(beef_at(genesis - 1).verify(&any, true).is_err());
+    beef_at(genesis - 1).verify(&any, false).unwrap();
+    // The era follows the network's heights
+    let testnet = VerifyOptions {
+        network: Network::BSV_Testnet,
+        ..VerifyOptions::default()
+    };
+    assert!(beef_at(genesis).verify_with(&any, &testnet).is_err());
+}
+
+#[test]
+fn malformed_beef_is_rejected() {
+    let hex = BRC62_EXAMPLE.trim();
+    // Unknown version, trailing bytes, truncation
+    assert!(Beef::from_hex(&format!("0300beef{}", &hex[8..])).is_err());
+    assert!(Beef::from_hex(&format!("{hex}00")).is_err());
+    assert!(Beef::from_hex(&hex[..hex.len() - 2]).is_err());
+    // A BUMP index past the BUMPs, and a transaction not in its BUMP
+    let mut beef = Beef::from_hex(hex).unwrap();
+    if let BeefTx::Raw { bump_index, .. } = &mut beef.txs[0] {
+        *bump_index = Some(1);
+    }
+    assert!(beef.check().is_err());
+    let mut beef = Beef::from_hex(hex).unwrap();
+    if let BeefTx::Raw { bump_index, .. } = &mut beef.txs[1] {
+        *bump_index = Some(0);
+    }
+    assert!(beef.check().is_err());
+    // The same transaction twice
+    let mut beef = Beef::from_hex(hex).unwrap();
+    beef.txs.push(beef.txs[1].clone());
+    assert!(beef.check().is_err());
+}
