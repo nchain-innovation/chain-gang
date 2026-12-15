@@ -265,8 +265,13 @@ fn bloom_filter_limits_are_the_nodes() {
     assert_eq!(MAX_FILTER_ADD_DATA_SIZE, 520);
 }
 
-/// The node rejects an `addr` with more than 1000 entries
-/// (`net_processing.cpp`, `vAddr.size() > 1000`).
+/// The node's limit on an `addr` is 1000 entries (`net_processing.cpp`,
+/// `vAddr.size() > 1000`), and chain-gang's is the same.
+///
+/// What happens over the limit differs. The node reads the whole message,
+/// ignores it, adds 20 misbehaviour points ("oversized-addr") and keeps the
+/// peer. chain-gang refuses to read it, so `Peer` disconnects. A node never
+/// sends more than 1000, so only a peer that is not a node meets this.
 #[test]
 fn addr_holds_at_most_1000_entries() {
     // Each entry: a 4-byte time, then a 26-byte network address.
