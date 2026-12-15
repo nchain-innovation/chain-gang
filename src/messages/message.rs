@@ -1459,6 +1459,26 @@ mod tests_314 {
         [h[0], h[1], h[2], h[3]]
     }
 
+    /// The BSV-only names in the node's `NetMsgType` (`src/protocol.cpp`,
+    /// bitcoin-sv v1.2.3), NUL-padded to 12 bytes as on the wire
+    #[test]
+    fn bsv_commands_are_the_nodes() {
+        for (command, node) in [
+            (commands::GETHDRSEN, "gethdrsen"),
+            (commands::HDRSEN, "hdrsen"),
+            (commands::SENDHDRSEN, "sendhdrsen"),
+            (commands::DSDETECTED, "dsdetected"),
+            (commands::EXTMSG, "extmsg"),
+            (commands::REVOKEMID, "revokemid"),
+            (commands::AUTHRESP, "authresp"),
+            (commands::DATAREFTX, "datareftx"),
+        ] {
+            let mut wire = [0u8; 12];
+            wire[..node.len()].copy_from_slice(node.as_bytes());
+            assert_eq!(command, wire, "{node}");
+        }
+    }
+
     /// A message as an extmsg carries it: the real command and size in the
     /// extended fields, and no checksum
     fn extmsg(command: [u8; 12], payload: &[u8]) -> Vec<u8> {
