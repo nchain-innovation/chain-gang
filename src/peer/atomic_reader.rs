@@ -28,6 +28,8 @@ pub struct AtomicReader<'a> {
     reader: &'a mut dyn Read,
     /// Messages dropped in a row for a bad checksum
     bad_checksums: u32,
+    /// Messages dropped for a bad checksum on this connection, in a row or not
+    bad_checksums_total: u64,
 }
 
 impl<'a> AtomicReader<'a> {
@@ -38,6 +40,7 @@ impl<'a> AtomicReader<'a> {
             scratch: vec![0; SCRATCH_LEN].into_boxed_slice(),
             reader,
             bad_checksums: 0,
+            bad_checksums_total: 0,
         }
     }
 
@@ -126,7 +129,13 @@ pub fn read_message(
             // read_frame has checked the payload's length
             if let Err(e) = header.verify_checksum(&payload) {
                 reader.bad_checksums += 1;
-                drop_bad_checksum(&header, &e, reader.bad_checksums)?;
+                reader.bad_checksums_total += 1;
+                drop_bad_checksum(
+                    &header,
+                    &e,
+                    reader.bad_checksums,
+                    reader.bad_checksums_total,
+                )?;
                 return Ok(None);
             }
             reader.bad_checksums = 0;
@@ -142,26 +151,40 @@ pub fn read_message(
 /// chain-gang keeps no ban score, so it ends the read instead.
 pub(crate) const MAX_BAD_CHECKSUMS: u32 = 100;
 
-/// Logs a message dropped for a bad checksum, the `count`th in a row: the
-/// first at warn and the rest at debug, so a peer cannot flood the log.
-/// Errors once `count` is past [`MAX_BAD_CHECKSUMS`].
+/// Logs a message dropped for a bad checksum, the `in_a_row`th in a row and
+/// the `total`th on the connection. Only the connection's first is logged at
+/// warn, and the rest at debug, so a peer cannot flood the log, even by
+/// sending good messages in between. Errors once `in_a_row` is past
+/// [`MAX_BAD_CHECKSUMS`].
 pub(crate) fn drop_bad_checksum(
     header: &MessageHeader,
     e: &ChainGangError,
-    count: u32,
+    in_a_row: u32,
+    total: u64,
 ) -> Result<(), ChainGangError> {
-    if count > MAX_BAD_CHECKSUMS {
+    if in_a_row > MAX_BAD_CHECKSUMS {
         return Err(ChainGangError::BadData(format!(
-            "{count} messages in a row with a bad checksum"
+            "{in_a_row} messages in a row with a bad checksum"
         )));
     }
     let command = command_name(header);
-    if count == 1 {
-        warn!("Dropped a {command} message: {e:?}");
-    } else {
-        debug!("Dropped a {command} message, {count} in a row: {e:?}");
+    match drop_log_level(total) {
+        log::Level::Warn => {
+            warn!("Dropped a {command} message: {e:?}. Any more are logged at debug.")
+        }
+        _ => debug!("Dropped a {command} message, {in_a_row} in a row and {total} in all: {e:?}"),
     }
     Ok(())
+}
+
+/// The level a connection's `total`th bad checksum is logged at: warn for
+/// the first, and debug for the rest
+fn drop_log_level(total: u64) -> log::Level {
+    if total == 1 {
+        log::Level::Warn
+    } else {
+        log::Level::Debug
+    }
 }
 
 /// A header's command, for a log line. It comes from the peer, so anything
@@ -571,6 +594,41 @@ mod test {
                 assert!(matches!(m, Message::Ping(p) if p.nonce == 2));
                 pings += 1;
             }
+        }
+    }
+
+    /// Only a connection's first bad checksum is logged at warn, even when
+    /// good messages come between them, so a peer that alternates good and
+    /// bad messages cannot flood the log (#333 review)
+    #[test]
+    fn only_the_first_bad_checksum_is_a_warning() {
+        let mut wire = Vec::new();
+        for _ in 0..5 {
+            let start = wire.len();
+            Message::Ping(Ping { nonce: 1 })
+                .write(&mut wire, MAGIC)
+                .unwrap();
+            wire[start + MessageHeader::SIZE - 1] ^= 1;
+            Message::Ping(Ping { nonce: 2 })
+                .write(&mut wire, MAGIC)
+                .unwrap();
+        }
+        let n = wire.len();
+        let mut sock = Installments::new(wire, vec![n], usize::MAX);
+        let mut reader = AtomicReader::new(&mut sock);
+        let mut pings = 0;
+        while pings < 5 {
+            if read_message(&mut reader, MAGIC).unwrap().is_some() {
+                pings += 1;
+                // The run starts again after each good message
+                assert_eq!(reader.bad_checksums, 0);
+            }
+        }
+        // But the connection's count does not
+        assert_eq!(reader.bad_checksums_total, 5);
+        assert_eq!(drop_log_level(1), log::Level::Warn);
+        for total in [2, 3, 5, 1_000] {
+            assert_eq!(drop_log_level(total), log::Level::Debug);
         }
     }
 
