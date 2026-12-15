@@ -37,11 +37,12 @@ fn wire(name: &str) -> [u8; 12] {
     out
 }
 
-/// `NetMsgType` in `src/protocol.cpp`. chain-gang does not define the node's
-/// BSV-only `gethdrsen`, `hdrsen`, `sendhdrsen`, `dsdetected`, `extmsg`,
-/// `revokemid`, `authresp` and `datareftx` (#314, #329). It also defines
-/// `alert`, which the node no longer handles, though it still sends a final
-/// alert to a peer at protocol version 70012 or lower.
+/// `NetMsgType` in `src/protocol.cpp`, except the node's BSV-only
+/// `gethdrsen`, `hdrsen`, `sendhdrsen`, `dsdetected`, `extmsg`, `revokemid`,
+/// `authresp` and `datareftx`, which #330 adds and pins
+/// (`bsv_commands_are_the_nodes`). chain-gang also defines `alert`, which the
+/// node no longer handles, though it still sends a final alert to a peer at
+/// protocol version 70012 or lower.
 #[test]
 fn commands_are_the_nodes() {
     let ours = [
@@ -75,14 +76,15 @@ fn commands_are_the_nodes() {
         (commands::CREATESTRM, "createstrm"),
         (commands::STREAMACK, "streamack"),
         (commands::AUTHCH, "authch"),
+        (commands::ALERT, "alert"),
     ];
     for (command, node) in ours {
         assert_eq!(command, wire(node), "{node}");
     }
 }
 
-/// `GetDataMsg` in `src/protocol.h`. The node's `MSG_DATAREF_TX` (5) goes
-/// with `datareftx` (#329).
+/// `GetDataMsg` in `src/protocol.h`, except the node's `MSG_DATAREF_TX` (5),
+/// which #339 adds with `datareftx` and pins in `src/messages/inv_vect.rs`.
 #[test]
 fn inv_types_are_the_nodes() {
     assert_eq!(
