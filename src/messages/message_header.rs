@@ -127,7 +127,9 @@ impl MessageHeader {
     /// - `protoconf`: [`MAX_PROTOCONF_PAYLOAD_SIZE`], 1 MiB;
     /// - `block`, `cmpctblock`, `blocktxn` and `hdrsen`: the node uses its
     ///   maximum block size; chain-gang has none, so these are limited only
-    ///   by the `u32` size field;
+    ///   by the `u32` size field. chain-gang does not send `gethdrsen`, so an
+    ///   `hdrsen` it receives is unasked for, yet a peer can make it buffer
+    ///   up to 4 GiB of one, as it can of an unasked `block`;
     /// - everything else, `dsdetected` included: `default_max`.
     ///
     /// [`MAX_TX_PAYLOAD_SIZE`]: messages::MAX_TX_PAYLOAD_SIZE

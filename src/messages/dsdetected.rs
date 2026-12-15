@@ -33,7 +33,7 @@ pub struct DsdetectedBlock {
 /// `src/double_spend/dsdetected_message.h`): version 1, then at least two
 /// blocks. Each block has at least one header, and a merkle proof holding
 /// the whole transaction, against the block's merkle root, at an index
-/// above 0, with only hash nodes. These are the checks the node makes when
+/// above 0, with only type-0 nodes. These are the checks the node makes when
 /// it reads the message. Its later checks, that the blocks fork from a
 /// common ancestor and that their transactions spend the same output, are
 /// not made here.

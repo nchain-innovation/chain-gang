@@ -2,10 +2,14 @@
 //! `src/merkleproof.h`) reads and writes them
 //!
 //! The node's layout is the TSC binary format that [`TscProof`] reads,
-//! except that the node always reads a 32-byte target, whatever the flags
-//! say, and a type byte then a 32-byte value for every node. So only proofs
-//! that mean the same in both are read or written here: a block hash or
-//! merkle root target, and nodes that are hashes.
+//! except that:
+//! - the node always reads a 32-byte target, whatever the flags say, so only
+//!   a block hash or merkle root target is read or written here;
+//! - every node is type 0 with a 32-byte value, and an all-zero value marks
+//!   a duplicated node, the TSC format's `*`, as the node's
+//!   `ComputeMerkleRootFromBranch` reads it. The node writes these zeros in
+//!   the proofs of its dataref index (`GetMerkleProof(txid, true)`), which
+//!   `datareftx` and `hdrsen`'s miner-info transaction carry.
 
 use std::io::{self, Read, Write};
 
@@ -20,8 +24,10 @@ use crate::util::{var_int, ChainGangError, Hash256, Serializable};
 const FLAG_TX: u8 = 0x01;
 /// The target is the block's merkle root, not its hash
 const FLAG_MERKLE_ROOT: u8 = 0x04;
-/// The only node type the node writes: a hash
+/// The only node type the node writes: a hash, or zero for a duplicate
 const NODE_HASH: u8 = 0;
+/// The value that marks a duplicated node
+const DUPLICATE: Hash256 = Hash256([0; 32]);
 /// The most nodes a proof can have, as [`TscProof`]
 const MAX_NODES: u64 = 64;
 
@@ -82,7 +88,12 @@ pub(crate) fn read(reader: &mut dyn Read) -> Result<TscProof, ChainGangError> {
                 "Unsupported merkle proof node type {node_type}"
             )));
         }
-        nodes.push(TscNode::Hash(Hash256::read(reader)?));
+        let value = Hash256::read(reader)?;
+        nodes.push(if value == DUPLICATE {
+            TscNode::Duplicate
+        } else {
+            TscNode::Hash(value)
+        });
     }
     Ok(TscProof {
         index,
@@ -108,8 +119,11 @@ fn flags(proof: &TscProof) -> io::Result<u8> {
             ))
         }
     };
-    if proof.nodes.contains(&TscNode::Duplicate) {
-        return Err(invalid("A P2P merkle proof's nodes must all be hashes"));
+    if proof.nodes.contains(&TscNode::Hash(DUPLICATE)) {
+        // The node would read it as a duplicate
+        return Err(invalid(
+            "A P2P merkle proof's node hash cannot be all zeros",
+        ));
     }
     if proof.nodes.len() as u64 > MAX_NODES {
         return Err(invalid("A P2P merkle proof has at most 64 nodes"));
@@ -144,9 +158,10 @@ pub(crate) fn write(proof: &TscProof, writer: &mut dyn Write) -> io::Result<()> 
     }
     var_int::write(proof.nodes.len() as u64, writer)?;
     for node in proof.nodes.iter() {
-        if let TscNode::Hash(h) = node {
-            writer.write_all(&[NODE_HASH])?;
-            h.write(writer)?;
+        writer.write_all(&[NODE_HASH])?;
+        match node {
+            TscNode::Hash(h) => h.write(writer)?,
+            TscNode::Duplicate => DUPLICATE.write(writer)?,
         }
     }
     Ok(())
@@ -258,6 +273,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_zero_node_is_a_duplicate_as_the_node_reads_it() {
+        use crate::util::sha256d;
+        let parent = |l: &Hash256, r: &Hash256| {
+            let mut d = l.0.to_vec();
+            d.extend(r.0);
+            sha256d(&d)
+        };
+        // Three transactions: the last is paired with itself
+        let t = [Hash256([1; 32]), Hash256([2; 32]), Hash256([3; 32])];
+        let root = parent(&parent(&t[0], &t[1]), &parent(&t[2], &t[2]));
+        // The proof of the third, as the node's dataref index writes it:
+        // a zero for the duplicate, then the left subtree
+        let mut v = vec![0x00, 0x02];
+        v.extend(t[2].0);
+        v.extend([0xbb; 32]);
+        v.push(2);
+        v.push(0);
+        v.extend([0; 32]);
+        v.push(0);
+        v.extend(parent(&t[0], &t[1]).0);
+        let proof = read(&mut &v[..]).unwrap();
+        assert_eq!(proof.nodes[0], TscNode::Duplicate);
+        assert_eq!(proof.compute_root().unwrap(), root);
+        // And it is written back the same
+        assert_eq!(bytes(&proof), v);
+        assert_eq!(size(&proof), v.len());
+    }
+
+    #[test]
     fn flags_the_node_would_read_differently_are_refused() {
         // Header (0x02) and height (0x06) targets, and tree and composite
         for flags in [0x02, 0x06, 0x08, 0x10, 0x07, 0x80] {
@@ -268,7 +312,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_hash_nodes_are_read() {
+    fn only_type_0_nodes_are_read() {
         let mut v = bytes(&id_proof());
         let at = v.len() - 33;
         v[at] = 1;
@@ -319,8 +363,9 @@ pub(crate) mod tests {
     #[test]
     fn proofs_the_node_would_read_differently_are_not_written() {
         let mut v = Vec::new();
+        // A zero hash would be read as a duplicate
         let mut proof = id_proof();
-        proof.nodes.push(TscNode::Duplicate);
+        proof.nodes.push(TscNode::Hash(DUPLICATE));
         assert!(write(&proof, &mut v).is_err());
         let mut proof = id_proof();
         proof.target = TscTarget::Height(5);
