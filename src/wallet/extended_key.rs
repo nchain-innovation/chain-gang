@@ -163,7 +163,13 @@ impl ExtendedKey {
             | (self.0[3] as u32)
     }
 
-    /// Gets the network
+    /// Gets the network from the version bytes: `xpub`/`xprv` give
+    /// [`Network::BSV_Mainnet`], and `tpub`/`tprv` give
+    /// [`Network::BSV_Testnet`].
+    ///
+    /// Testnet, STN and regtest share `tpub`/`tprv`, as in the node's
+    /// chainparams, so a key for any of them gives `BSV_Testnet`: the format
+    /// cannot tell them apart (#317).
     pub fn network(&self) -> Result<Network, ChainGangError> {
         let ver = self.version();
         if ver == MAINNET_PUBLIC_EXTENDED_KEY || ver == MAINNET_PRIVATE_EXTENDED_KEY {

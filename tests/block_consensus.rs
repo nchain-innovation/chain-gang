@@ -417,12 +417,21 @@ fn a_negative_zero_or_overflowing_target_is_rejected() {
 
 #[test]
 fn a_large_transaction_is_allowed_after_genesis() {
-    // Regtest runs Genesis rules from its first block: the 1 MB pre-Genesis
-    // limit does not apply.
+    // Regtest runs Genesis rules from its default Genesis height, 10,000: from
+    // there the 1 MB pre-Genesis limit does not apply (#308).
     let mut utxos = Utxos::new();
     let mut big = spend(1, &mut utxos);
     big.outputs[0].lock_script = Script(vec![OP_1; 2_000_000]);
-    check(&blk(vec![coinbase(0), big]), &utxos).unwrap();
+    let mut b = blk(vec![coinbase(0), big]);
+    // Version 4 for the BIP65 height, which regtest has passed by then
+    b.header.version = 4;
+    mine(&mut b.header, NET);
+    let at = |height| {
+        b.validate(height, NET, &prev(), &utxos, &HashSet::new())
+            .map_err(|e| e.to_string())
+    };
+    at(10_000).unwrap();
+    assert!(at(9_999).unwrap_err().contains("bad-txns-oversize"));
 }
 
 #[test]
