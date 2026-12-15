@@ -26,6 +26,11 @@ pub const EXTENDED_PAYLOAD_VERSION: u32 = 70016;
 /// Minimum protocol version supported by this library
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 70001;
 
+/// The longest user agent a version message may carry, in bytes: the
+/// node's `MAX_SUBVERSION_LENGTH`. The node drops a peer whose user agent
+/// is longer.
+pub const MAX_USER_AGENT_LENGTH: usize = 256;
+
 /// Unknown IP address to use as a default
 pub const UNKNOWN_IP: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1];
 
@@ -51,15 +56,20 @@ pub struct Version {
     pub timestamp: i64,
     /// Network address of the node receiving this message
     pub recv_addr: NodeAddr,
-    /// Network address of the node emitting this message
+    /// Network address of the node emitting this message.
+    /// Read as the default when the message ends before it, as the node does.
     pub tx_addr: NodeAddr,
-    /// A random nonce which can help a node detect a connection to itself
+    /// A random nonce which can help a node detect a connection to itself.
+    /// Read as 0 when the message ends before it, as the node does.
     pub nonce: u64,
-    /// User agent string
+    /// User agent string, of at most [`MAX_USER_AGENT_LENGTH`] bytes.
+    /// Read as empty when the message ends before it, as the node does.
     pub user_agent: String,
-    /// Height of the transmiting node's best block chain, or in the case of SPV wallets, block header chain
+    /// Height of the transmiting node's best block chain, or in the case of SPV wallets, block header chain.
+    /// Read as -1 when the message ends before it, as the node does.
     pub start_height: i32,
-    /// Whether the client wants to receive broadcast transactions before a filter is set
+    /// Whether the client wants to receive broadcast transactions before a filter is set.
+    /// Read as true when the message ends before it, as the node does.
     pub relay: bool,
     /// ID to use to identify this new association
     ///
@@ -75,6 +85,12 @@ impl Version {
             let msg = format!("Unsupported protocol version: {}", self.version);
             return Err(ChainGangError::BadData(msg));
         }
+        if self.user_agent.len() > MAX_USER_AGENT_LENGTH {
+            return Err(ChainGangError::BadData(format!(
+                "Version user agent of {} bytes, over {MAX_USER_AGENT_LENGTH}",
+                self.user_agent.len()
+            )));
+        }
         // Remove timestamp validation
         // An ID of 0 or 1 bytes is the node's null ID: the peer supports
         // streams but has them off. Anything longer must be a UUID ID, as
@@ -83,6 +99,15 @@ impl Version {
             validate_association_id(&self.association_id)?;
         }
         Ok(())
+    }
+}
+
+/// The next byte, or `None` at the end of the payload
+fn next_byte(reader: &mut dyn Read) -> Result<Option<u8>, ChainGangError> {
+    match reader.read_u8() {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -95,16 +120,44 @@ impl Serializable<Version> for Version {
         ret.services = reader.read_u64::<LittleEndian>()?;
         ret.timestamp = reader.read_i64::<LittleEndian>()?;
         ret.recv_addr = NodeAddr::read(reader)?;
-        ret.tx_addr = NodeAddr::read(reader)?;
-        ret.nonce = reader.read_u64::<LittleEndian>()?;
-        let user_agent_size = var_int::read(reader)?;
+        // The node reads each field after the receiver's address only when
+        // bytes remain (`net_processing.cpp`, `ProcessVersionMessage`): the
+        // sender's address and nonce together, then the user agent, the
+        // start height, the relay flag and the association ID. So a version
+        // message may end after any of them, and the rest keep their
+        // defaults.
+        ret.start_height = -1;
+        ret.relay = true;
+        let Some(first) = next_byte(reader)? else {
+            return Ok(ret);
+        };
+        let first = [first];
+        let mut rest = first.as_slice().chain(&mut *reader);
+        ret.tx_addr = NodeAddr::read(&mut rest)?;
+        ret.nonce = rest.read_u64::<LittleEndian>()?;
+        let Some(first) = next_byte(reader)? else {
+            return Ok(ret);
+        };
+        let user_agent_size = var_int::read(&mut [first].chain(&mut *reader))?;
+        // Refused before it is read, as the node's LIMITED_STRING does
+        if user_agent_size > MAX_USER_AGENT_LENGTH as u64 {
+            return Err(ChainGangError::BadData(format!(
+                "Version user agent of {user_agent_size} bytes, over {MAX_USER_AGENT_LENGTH}"
+            )));
+        }
         let user_agent_bytes = read_exact_vec(reader, user_agent_size, "version user agent")?;
         ret.user_agent = String::from_utf8(user_agent_bytes)?;
-        ret.start_height = reader.read_i32::<LittleEndian>()?;
-        ret.relay = reader.read_u8()? == 0x01;
-        // The association ID is optional: the node reads it only when bytes
-        // remain. Its length is a CompactSize.
-        if let Ok(first) = reader.read_u8() {
+        let Some(first) = next_byte(reader)? else {
+            return Ok(ret);
+        };
+        ret.start_height = [first].chain(&mut *reader).read_i32::<LittleEndian>()?;
+        let Some(relay) = next_byte(reader)? else {
+            return Ok(ret);
+        };
+        // A bool, which the node reads as true for any byte but zero
+        ret.relay = relay != 0;
+        // The association ID's length is a CompactSize
+        if let Some(first) = next_byte(reader)? {
             ret.association_id = read_association_id(&mut [first].chain(reader))?;
         }
         Ok(ret)
@@ -172,6 +225,90 @@ mod tests {
         assert!(v.user_agent == "/Bitcoin ABC:0.16.0(EB8.0; bitcore)/");
         assert!(v.start_height == 525926);
         assert!(v.relay);
+    }
+
+    /// The node reads the start height, relay flag and association ID only
+    /// when bytes remain, and reads the relay flag as a bool: any byte but
+    /// zero is true (#316).
+    #[test]
+    fn trailing_fields_are_read_as_the_node_reads_them() {
+        let full = hex::decode("7f1101002500000000000000f2d2d25a00000000000000000000000000000000000000000000ffff2d32bffbdd1725000000000000000000000000000000000000000000000000008d501d3bb5369deb242f426974636f696e204142433a302e31362e30284542382e303b20626974636f7265292f6606080001").unwrap();
+        // Ends after the user agent
+        let to_agent = &full[..full.len() - 5];
+        let v = Version::read(&mut Cursor::new(to_agent)).unwrap();
+        assert_eq!((v.start_height, v.relay), (-1, true));
+        assert!(v.association_id.is_empty());
+        // Ends after the start height
+        let to_height = &full[..full.len() - 1];
+        let v = Version::read(&mut Cursor::new(to_height)).unwrap();
+        assert_eq!((v.start_height, v.relay), (525926, true));
+        for (byte, relay) in [(0u8, false), (1, true), (2, true), (0xff, true)] {
+            let mut b = to_height.to_vec();
+            b.push(byte);
+            let v = Version::read(&mut Cursor::new(&b)).unwrap();
+            assert_eq!(v.relay, relay, "relay byte {byte}");
+            assert!(v.association_id.is_empty());
+        }
+        // Part of a start height is malformed
+        for cut in 2..=4 {
+            assert!(Version::read(&mut Cursor::new(&full[..full.len() - cut])).is_err());
+        }
+    }
+
+    /// The sender's address with the nonce, and the user agent, are also
+    /// read only when bytes remain, as the node reads them (#333 review)
+    #[test]
+    fn the_senders_address_nonce_and_user_agent_are_optional() {
+        let full = hex::decode("7f1101002500000000000000f2d2d25a00000000000000000000000000000000000000000000ffff2d32bffbdd1725000000000000000000000000000000000000000000000000008d501d3bb5369deb242f426974636f696e204142433a302e31362e30284542382e303b20626974636f7265292f6606080001").unwrap();
+        let whole = Version::read(&mut Cursor::new(&full)).unwrap();
+        // version, services, timestamp and the receiver's address: 46 bytes
+        let v = Version::read(&mut Cursor::new(&full[..46])).unwrap();
+        assert_eq!(v.recv_addr, whole.recv_addr);
+        assert_eq!((v.tx_addr, v.nonce), (NodeAddr::default(), 0));
+        assert_eq!(v.user_agent, "");
+        assert_eq!((v.start_height, v.relay), (-1, true));
+        // Then the sender's address and nonce: 80 bytes
+        let v = Version::read(&mut Cursor::new(&full[..80])).unwrap();
+        assert_eq!((v.tx_addr, v.nonce), (whole.tx_addr.clone(), whole.nonce));
+        assert_eq!(v.user_agent, "");
+        assert_eq!((v.start_height, v.relay), (-1, true));
+        // Part of the address and nonce, or of the user agent, is malformed
+        for cut in [47, 72, 79, 81, 90] {
+            assert!(
+                Version::read(&mut Cursor::new(&full[..cut])).is_err(),
+                "cut at {cut}"
+            );
+        }
+        // Part of the receiver's address is malformed too
+        assert!(Version::read(&mut Cursor::new(&full[..45])).is_err());
+    }
+
+    /// A user agent over the node's MAX_SUBVERSION_LENGTH is refused, from
+    /// its declared length, as the node refuses it (#333 review)
+    #[test]
+    fn the_user_agent_is_limited_to_256_bytes() {
+        let version = |len: usize| Version {
+            version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            user_agent: "a".repeat(len),
+            ..Default::default()
+        };
+        let longest = version(MAX_USER_AGENT_LENGTH);
+        longest.validate().unwrap();
+        let mut v = Vec::new();
+        longest.write(&mut v).unwrap();
+        assert_eq!(Version::read(&mut Cursor::new(&v)).unwrap(), longest);
+
+        let too_long = version(MAX_USER_AGENT_LENGTH + 1);
+        assert!(too_long.validate().is_err());
+        let mut v = Vec::new();
+        too_long.write(&mut v).unwrap();
+        let err = Version::read(&mut Cursor::new(&v)).unwrap_err().to_string();
+        assert!(err.contains("257 bytes, over 256"), "{err}");
+        // Refused on the declared length, before the bytes arrive
+        let err = Version::read(&mut Cursor::new(&v[..83]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("257 bytes, over 256"), "{err}");
     }
 
     #[test]
