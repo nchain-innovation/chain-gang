@@ -9,6 +9,7 @@ use linked_hash_map::LinkedHashMap;
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyType},
+    PyTraverseError, PyVisit,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -175,23 +176,23 @@ fn txout_as_pytxout(txout: &TxOut) -> PyTxOut {
 }
 
 /// Convert from Rust Tx to PyTx
-pub fn tx_as_pytx(tx: &Tx) -> PyTx {
-    PyTx {
-        version: tx.version,
-        tx_ins: tx
-            .inputs
-            .clone()
-            .into_iter()
-            .map(|x| txin_as_pytxin(&x))
-            .collect(),
-        tx_outs: tx
-            .outputs
-            .clone()
-            .into_iter()
-            .map(|x| txout_as_pytxout(&x))
-            .collect(),
-        locktime: tx.lock_time,
-    }
+pub fn tx_as_pytx(tx: &Tx) -> PyResult<PyTx> {
+    Python::attach(|py| {
+        Ok(PyTx {
+            version: tx.version,
+            tx_ins: tx
+                .inputs
+                .iter()
+                .map(|x| Py::new(py, txin_as_pytxin(x)))
+                .collect::<PyResult<_>>()?,
+            tx_outs: tx
+                .outputs
+                .iter()
+                .map(|x| Py::new(py, txout_as_pytxout(x)))
+                .collect::<PyResult<_>>()?,
+            locktime: tx.lock_time,
+        })
+    })
 }
 
 /// Tx - This represents a bitcoin transaction
@@ -200,32 +201,88 @@ pub fn tx_as_pytx(tx: &Tx) -> PyTx {
 /// * serialise a transaction - rust
 /// * sign tx - rust
 /// * verify tx - rust
-#[pyclass(name = "Tx", get_all, set_all, dict, from_py_object)]
-#[derive(Default, PartialEq, Eq, Hash, Clone, Debug)]
+///
+/// `tx_ins` and `tx_outs` hold the `TxIn` and `TxOut` objects themselves, as
+/// a Python list holds its items: `tx.tx_ins[0].script_sig = s` changes the
+/// transaction, and a `TxIn` given to two transactions is shared by both.
+/// Each read of `tx_ins` or `tx_outs` builds a new list of those objects, so
+/// changing the list itself (`tx.tx_ins.append(i)`) does not; assign a new
+/// list, or use `add_tx_in` and `add_tx_out`. `copy()` copies the items too.
+#[pyclass(name = "Tx", dict, from_py_object)]
+#[derive(Default)]
 pub struct PyTx {
+    #[pyo3(get, set)]
     pub version: u32,
-    pub tx_ins: Vec<PyTxIn>,
-    pub tx_outs: Vec<PyTxOut>,
+    pub tx_ins: Vec<Py<PyTxIn>>,
+    pub tx_outs: Vec<Py<PyTxOut>>,
+    #[pyo3(get, set)]
     pub locktime: u32,
 }
 
 impl PyTx {
     pub fn as_tx(&self) -> Result<Tx, ChainGangError> {
-        Ok(Tx {
-            version: self.version,
-            inputs: self
-                .tx_ins
-                .iter()
-                .map(PyTxIn::as_txin)
-                .collect::<Result<_, _>>()?,
-            outputs: self
-                .tx_outs
-                .clone()
-                .into_iter()
-                .map(|x| x.as_txout())
-                .collect(),
-            lock_time: self.locktime,
+        Python::attach(|py| {
+            Ok(Tx {
+                version: self.version,
+                inputs: self
+                    .tx_ins
+                    .iter()
+                    .map(|x| x.borrow(py).as_txin())
+                    .collect::<Result<_, _>>()?,
+                outputs: self
+                    .tx_outs
+                    .iter()
+                    .map(|x| x.borrow(py).as_txout())
+                    .collect(),
+                lock_time: self.locktime,
+            })
         })
+    }
+
+    /// The inputs and outputs as values, as they are now
+    fn items(&self) -> (Vec<PyTxIn>, Vec<PyTxOut>) {
+        Python::attach(|py| {
+            (
+                self.tx_ins.iter().map(|x| x.borrow(py).clone()).collect(),
+                self.tx_outs.iter().map(|x| x.borrow(py).clone()).collect(),
+            )
+        })
+    }
+}
+
+/// Shares the `TxIn` and `TxOut` objects, as copying a Python object's
+/// attributes would; [`PyTx::copy`] makes new ones
+impl Clone for PyTx {
+    fn clone(&self) -> Self {
+        Python::attach(|py| PyTx {
+            version: self.version,
+            tx_ins: self.tx_ins.iter().map(|x| x.clone_ref(py)).collect(),
+            tx_outs: self.tx_outs.iter().map(|x| x.clone_ref(py)).collect(),
+            locktime: self.locktime,
+        })
+    }
+}
+
+/// Equal when the transactions are, whether or not they share items
+impl PartialEq for PyTx {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.locktime == other.locktime
+            && self.items() == other.items()
+    }
+}
+
+impl Eq for PyTx {}
+
+impl fmt::Debug for PyTx {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (tx_ins, tx_outs) = self.items();
+        f.debug_struct("PyTx")
+            .field("version", &self.version)
+            .field("tx_ins", &tx_ins)
+            .field("tx_outs", &tx_outs)
+            .field("locktime", &self.locktime)
+            .finish()
     }
 }
 
@@ -240,7 +297,12 @@ impl fmt::Display for PyTx {
 impl PyTx {
     #[new]
     #[pyo3(signature = (version, tx_ins, tx_outs, locktime=0))]
-    fn new(version: u32, tx_ins: Vec<PyTxIn>, tx_outs: Vec<PyTxOut>, locktime: u32) -> Self {
+    fn new(
+        version: u32,
+        tx_ins: Vec<Py<PyTxIn>>,
+        tx_outs: Vec<Py<PyTxOut>>,
+        locktime: u32,
+    ) -> Self {
         PyTx {
             version,
             tx_ins,
@@ -249,8 +311,60 @@ impl PyTx {
         }
     }
 
-    fn copy(&self) -> Self {
-        self.clone()
+    /// A copy whose inputs and outputs are new objects too
+    fn copy(&self) -> PyResult<Self> {
+        let (tx_ins, tx_outs) = self.items();
+        Python::attach(|py| {
+            Ok(PyTx {
+                version: self.version,
+                tx_ins: tx_ins
+                    .into_iter()
+                    .map(|x| Py::new(py, x))
+                    .collect::<PyResult<_>>()?,
+                tx_outs: tx_outs
+                    .into_iter()
+                    .map(|x| Py::new(py, x))
+                    .collect::<PyResult<_>>()?,
+                locktime: self.locktime,
+            })
+        })
+    }
+
+    /// The inputs: the `TxIn` objects themselves, in a new list
+    #[getter]
+    fn tx_ins(&self, py: Python<'_>) -> Vec<Py<PyTxIn>> {
+        self.tx_ins.iter().map(|x| x.clone_ref(py)).collect()
+    }
+
+    #[setter]
+    fn set_tx_ins(&mut self, tx_ins: Vec<Py<PyTxIn>>) {
+        self.tx_ins = tx_ins;
+    }
+
+    /// The outputs: the `TxOut` objects themselves, in a new list
+    #[getter]
+    fn tx_outs(&self, py: Python<'_>) -> Vec<Py<PyTxOut>> {
+        self.tx_outs.iter().map(|x| x.clone_ref(py)).collect()
+    }
+
+    #[setter]
+    fn set_tx_outs(&mut self, tx_outs: Vec<Py<PyTxOut>>) {
+        self.tx_outs = tx_outs;
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for txin in &self.tx_ins {
+            visit.call(txin)?;
+        }
+        for txout in &self.tx_outs {
+            visit.call(txout)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.tx_ins.clear();
+        self.tx_outs.clear();
     }
 
     /// Human-readable hexadecimal of the transaction hash"""
@@ -295,12 +409,12 @@ impl PyTx {
     }
 
     /// Add a TxIn to a transaction
-    fn add_tx_in(&mut self, txin: PyTxIn) {
+    fn add_tx_in(&mut self, txin: Py<PyTxIn>) {
         self.tx_ins.push(txin);
     }
 
     /// Add a TxOut to a transaction
-    fn add_tx_out(&mut self, txout: PyTxOut) {
+    fn add_tx_out(&mut self, txout: Py<PyTxOut>) {
         self.tx_outs.push(txout);
     }
 
@@ -313,22 +427,16 @@ impl PyTx {
         // [PyTxIn { prev_tx: "d1c789a9c60383bf715f3f6ad9d14b91fe55f3deb369fe5d9280cb1a01793f81", prev_index: 0, sequence: 4294967294, script_sig: 0x48 0x3045022100ed81ff192e75a3fd2304004dcadb746fa5e24c5031ccfcf21320b0277457c98f02207a986d955c6e0cb35d446a89d3f56100f4d7f67801c31967743a9c8e10615bed01 0x21 0x0349fc4e631e3624a545de3f89f5d8684c7b8138bd94bdd531d2e213bf016b278a }],
         // tx_outs: [PyTxOut { amount: 32454049, script_pubkey: OP_DUP OP_HASH160 0x14 0xbc3b654dca7e56b04dca18f2566cdaf02e8d9ada OP_EQUALVERIFY OP_CHECKSIG }, PyTxOut { amount: 10011545, script_pubkey: OP_DUP OP_HASH160 0x14 0x1c4bc762dd5423e332166702cb75f40df79fea12 OP_EQUALVERIFY OP_CHECKSIG }
         // ], locktime: 410393 }
-        let mut retval = format!(r#"PyTx {{ version: {}, tx_ins: ["#, self.version);
-        for txin in &self.tx_ins {
-            retval += &txin.__repr__();
-            if txin != self.tx_ins.last().unwrap() {
-                retval += ", ";
-            }
-        }
-        retval += "], tx_outs: [";
-        for txout in &self.tx_outs {
-            retval += &txout.__repr__();
-            if txout != self.tx_outs.last().unwrap() {
-                retval += ", ";
-            }
-        }
-        retval += &format!("], locktime: {} }}", self.locktime);
-        retval
+        let (tx_ins, tx_outs) = self.items();
+        let tx_ins: Vec<String> = tx_ins.iter().map(PyTxIn::__repr__).collect();
+        let tx_outs: Vec<String> = tx_outs.iter().map(PyTxOut::__repr__).collect();
+        format!(
+            "PyTx {{ version: {}, tx_ins: [{}], tx_outs: [{}], locktime: {} }}",
+            self.version,
+            tx_ins.join(", "),
+            tx_outs.join(", "),
+            self.locktime
+        )
     }
 
     #[allow(clippy::inherent_to_string_shadow_display)]
@@ -463,7 +571,7 @@ impl PyTx {
     #[classmethod]
     fn parse(_cls: &Bound<'_, PyType>, bytes: &[u8]) -> PyResult<Self> {
         let tx = Tx::read(&mut Cursor::new(&bytes))?;
-        let pytx = tx_as_pytx(&tx);
+        let pytx = tx_as_pytx(&tx)?;
         Ok(pytx)
     }
 
@@ -474,7 +582,7 @@ impl PyTx {
         match hex::decode(hexstr) {
             Ok(bytes) => {
                 let tx = Tx::read(&mut Cursor::new(&bytes))?;
-                let pytx = tx_as_pytx(&tx);
+                let pytx = tx_as_pytx(&tx)?;
                 Ok(pytx)
             }
             Err(e) => {
