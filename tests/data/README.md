@@ -72,8 +72,10 @@ in this directory, out of the published crate.
   `script_tests.json`; a coinbase goes through `Block::validate_unmined` in a
   block of its own. 122 of the 178 valid pairs are accepted; the other 56 are
   rejected under a rule the node's harness leaves off but its validation
-  applies (`MODELLING_GAPS`). All 88 invalid pairs are rejected, 7 of them
-  only for low S (`AGREE_FOR_ANOTHER_REASON`).
+  applies (`MODELLING_GAPS`). All 88 invalid pairs are rejected; 13 of them
+  by a rule their flags leave off, 7 for low S and 6 for NULLFAIL
+  (`AGREE_FOR_ANOTHER_REASON`). A coinbase also has its unlocking script run
+  against the row's locking script. The counts are asserted.
 - `base58_*.json` — `tests/base58_vectors.rs` (`cargo test --test
   base58_vectors`) through the Rust address and WIF functions, and
   `python/src/tests/test_base58_vectors.py` through the Python ones.
