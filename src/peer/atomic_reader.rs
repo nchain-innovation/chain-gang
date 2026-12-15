@@ -1,7 +1,7 @@
 use std::io;
 use std::io::Read;
 
-use crate::messages::{is_extmsg, Message, MessageHeader, MAX_PAYLOAD_SIZE};
+use crate::messages::{commands, is_extmsg, Message, MessageHeader, MAX_PAYLOAD_SIZE};
 use crate::util::{ChainGangError, Serializable};
 use log::{debug, warn};
 
@@ -30,6 +30,9 @@ pub struct AtomicReader<'a> {
     bad_checksums: u32,
     /// Messages dropped for a bad checksum on this connection, in a row or not
     bad_checksums_total: u64,
+    /// dsdetected messages dropped on this connection because they did not
+    /// parse
+    bad_dsdetected: u32,
 }
 
 impl<'a> AtomicReader<'a> {
@@ -41,6 +44,7 @@ impl<'a> AtomicReader<'a> {
             reader,
             bad_checksums: 0,
             bad_checksums_total: 0,
+            bad_dsdetected: 0,
         }
     }
 
@@ -118,8 +122,13 @@ fn timeout_or_error<T>(e: io::Error) -> Result<Option<T>, ChainGangError> {
 /// A message whose checksum is wrong is dropped and the connection kept, as
 /// the node does (`net_processing.cpp`, `ProcessMessages`): its bytes have
 /// all been read, so the stream is still in step. After
-/// [`MAX_BAD_CHECKSUMS`] such messages in a row, an error is returned. Any
-/// other error, such as a payload that does not parse, is returned.
+/// [`MAX_BAD_CHECKSUMS`] such messages in a row, an error is returned.
+///
+/// A `dsdetected` that does not parse is dropped too, and the connection
+/// kept, as the node only scores the peer for it: nodes relay dsdetected
+/// unasked. The [`MAX_BAD_DSDETECTED`]th on a connection is an error, as the
+/// node bans the peer then. Any other error, such as another command's
+/// payload that does not parse, is returned.
 pub fn read_message(
     reader: &mut AtomicReader,
     magic: [u8; 4],
@@ -139,7 +148,14 @@ pub fn read_message(
                 return Ok(None);
             }
             reader.bad_checksums = 0;
-            Message::parse_payload(&header, payload).map(Some)
+            match Message::parse_payload(&header, payload) {
+                Err(e) if header.message_command() == commands::DSDETECTED => {
+                    reader.bad_dsdetected += 1;
+                    drop_bad_dsdetected(&e, reader.bad_dsdetected)?;
+                    Ok(None)
+                }
+                parsed => parsed.map(Some),
+            }
         }
         None => Ok(None),
     }
@@ -150,6 +166,31 @@ pub fn read_message(
 /// 100 bad checksums arrive less than 500 ms apart (`GetInvalidChecksumFreq`);
 /// chain-gang keeps no ban score, so it ends the read instead.
 pub(crate) const MAX_BAD_CHECKSUMS: u32 = 100;
+
+/// The most `dsdetected` messages a connection may send that do not parse:
+/// the node adds 10 misbehaviour points for each
+/// (`ProcessDoubleSpendMessage`) and bans the peer at 100, its default
+/// `-banscore`, so the tenth is an error.
+pub(crate) const MAX_BAD_DSDETECTED: u32 = 10;
+
+/// Logs a `dsdetected` dropped because it did not parse, the `count`th on
+/// the connection: the first at warn and the rest at debug. Errors at the
+/// [`MAX_BAD_DSDETECTED`]th.
+fn drop_bad_dsdetected(e: &ChainGangError, count: u32) -> Result<(), ChainGangError> {
+    if count >= MAX_BAD_DSDETECTED {
+        return Err(ChainGangError::BadData(format!(
+            "{count} dsdetected messages that do not parse: {e}"
+        )));
+    }
+    if count == 1 {
+        warn!(
+            "Dropped a dsdetected message that does not parse: {e}. Any more are logged at debug."
+        );
+    } else {
+        debug!("Dropped a dsdetected message that does not parse, {count} in all: {e}");
+    }
+    Ok(())
+}
 
 /// Logs a message dropped for a bad checksum, the `in_a_row`th in a row and
 /// the `total`th on the connection. Only the connection's first is logged at
@@ -595,6 +636,91 @@ mod test {
                 pings += 1;
             }
         }
+    }
+
+    /// A dsdetected with a good checksum that does not parse: version 1,
+    /// no blocks
+    fn bad_dsdetected(wire: &mut Vec<u8>) {
+        let payload = [1u8, 0, 0];
+        let h = crate::util::sha256d(&payload);
+        MessageHeader {
+            magic: MAGIC,
+            command: commands::DSDETECTED,
+            payload_size: payload.len() as u32,
+            checksum: h.0[..4].try_into().unwrap(),
+            extended: None,
+        }
+        .write(wire)
+        .unwrap();
+        wire.extend(payload);
+    }
+
+    /// Nodes relay dsdetected unasked and only score a bad one, so one that
+    /// does not parse is dropped and the connection kept, up to the tenth,
+    /// at which the node bans the peer (#339 review)
+    #[test]
+    fn a_dsdetected_that_does_not_parse_is_dropped() {
+        // Up to the limit, among good messages: dropped
+        let mut wire = Vec::new();
+        for _ in 1..MAX_BAD_DSDETECTED {
+            bad_dsdetected(&mut wire);
+            Message::Ping(Ping { nonce: 2 })
+                .write(&mut wire, MAGIC)
+                .unwrap();
+        }
+        let n = wire.len();
+        let mut sock = Installments::new(wire, vec![n], usize::MAX);
+        let mut reader = AtomicReader::new(&mut sock);
+        let mut pings = 0;
+        while pings < MAX_BAD_DSDETECTED - 1 {
+            if let Some(m) = read_message(&mut reader, MAGIC).unwrap() {
+                assert!(matches!(m, Message::Ping(p) if p.nonce == 2));
+                pings += 1;
+            }
+        }
+        assert_eq!(reader.bad_dsdetected, MAX_BAD_DSDETECTED - 1);
+        // The tenth, even with good messages between: an error
+        let mut wire = Vec::new();
+        for _ in 0..MAX_BAD_DSDETECTED {
+            bad_dsdetected(&mut wire);
+            Message::Ping(Ping { nonce: 2 })
+                .write(&mut wire, MAGIC)
+                .unwrap();
+        }
+        let n = wire.len();
+        let mut sock = Installments::new(wire, vec![n], usize::MAX);
+        let mut reader = AtomicReader::new(&mut sock);
+        let err = loop {
+            match read_message(&mut reader, MAGIC) {
+                Ok(_) => continue,
+                Err(e) => break e,
+            }
+        };
+        assert!(
+            matches!(&err, ChainGangError::BadData(m) if m.contains("dsdetected")),
+            "{err:?}"
+        );
+        assert_eq!(reader.bad_dsdetected, MAX_BAD_DSDETECTED);
+        // Another command that does not parse is still an error at once
+        let mut wire = Vec::new();
+        let payload = [1u8];
+        let h = crate::util::sha256d(&payload);
+        MessageHeader {
+            magic: MAGIC,
+            command: crate::messages::commands::PING,
+            payload_size: 1,
+            checksum: h.0[..4].try_into().unwrap(),
+            extended: None,
+        }
+        .write(&mut wire)
+        .unwrap();
+        wire.extend(payload);
+        // Followed by a good one, which must not be reached
+        Message::Ping(Ping { nonce: 2 })
+            .write(&mut wire, MAGIC)
+            .unwrap();
+        let r = first_result(wire);
+        assert!(r.is_err(), "{r:?}");
     }
 
     /// Only a connection's first bad checksum is logged at warn, even when

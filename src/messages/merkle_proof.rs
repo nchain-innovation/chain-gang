@@ -56,17 +56,13 @@ pub(crate) fn read(reader: &mut dyn Read) -> Result<TscProof, ChainGangError> {
     let index = read_size(reader)?;
     let tx_or_id = if flags & FLAG_TX != 0 {
         // The node reads the length, then the transaction, without
-        // comparing them; a length that is wrong would be written back
-        // differently, so it is refused
-        let len = read_size(reader)?;
-        let tx = Tx::read(reader)?;
-        if tx.size() as u64 != len {
-            return Err(bad(format!(
-                "Merkle proof transaction length {len}, but the transaction is {} bytes",
-                tx.size()
-            )));
-        }
-        TxOrId::Tx(tx)
+        // comparing them, and relays a proof whose length is wrong. So a
+        // wrong length is accepted here too, as refusing it would let anyone
+        // make chain-gang drop the nodes that relay such a message. The
+        // length is not kept: a proof is written with its transaction's true
+        // length.
+        let _len = read_size(reader)?;
+        TxOrId::Tx(Tx::read(reader)?)
     } else {
         TxOrId::Id(Hash256::read(reader)?)
     };
@@ -319,10 +315,25 @@ pub(crate) mod tests {
         assert!(read(&mut &v[..]).is_err());
     }
 
+    /// The node reads a wrong transaction length without complaint and
+    /// relays it, so it is read here too, and written back correct (#339
+    /// review)
     #[test]
-    fn a_wrong_transaction_length_is_refused() {
-        let mut v = bytes(&tx_proof(1, 3));
-        v[2] += 1;
+    fn a_wrong_transaction_length_is_read_as_the_node_reads_it() {
+        let proof = tx_proof(1, 3);
+        let good = bytes(&proof);
+        for wrong in [0u8, good[2] - 1, good[2] + 1, 0xfc] {
+            let mut v = good.clone();
+            v[2] = wrong;
+            let mut r = &v[..];
+            assert_eq!(read(&mut r).unwrap(), proof, "length {wrong}");
+            assert!(r.is_empty(), "length {wrong}");
+        }
+        // Over u32::MAX is still refused, as the node's ReadCompactSize
+        let mut v = good[..2].to_vec();
+        v.push(0xff);
+        v.extend((1u64 << 32).to_le_bytes());
+        v.extend(&good[3..]);
         assert!(read(&mut &v[..]).is_err());
     }
 

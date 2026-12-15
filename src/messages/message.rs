@@ -593,19 +593,16 @@ impl Message {
         }
 
         if command == commands::HDRSEN {
-            header.verify_checksum(&payload)?;
             let hdrsen = HdrsEn::read(&mut Cursor::new(payload))?;
             return Ok(Message::HdrsEn(hdrsen));
         }
 
         if command == commands::DSDETECTED {
-            header.verify_checksum(&payload)?;
             let dsdetected = Dsdetected::read(&mut Cursor::new(payload))?;
             return Ok(Message::Dsdetected(dsdetected));
         }
 
         if command == commands::DATAREFTX {
-            header.verify_checksum(&payload)?;
             let datareftx = Datareftx::read(&mut Cursor::new(payload))?;
             return Ok(Message::Datareftx(datareftx));
         }
