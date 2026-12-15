@@ -198,7 +198,10 @@ fn parse_script_string(in_string: &str) -> Result<Vec<u8>, ChainGangError> {
                 op @ (op_codes::OP_PUSHDATA1 | op_codes::OP_PUSHDATA2 | op_codes::OP_PUSHDATA4),
             ) => script.extend(explicit_push_bytes(op, tokens.next(), tokens.next())?),
             Some(op) => script.push(op),
-            None => script.extend(decode_token(token)?),
+            None => match op_codes::unknown_opcode_byte(token) {
+                Some(op) => script.push(op),
+                None => script.extend(decode_token(token)?),
+            },
         }
     }
     Ok(script)
@@ -446,6 +449,70 @@ mod tests {
         match parse_script_string(script) {
             Ok(bytes) => panic!("{script:?} should fail, got {}", hex::encode(bytes)),
             Err(e) => e.to_string(),
+        }
+    }
+
+    /// Every one-byte script except a bare push opcode prints as text that
+    /// parses back to the same byte. Unnamed opcodes used to print as decimal
+    /// numbers, which parse back as number pushes.
+    #[test]
+    fn every_opcode_byte_round_trips_through_text() {
+        for byte in (0..=u8::MAX).filter(|b| !(1..=op_codes::OP_PUSHDATA4).contains(b)) {
+            let text = Script(vec![byte]).string_representation(false);
+            assert_eq!(parse(&text), vec![byte], "{byte:#04x} printed as {text}");
+        }
+        let script = vec![0x51, 0xb0, 0x02, 0xb8, 0xb9, 0xb8, 0xc8, 0xff, 0x50];
+        let text = Script(script.clone()).string_representation(false);
+        assert_eq!(parse(&text), script, "{text}");
+    }
+
+    /// The node's names (`GetOpName`, bitcoin-sv v1.2.3), and `OP_UNKNOWN`
+    /// with the byte's value for a byte the node doesn't name
+    #[test]
+    fn opcodes_print_and_parse_as_the_node_names_them() {
+        for (byte, name) in [
+            (0x50, "OP_RESERVED"),
+            (0x83, "OP_INVERT"),
+            (0x89, "OP_RESERVED1"),
+            (0x8a, "OP_RESERVED2"),
+            (0xb0, "OP_NOP1"),
+            (0xb8, "OP_NOP9"),
+            (0xb9, "OP_NOP10"),
+            (0xff, "OP_INVALIDOPCODE"),
+            (0xba, "OP_UNKNOWN186"),
+            (0xfa, "OP_UNKNOWN250"),
+            (0xfd, "OP_UNKNOWN253"),
+            (0xfe, "OP_UNKNOWN254"),
+        ] {
+            assert_eq!(Script(vec![byte]).string_representation(false), name);
+            assert_eq!(format!("{:?}", Script(vec![byte])), format!("[{name}]"));
+            assert_eq!(parse(name), vec![byte], "{name}");
+        }
+    }
+
+    /// One spelling per byte: OP_UNKNOWN only for bytes without a name,
+    /// written as the printer writes them
+    #[test]
+    fn unknown_opcode_names_are_strict() {
+        for bad in [
+            "OP_UNKNOWN",
+            "OP_UNKNOWN81",
+            "OP_UNKNOWN0",
+            // Push opcodes have no name, but are not OP_UNKNOWN either
+            "OP_UNKNOWN1",
+            "OP_UNKNOWN5",
+            "OP_UNKNOWN76",
+            "OP_UNKNOWN78",
+            "OP_UNKNOWN185",
+            "OP_UNKNOWN255",
+            "OP_UNKNOWN256",
+            "OP_UNKNOWN+186",
+            "OP_UNKNOWN0186",
+            "OP_UNKNOWN-1",
+            "OP_UNKNOWNba",
+            "OP_UNKNOWN0xba",
+        ] {
+            parse_err(bad);
         }
     }
 

@@ -53,7 +53,8 @@ Tokens are separated by whitespace or commas. Each token is one of:
 
 | Token | Meaning | Example | Bytes |
 |---|---|---|---|
-| An opcode name | The opcode | `OP_ADD` | `93` |
+| An opcode name, as the node names it, including `OP_RESERVED`, `OP_NOP1`, `OP_NOP9`, `OP_NOP10` and `OP_INVALIDOPCODE` | The opcode | `OP_ADD` | `93` |
+| `OP_UNKNOWN` and a decimal byte value, for a byte with no name (0xba to 0xfe) | That byte | `OP_UNKNOWN186` | `ba` |
 | A decimal number | Pushed as a script number: `-1` and `0` to `16` as their opcodes, anything else as minimally encoded data | `17` | `01 11` |
 | `0x` and hex digits | The bytes, pushed | `0x010203` | `03 010203` |
 | `'text'` or `b'text'` | The text, one byte per character (U+0000 to U+00FF), pushed. It cannot contain spaces or commas | `'abc'` | `03 616263` |
@@ -72,7 +73,7 @@ The length is a decimal number, written in the opcode's 1, 2 or 4 bytes little-e
 
 Unlike bitcoin-sv's own script test format, where `0x...` is inserted into the script as it stands, here hex is always pushed data. To insert raw script bytes, build the script from them, `Script([bytes.fromhex("4c03010203")])`, or use `append_byte`.
 
-`Script.to_string()` writes scripts in this form, so its output parses back to the same bytes.
+`Script.to_string()` writes scripts in this form, so its output parses back to the same bytes. The one exception is a script that ends part-way through a push: the bytes left over are written as decimal numbers. Opcode bytes without a name used to be written that way too, so `OP_NOP1` came out as `176`, which parses as a push of the number 176. bitcoin-sv prints those bytes as `OP_UNKNOWN`, with no value, and its parser refuses that.
 
 ## Stack
 

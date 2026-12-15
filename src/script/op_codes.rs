@@ -299,6 +299,30 @@ pub(crate) const OP_INVALID_ABOVE: u8 = 186;
 // Name <-> byte lookup tables
 // --------------------------------------------------------------------------------------------
 
+/// What a script's text form calls an opcode byte the node gives no name:
+/// 0xba to 0xfe, which includes the node's template-matching pseudo-opcodes.
+/// The node prints them all as `OP_UNKNOWN`; chain-gang adds the byte's
+/// decimal value, so the text parses back to the same byte.
+const UNKNOWN_OPCODE: &str = "OP_UNKNOWN";
+
+/// The text for a non-push opcode byte: its name, or `OP_UNKNOWN` and the
+/// byte's decimal value if it has none (`OP_UNKNOWN186`).
+pub(crate) fn opcode_text(byte: u8) -> std::borrow::Cow<'static, str> {
+    match opcode_name(byte) {
+        Some(name) => name.into(),
+        None => format!("{UNKNOWN_OPCODE}{byte}").into(),
+    }
+}
+
+/// The byte for an `OP_UNKNOWN<n>` token, written as [`opcode_text`] writes
+/// it, for a byte with no name. Any other spelling is `None`.
+pub(crate) fn unknown_opcode_byte(token: &str) -> Option<u8> {
+    let byte: u8 = token.strip_prefix(UNKNOWN_OPCODE)?.parse().ok()?;
+    // A named byte's text is its name, never OP_UNKNOWN<n>; the push
+    // opcodes have no name but are not OP_UNKNOWN either.
+    (byte >= OP_INVALID_ABOVE && opcode_text(byte) == token).then_some(byte)
+}
+
 /// Generates opcode name/byte lookup tables from lists of opcode identifiers.
 ///
 /// Names are produced from the identifiers via `stringify!` and byte values come from the
@@ -354,9 +378,11 @@ opcode_lookup_tables! {
         OP_MIN, OP_MAX, OP_WITHIN, OP_NUM2BIN, OP_BIN2NUM, OP_RIPEMD160,
         OP_SHA1, OP_SHA256, OP_HASH160, OP_HASH256, OP_CODESEPARATOR, OP_CHECKSIG,
         OP_CHECKSIGVERIFY, OP_CHECKMULTISIG, OP_CHECKMULTISIGVERIFY, OP_CHECKLOCKTIMEVERIFY, OP_CHECKSEQUENCEVERIFY,
+        OP_RESERVED, OP_RESERVED1, OP_RESERVED2, OP_NOP1, OP_NOP9, OP_NOP10,
+        OP_INVERT, OP_INVALIDOPCODE,
     ],
     name_only: [
-        OP_FALSE, OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4, OP_TRUE, OP_INVERT,
+        OP_FALSE, OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4, OP_TRUE,
     ],
 }
 
@@ -511,23 +537,10 @@ mod tests {
                 None => unparsed.push(name),
             }
         }
-        // The node's names the script-string parser does not accept: the
-        // three reserved opcodes, OP_NOP1, OP_NOP9, OP_NOP10, the two
-        // pseudo-opcodes and OP_INVALIDOPCODE
-        assert_eq!(
-            unparsed,
-            [
-                "OP_RESERVED",
-                "OP_RESERVED1",
-                "OP_RESERVED2",
-                "OP_NOP1",
-                "OP_NOP9",
-                "OP_NOP10",
-                "OP_PUBKEYHASH",
-                "OP_PUBKEY",
-                "OP_INVALIDOPCODE",
-            ]
-        );
+        // The node's names the script-string parser does not accept: the two
+        // pseudo-opcodes, which the node's GetOpName doesn't name either
+        // (they are OP_UNKNOWN253 and OP_UNKNOWN254)
+        assert_eq!(unparsed, ["OP_PUBKEYHASH", "OP_PUBKEY"]);
         // Every name the parser accepts, and every name it prints, is the
         // node's, for the node's value
         for &(name, byte) in OPCODE_NAME_TO_BYTE {

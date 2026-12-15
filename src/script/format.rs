@@ -132,11 +132,7 @@ fn append_script_op(out: &mut String, script: &[u8], i: usize, style: ScriptForm
         OP_PUSHDATA2 => append_pushdata2(out, script, i, style),
         OP_PUSHDATA4 => append_pushdata4(out, script, i, style),
         byte => {
-            if let Some(name) = opcode_name(byte) {
-                out.push_str(name);
-            } else {
-                out.push_str(&byte.to_string());
-            }
+            out.push_str(&opcode_text(byte));
             true
         }
     }
