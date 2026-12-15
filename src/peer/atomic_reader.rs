@@ -3,7 +3,7 @@ use std::io::Read;
 
 use crate::messages::{is_extmsg, Message, MessageHeader, MAX_PAYLOAD_SIZE};
 use crate::util::{ChainGangError, Serializable};
-use log::warn;
+use log::{debug, warn};
 
 /// Most bytes asked of the socket in one read.
 const SCRATCH_LEN: usize = 64 * 1024;
@@ -26,6 +26,8 @@ pub struct AtomicReader<'a> {
     /// appended to `buf`.
     scratch: Box<[u8]>,
     reader: &'a mut dyn Read,
+    /// Messages dropped in a row for a bad checksum
+    bad_checksums: u32,
 }
 
 impl<'a> AtomicReader<'a> {
@@ -35,6 +37,7 @@ impl<'a> AtomicReader<'a> {
             buf: Vec::new(),
             scratch: vec![0; SCRATCH_LEN].into_boxed_slice(),
             reader,
+            bad_checksums: 0,
         }
     }
 
@@ -111,8 +114,9 @@ fn timeout_or_error<T>(e: io::Error) -> Result<Option<T>, ChainGangError> {
 ///
 /// A message whose checksum is wrong is dropped and the connection kept, as
 /// the node does (`net_processing.cpp`, `ProcessMessages`): its bytes have
-/// all been read, so the stream is still in step. Any other error, such as a
-/// payload that does not parse, is returned.
+/// all been read, so the stream is still in step. After
+/// [`MAX_BAD_CHECKSUMS`] such messages in a row, an error is returned. Any
+/// other error, such as a payload that does not parse, is returned.
 pub fn read_message(
     reader: &mut AtomicReader,
     magic: [u8; 4],
@@ -121,23 +125,54 @@ pub fn read_message(
         Some((header, payload)) => {
             // read_frame has checked the payload's length
             if let Err(e) = header.verify_checksum(&payload) {
-                warn!("Dropped a {} message: {e:?}", command_name(&header));
+                reader.bad_checksums += 1;
+                drop_bad_checksum(&header, &e, reader.bad_checksums)?;
                 return Ok(None);
             }
+            reader.bad_checksums = 0;
             Message::parse_payload(&header, payload).map(Some)
         }
         None => Ok(None),
     }
 }
 
-/// A header's command, for a log line
-fn command_name(header: &MessageHeader) -> String {
+/// Most messages dropped in a row for a bad checksum before the peer is
+/// treated as broken. The node scores a peer as misbehaving once more than
+/// 100 bad checksums arrive less than 500 ms apart (`GetInvalidChecksumFreq`);
+/// chain-gang keeps no ban score, so it ends the read instead.
+pub(crate) const MAX_BAD_CHECKSUMS: u32 = 100;
+
+/// Logs a message dropped for a bad checksum, the `count`th in a row: the
+/// first at warn and the rest at debug, so a peer cannot flood the log.
+/// Errors once `count` is past [`MAX_BAD_CHECKSUMS`].
+pub(crate) fn drop_bad_checksum(
+    header: &MessageHeader,
+    e: &ChainGangError,
+    count: u32,
+) -> Result<(), ChainGangError> {
+    if count > MAX_BAD_CHECKSUMS {
+        return Err(ChainGangError::BadData(format!(
+            "{count} messages in a row with a bad checksum"
+        )));
+    }
+    let command = command_name(header);
+    if count == 1 {
+        warn!("Dropped a {command} message: {e:?}");
+    } else {
+        debug!("Dropped a {command} message, {count} in a row: {e:?}");
+    }
+    Ok(())
+}
+
+/// A header's command, for a log line. It comes from the peer, so anything
+/// but printable ASCII is escaped.
+pub(crate) fn command_name(header: &MessageHeader) -> String {
     let command = header.message_command();
     let end = command
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(command.len());
-    String::from_utf8_lossy(&command[..end]).into_owned()
+    command[..end].escape_ascii().to_string()
 }
 
 #[cfg(test)]
@@ -486,6 +521,70 @@ mod test {
             Ok(Some(Message::Ping(p))) => assert_eq!(p.nonce, 2),
             other => panic!("expected the second ping, got {other:?}"),
         }
+    }
+
+    /// A bad checksum's run ends the read past MAX_BAD_CHECKSUMS in a row,
+    /// and a good message in between starts the count again.
+    #[test]
+    fn too_many_bad_checksums_in_a_row_end_the_read() {
+        fn bad_ping(wire: &mut Vec<u8>) {
+            let start = wire.len();
+            Message::Ping(Ping { nonce: 1 }).write(wire, MAGIC).unwrap();
+            wire[start + MessageHeader::SIZE - 1] ^= 1;
+        }
+        fn good_ping(wire: &mut Vec<u8>) {
+            Message::Ping(Ping { nonce: 2 }).write(wire, MAGIC).unwrap();
+        }
+        // Up to the limit, then a good message: read
+        let mut wire = Vec::new();
+        for _ in 0..MAX_BAD_CHECKSUMS {
+            bad_ping(&mut wire);
+        }
+        good_ping(&mut wire);
+        assert!(matches!(first_result(wire), Ok(Some(Message::Ping(p))) if p.nonce == 2));
+        // One past the limit: an error
+        let mut wire = Vec::new();
+        for _ in 0..=MAX_BAD_CHECKSUMS {
+            bad_ping(&mut wire);
+        }
+        good_ping(&mut wire);
+        match first_result(wire) {
+            Err(ChainGangError::BadData(m)) => assert!(m.contains("in a row"), "{m}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+        // A good message in between resets the count
+        let mut wire = Vec::new();
+        for _ in 0..MAX_BAD_CHECKSUMS {
+            bad_ping(&mut wire);
+        }
+        good_ping(&mut wire);
+        for _ in 0..MAX_BAD_CHECKSUMS {
+            bad_ping(&mut wire);
+        }
+        good_ping(&mut wire);
+        let n = wire.len();
+        let mut sock = Installments::new(wire, vec![n], usize::MAX);
+        let mut reader = AtomicReader::new(&mut sock);
+        let mut pings = 0;
+        while pings < 2 {
+            if let Some(m) = read_message(&mut reader, MAGIC).unwrap() {
+                assert!(matches!(m, Message::Ping(p) if p.nonce == 2));
+                pings += 1;
+            }
+        }
+    }
+
+    /// A peer's command is escaped before it is logged
+    #[test]
+    fn a_logged_command_is_escaped() {
+        let header = MessageHeader {
+            magic: MAGIC,
+            command: *b"a\nb\x1b[0m\0\0\0\0\0",
+            payload_size: 0,
+            checksum: [0; 4],
+            extended: None,
+        };
+        assert_eq!(command_name(&header), "a\\nb\\x1b[0m");
     }
 
     /// A payload that does not parse still ends the read with an error

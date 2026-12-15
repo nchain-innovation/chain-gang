@@ -4,9 +4,9 @@ use crate::messages::{
     NODE_NETWORK,
 };
 use crate::network::Network;
-use crate::peer::atomic_reader::{read_message, AtomicReader};
+use crate::peer::atomic_reader::{command_name, drop_bad_checksum, read_message, AtomicReader};
 use crate::util::rx::{Observable, Observer, Single, Subject};
-use crate::util::{secs_since, ChainGangError, Serializable};
+use crate::util::{read_exact_vec, secs_since, ChainGangError, Serializable};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -397,7 +397,8 @@ impl Peer {
                 }
 
                 match message {
-                    // Timed out part-way through; try again later.
+                    // Timed out part-way through, or a message was dropped
+                    // for a bad checksum; read on.
                     Ok(None) => continue,
                     Ok(Some(message)) => {
                         debug!("{tpeer:?} Read {message:#?}");
@@ -600,26 +601,40 @@ fn our_protoconf() -> Protoconf {
 /// handshake used to report as "Unexpected command"; this reports it as the
 /// timeout it is, whether it comes in the header or the payload. Another
 /// command is rejected by name, before its payload is read.
+///
+/// A message with a bad checksum is dropped and the next one read, as after
+/// the handshake (see [`read_message`]).
 fn read_handshake_message(
     reader: &mut dyn Read,
     magic: [u8; 4],
     expected: [u8; 12],
     what: &str,
 ) -> Result<Message, ChainGangError> {
-    let header = name_timeout(MessageHeader::read(reader), || {
-        format!("Timed out waiting for the peer's {what} message")
-    })?;
-    header.validate(magic, MAX_PAYLOAD_SIZE)?;
-    if header.command != expected {
-        let got = String::from_utf8_lossy(&header.command);
-        return Err(ChainGangError::BadData(format!(
-            "Expected {what} during the handshake, got {:?}",
-            got.trim_end_matches('\0')
-        )));
+    let mut bad_checksums = 0;
+    loop {
+        let header = name_timeout(MessageHeader::read(reader), || {
+            format!("Timed out waiting for the peer's {what} message")
+        })?;
+        header.validate(magic, MAX_PAYLOAD_SIZE)?;
+        if header.command != expected {
+            return Err(ChainGangError::BadData(format!(
+                "Expected {what} during the handshake, got {:?}",
+                command_name(&header)
+            )));
+        }
+        Message::check_payload_size(&header)?;
+        let payload = name_timeout(
+            read_exact_vec(reader, header.payload_len(), "message payload"),
+            || format!("Timed out part-way through the peer's {what} message"),
+        )?;
+        match header.verify_checksum(&payload) {
+            Ok(()) => return Message::parse_payload(&header, payload),
+            Err(e) => {
+                bad_checksums += 1;
+                drop_bad_checksum(&header, &e, bad_checksums)?;
+            }
+        }
     }
-    name_timeout(Message::read_partial(reader, &header), || {
-        format!("Timed out part-way through the peer's {what} message")
-    })
 }
 
 /// Replaces a socket timeout (TimedOut or WouldBlock, depending on the
@@ -727,6 +742,34 @@ mod tests {
                 assert!(e.to_string().contains("version"), "{e}");
             }
             other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    /// A handshake message with a bad checksum is dropped and the next one
+    /// read, as the node does, up to MAX_BAD_CHECKSUMS in a row (#316)
+    #[test]
+    fn handshake_drops_a_bad_checksum() {
+        use crate::peer::atomic_reader::MAX_BAD_CHECKSUMS;
+        let bad_verack = || {
+            let mut v = wire(Message::Verack);
+            v[MessageHeader::SIZE - 1] ^= 1;
+            v
+        };
+        for bad in [1, MAX_BAD_CHECKSUMS, MAX_BAD_CHECKSUMS + 1] {
+            let mut v = Vec::new();
+            for _ in 0..bad {
+                v.extend(bad_verack());
+            }
+            v.extend(wire(Message::Verack));
+            let n = v.len();
+            match read(v, n, commands::VERACK, "verack") {
+                Ok(Message::Verack) => assert!(bad <= MAX_BAD_CHECKSUMS),
+                Err(ChainGangError::BadData(m)) => {
+                    assert!(bad > MAX_BAD_CHECKSUMS, "{m}");
+                    assert!(m.contains("in a row"), "{m}");
+                }
+                other => panic!("{bad} bad: got {other:?}"),
+            }
         }
     }
 
