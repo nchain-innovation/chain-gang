@@ -20,6 +20,8 @@ mod serdes;
 pub mod sha1;
 /// SHA-256 hashing helper
 pub mod sha256;
+/// SipHash-2-4, for BIP152 short transaction IDs
+pub mod siphash;
 pub(crate) mod var_int;
 
 /// Error types used throughout the crate
@@ -37,6 +39,7 @@ pub use self::hash256::{sha256d, Hash256};
 pub use self::serdes::serde_bytes;
 #[allow(unused_imports)]
 pub use self::serdes::Serializable;
+pub use self::siphash::{siphash24, siphash_hash256};
 
 /// Gets the time in seconds since a time in the past
 pub fn secs_since(time: SystemTime) -> u32 {
