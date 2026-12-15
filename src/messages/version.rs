@@ -17,6 +17,10 @@ pub const PROTOCOL_VERSION: u32 = 70016;
 /// The first protocol version that reads `extmsg`, the extended message
 /// header for payloads over `u32::MAX` bytes (the node's
 /// `EXTENDED_PAYLOAD_VERSION`)
+///
+/// chain-gang reads an `extmsg`, but refuses a block-like one over
+/// [`MAX_BLOCK_PAYLOAD_SIZE`](crate::messages::MAX_BLOCK_PAYLOAD_SIZE),
+/// which every block-like `extmsg` from a node is.
 pub const EXTENDED_PAYLOAD_VERSION: u32 = 70016;
 
 /// Minimum protocol version supported by this library

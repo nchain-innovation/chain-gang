@@ -42,10 +42,17 @@ pub const NO_CHECKSUM: [u8; 4] = [0x5d, 0xf6, 0xe0, 0xe2];
 pub const MAX_PAYLOAD_SIZE: u32 = 0x02000000;
 
 /// The largest block-like payload (`block`, `cmpctblock`, `blocktxn`)
-/// accepted or sent: 4 GiB, as before extmsg support. The node's maximum
-/// block size is unlimited by default, but chain-gang holds a payload in
-/// memory, so a peer must not be able to make it buffer without limit. An
-/// extmsg carrying a larger block is refused.
+/// accepted: 4 GiB, as before extmsg support. The node's maximum block size
+/// is unlimited by default, but chain-gang holds a payload in memory, so a
+/// peer must not be able to make it buffer without limit. Sending is not
+/// limited by this.
+///
+/// The node sends a message as an extmsg only when its payload is over
+/// `u32::MAX` bytes, so every block-like extmsg a node sends is over this
+/// limit. Reading one is an error, and [`Peer`](crate::peer::Peer) then
+/// disconnects; requesting the block again does the same. A peer below
+/// protocol 70016 is never sent such a block, so it stays connected but
+/// never gets the block either.
 pub const MAX_BLOCK_PAYLOAD_SIZE: u64 = u32::MAX as u64;
 
 /// Max payload size of a `tx` message: the consensus maximum transaction size
@@ -1442,6 +1449,26 @@ mod tests_314 {
     fn checksum(payload: &[u8]) -> [u8; 4] {
         let h = Sha256::digest(Sha256::digest(payload));
         [h[0], h[1], h[2], h[3]]
+    }
+
+    /// The BSV-only names in the node's `NetMsgType` (`src/protocol.cpp`,
+    /// bitcoin-sv v1.2.3), NUL-padded to 12 bytes as on the wire
+    #[test]
+    fn bsv_commands_are_the_nodes() {
+        for (command, node) in [
+            (commands::GETHDRSEN, "gethdrsen"),
+            (commands::HDRSEN, "hdrsen"),
+            (commands::SENDHDRSEN, "sendhdrsen"),
+            (commands::DSDETECTED, "dsdetected"),
+            (commands::EXTMSG, "extmsg"),
+            (commands::REVOKEMID, "revokemid"),
+            (commands::AUTHRESP, "authresp"),
+            (commands::DATAREFTX, "datareftx"),
+        ] {
+            let mut wire = [0u8; 12];
+            wire[..node.len()].copy_from_slice(node.as_bytes());
+            assert_eq!(command, wire, "{node}");
+        }
     }
 
     /// A message as an extmsg carries it: the real command and size in the
