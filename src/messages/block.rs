@@ -715,7 +715,6 @@ fn is_final(tx: &Tx, height: i32, cutoff: u32) -> bool {
         .all(|input| input.sequence == SEQUENCE_FINAL)
 }
 
-/// The Chronicle context must be for the block's own height
 /// The coin `prev` spends: from `coins`, or for an output created earlier in
 /// the block (in `position`), a non-coinbase coin at the block's height
 fn spent_coin(
@@ -736,6 +735,14 @@ fn spent_coin(
     if coin.height > height {
         return Err(bad(format!(
             "A coin for {:?}:{} created at height {}, after the block's height {height}",
+            prev.hash, prev.index, coin.height
+        )));
+    }
+    // No block is below the genesis block, and a negative height would
+    // overflow the depth and median time calculations
+    if coin.height < 0 {
+        return Err(bad(format!(
+            "A coin for {:?}:{} created at negative height {}",
             prev.hash, prev.index, coin.height
         )));
     }
@@ -811,6 +818,7 @@ fn check_sequence_locks(
     Ok(())
 }
 
+/// The Chronicle context must be for the block's own height
 fn check_context_height(
     height: i32,
     context: &crate::chronicle::ChronicleValidationContext<'_>,

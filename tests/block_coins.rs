@@ -194,6 +194,23 @@ fn a_coin_cannot_come_from_a_later_block() {
     );
 }
 
+/// A negative height is refused, rather than overflowing the depth and
+/// median time calculations (i32::MIN)
+#[test]
+fn a_coin_cannot_have_a_negative_height() {
+    for height in [-1, i32::MIN] {
+        for coinbase in [false, true] {
+            let mut utxos = Utxos::new();
+            let tx = spend(1, 2, SEQUENCE_FINAL, &mut utxos);
+            let coins = Coins::from([(outpoint(1), Coin::new(height, coinbase))]);
+            assert_err(
+                check(TESTNET, H, vec![tx], &utxos, &coins),
+                "created at negative height",
+            );
+        }
+    }
+}
+
 // --- BIP68 by height (SequenceLocks, bad-txns-nonfinal) ---
 
 #[test]
