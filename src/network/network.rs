@@ -38,6 +38,13 @@ const GENESIS_MERKLE_ROOT: &str =
 
 #[allow(non_camel_case_types)]
 /// Network type
+///
+/// The BTC and BCH networks have their parameters (magic, ports, seeds,
+/// genesis block, proof-of-work limit and the like) for P2P framing and
+/// connections. chain-gang does not read segwit transactions or encode
+/// bech32 or cashaddr addresses, and its transaction, block and address
+/// functions follow BSV's rules: they refuse a BTC or BCH network rather
+/// than give a BSV answer for it (#318).
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 pub enum Network {
     // BSV
@@ -397,6 +404,32 @@ impl Network {
             | Network::BCH_Mainnet
             | Network::BCH_Testnet => None,
         }
+    }
+
+    /// Whether this is a BSV network
+    pub fn is_bsv(&self) -> bool {
+        match self {
+            Network::BSV_Mainnet
+            | Network::BSV_Testnet
+            | Network::BSV_STN
+            | Network::BSV_Regtest => true,
+            Network::BTC_Mainnet
+            | Network::BTC_Testnet
+            | Network::BCH_Mainnet
+            | Network::BCH_Testnet => false,
+        }
+    }
+
+    /// Refuses a network other than BSV's, for validation that follows BSV's
+    /// rules (#318). chain-gang does not read segwit transactions or apply
+    /// BTC's or BCH's own rules, so a BTC or BCH result would be wrong.
+    pub(crate) fn require_bsv_rules(&self, what: &str) -> Result<(), crate::util::ChainGangError> {
+        if self.is_bsv() {
+            return Ok(());
+        }
+        Err(crate::util::ChainGangError::BadArgument(format!(
+            "{what} follows BSV's rules only, and {self} is not a BSV network"
+        )))
     }
 
     /// Blocks between halvings of the block subsidy

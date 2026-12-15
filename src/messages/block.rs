@@ -140,6 +140,9 @@ impl Block {
     /// configuration), coinbase maturity for outputs from earlier blocks,
     /// and BIP68 relative lock times (both need the height each spent output
     /// was created at).
+    ///
+    /// The rules are BSV's, so a BTC or BCH `network` is refused with
+    /// `BadArgument`, here and in the other `validate` functions (#318).
     pub fn validate(
         &self,
         height: i32,
@@ -261,6 +264,7 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
     ) -> Result<(), ChainGangError> {
+        network.require_bsv_rules("Block validation")?;
         // The median time past needs the 11 headers before the block, or all
         // of them nearer the start of the chain.
         let needed = usize::try_from(height).unwrap_or(0).min(11);

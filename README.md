@@ -13,15 +13,17 @@ Full documentation index: [docs/README.md](docs/README.md).
 
 | Name | Code | Networks |
 | --- | --- | --- |
-| Bitcoin SV | `BSV` | BSV_Mainnet, BSV_Testnet, BSV_STN |
-| Bitcoin | `BTC` | BTC_Mainnet, BTC_Testnet |
-| Bitcoin Cash | `BCH` | BCH_Mainnet, BCH_Testnet |
+| Bitcoin SV | `BSV` | BSV_Mainnet, BSV_Testnet, BSV_STN, BSV_Regtest |
+| Bitcoin | `BTC` | BTC_Mainnet, BTC_Testnet (P2P only) |
+| Bitcoin Cash | `BCH` | BCH_Mainnet, BCH_Testnet (P2P only) |
 
 **Python `Context` debugger:** pass optional `tx_version` and `lock_script` for Chronicle two-phase eval, relaxed clean stack, and `OP_VER`. `Context` does not enforce block-height activation; for full transaction checks use `Tx.validate()` (version-only) or `Tx.validate_at_height()` with a BSV network name.
 
-**All chains:** P2P messages, address encoding, node connections, mainnet/testnet.
+**All chains:** network parameters, P2P messages and node connections.
 
-**BSV only:** transaction signing, script evaluation, wallet/key derivation (BIP-32 HD wallets), Genesis upgrade, [Chronicle upgrade](docs/Chronicle.md) (OTDA sighash, opcodes, two-phase eval, `tx.version > 1` rules).
+**BSV only:** addresses and WIFs, transaction signing, script evaluation, transaction and block validation, wallet/key derivation (BIP-32 HD wallets), Genesis upgrade, [Chronicle upgrade](docs/Chronicle.md) (OTDA sighash, opcodes, two-phase eval, `tx.version > 1` rules).
+
+chain-gang does not read segwit transactions, has no bech32 or cashaddr addresses, and does not apply BTC's or BCH's own rules. Validation and address functions refuse a BTC or BCH network rather than give a BSV answer for it.
 
 ## Rust usage
 

@@ -164,6 +164,17 @@ class ChronicleTxValidateTest(unittest.TestCase):
                 "BSV_Mainnet",
             )
 
+    def test_validate_at_height_refuses_btc_and_bch(self):
+        # Validation follows BSV's rules only, so BTC and BCH are refused (#318)
+        fund, spend = self._fund_and_spend(
+            Script.parse_string("OP_5 OP_EQUAL"),
+            Script.parse_string("OP_2 OP_3 OP_ADD"),
+            1,
+        )
+        for network in ["BTC_Mainnet", "BTC_Testnet", "BCH_Mainnet", "BCH_Testnet"]:
+            with self.assertRaisesRegex(ValueError, "not a BSV network"):
+                spend.validate_at_height([fund], CHRONICLE_ACTIVATION_MAINNET, network)
+
     def test_high_s_p2pkh_validates_for_chronicle_tx(self):
         private_key = int.from_bytes(bytes([2] * 32), "big")
         wallet = Wallet.from_int("BSV_Mainnet", private_key)

@@ -1,0 +1,125 @@
+//! The BTC and BCH networks carry their parameters for P2P framing and
+//! connections, but validation follows BSV's rules only (#318). chain-gang
+//! reads no segwit transactions and applies none of BTC's or BCH's own
+//! rules, so validating against a BTC or BCH network is refused rather than
+//! answered by BSV's rules. Before, it was accepted.
+
+use std::collections::{HashMap, HashSet};
+
+use chain_gang::chronicle::ChronicleValidationContext;
+use chain_gang::messages::{OutPoint, Tx, TxIn, TxOut};
+use chain_gang::network::Network;
+use chain_gang::script::Script;
+use chain_gang::util::{ChainGangError, Hash256};
+use linked_hash_map::LinkedHashMap;
+
+const BSV: [Network; 4] = [
+    Network::BSV_Mainnet,
+    Network::BSV_Testnet,
+    Network::BSV_STN,
+    Network::BSV_Regtest,
+];
+
+const OTHERS: [Network; 4] = [
+    Network::BTC_Mainnet,
+    Network::BTC_Testnet,
+    Network::BCH_Mainnet,
+    Network::BCH_Testnet,
+];
+
+fn is_scope_error<T: std::fmt::Debug>(result: &Result<T, ChainGangError>) -> bool {
+    matches!(result, Err(ChainGangError::BadArgument(m)) if m.contains("not a BSV network"))
+}
+
+fn assert_refused<T: std::fmt::Debug>(result: Result<T, ChainGangError>, network: Network) {
+    assert!(
+        is_scope_error(&result),
+        "{network}: expected a BadArgument, got {result:?}"
+    );
+}
+
+#[test]
+fn only_the_bsv_networks_are_bsv() {
+    for network in BSV {
+        assert!(network.is_bsv(), "{network}");
+    }
+    for network in OTHERS {
+        assert!(!network.is_bsv(), "{network}");
+    }
+}
+
+/// Each of the four block validators refuses BTC and BCH, and checks BSV
+#[test]
+fn block_validation_refuses_btc_and_bch() {
+    let utxos = LinkedHashMap::new();
+    let pregenesis = HashSet::new();
+    let heights = HashMap::new();
+    let context = ChronicleValidationContext::new(0, 0, &heights, None);
+    for network in BSV.into_iter().chain(OTHERS) {
+        let block = network.genesis_block();
+        let results = [
+            block.validate(0, network, &[], &utxos, &pregenesis),
+            block.validate_unmined(0, network, &[], &utxos, &pregenesis),
+            block.validate_with_chronicle_context(0, network, &[], &utxos, &pregenesis, &context),
+            block.validate_unmined_with_chronicle_context(
+                0,
+                network,
+                &[],
+                &utxos,
+                &pregenesis,
+                &context,
+            ),
+        ];
+        for result in results {
+            if network.is_bsv() {
+                assert!(!is_scope_error(&result), "{network}: {result:?}");
+            } else {
+                assert_refused(result, network);
+            }
+        }
+    }
+}
+
+/// The transaction validators that take a network refuse BTC and BCH
+#[test]
+fn transaction_validation_at_a_height_refuses_btc_and_bch() {
+    let prev = OutPoint {
+        hash: Hash256([1; 32]),
+        index: 0,
+    };
+    let tx = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: prev.clone(),
+            unlock_script: Script(vec![]),
+            sequence: 0xffff_ffff,
+        }],
+        outputs: vec![TxOut {
+            satoshis: 1,
+            lock_script: Script(vec![0x51]),
+        }],
+        lock_time: 0,
+    };
+    let mut utxos = LinkedHashMap::new();
+    utxos.insert(
+        prev,
+        TxOut {
+            satoshis: 2,
+            lock_script: Script(vec![0x51]),
+        },
+    );
+    let pregenesis = HashSet::new();
+    for network in BSV.into_iter().chain(OTHERS) {
+        let results = [
+            tx.validate_at_height(true, true, &utxos, &pregenesis, 1_000_000, network),
+            tx.validate_at_height_consensus(true, true, &utxos, &pregenesis, 1_000_000, network),
+        ];
+        for result in results {
+            if network.is_bsv() {
+                assert!(result.is_ok(), "{network}: {result:?}");
+            } else {
+                assert_refused(result, network);
+            }
+        }
+    }
+}

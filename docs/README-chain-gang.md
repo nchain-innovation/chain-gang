@@ -6,18 +6,21 @@ This library currently supports the following blockchains:
 
 | Name | Code | Networks |
 | --- | --- | --- |
-| Bitcoin SV | `BSV` | BSV_Mainnet, BSV_Testnet, BSV_STN |
-| Bitcoin  | `BTC` | BTC_Mainnet, BTC_Testnet |
-| Bitcoin Cash | `BCH` | BCH_Mainnet, BCH_Testnet |
+| Bitcoin SV | `BSV` | BSV_Mainnet, BSV_Testnet, BSV_STN, BSV_Regtest |
+| Bitcoin  | `BTC` | BTC_Mainnet, BTC_Testnet (P2P only) |
+| Bitcoin Cash | `BCH` | BCH_Mainnet, BCH_Testnet (P2P only) |
 
 
 Features (all blockchains)
+* Network parameters (magic, ports, seeds, genesis block)
 * P2P protocol messages (construction and serialization)
-* Address encoding and decoding
 * Node connections and basic message handling
-* Mainnet and testnet support
+
+chain-gang does not read segwit transactions, has no bech32 or cashaddr addresses, and does not apply BTC's or BCH's own rules. Validation and address functions refuse a BTC or BCH network rather than give a BSV answer for it.
 
 BSV only Features
+* Address and WIF encoding and decoding
+* Transaction and block validation
 * Transaction signing 
 * Script evaluation 
 * Wallet key derivation, BIP-32 HD wallets (`HdWallet`), and mnemonic parsing

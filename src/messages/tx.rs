@@ -151,6 +151,9 @@ impl Tx {
     ///
     /// Policy rules included, as [`Tx::validate`]; see
     /// [`Tx::validate_at_height_consensus`] for consensus only.
+    ///
+    /// The rules are BSV's, so a BTC or BCH `network` is refused with
+    /// `BadArgument` (#318).
     pub fn validate_at_height(
         &self,
         require_sighash_forkid: bool,
@@ -172,7 +175,8 @@ impl Tx {
     }
 
     /// As [`Tx::validate_at_height`], but consensus rules only. This is what
-    /// [`Block::validate`](crate::messages::Block::validate) uses.
+    /// [`Block::validate`](crate::messages::Block::validate) uses. A BTC or
+    /// BCH `network` is refused.
     pub fn validate_at_height_consensus(
         &self,
         require_sighash_forkid: bool,
@@ -283,6 +287,9 @@ impl Tx {
         // NOP10, CLTV and CSV run as NOPs, and the restored opcodes on a
         // pre-Chronicle output alike; its mandatory (consensus) flags do not.
         let discourage_upgradable_nops = discourage_upgradable_nops.unwrap_or(!consensus_only);
+        if let ValidationEra::AtHeight(_, network) = era {
+            network.require_bsv_rules("Transaction validation")?;
+        }
         // Make sure neither in or out lists are empty
         if self.inputs.is_empty() {
             return Err(ChainGangError::BadData("inputs empty".to_string()));

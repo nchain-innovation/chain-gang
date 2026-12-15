@@ -136,9 +136,21 @@ fn every_genesis_block_is_valid() {
         Network::BCH_Mainnet,
         Network::BCH_Testnet,
     ] {
-        net.genesis_block()
-            .validate(0, net, &[], &none, &HashSet::new())
+        let block = net.genesis_block();
+        assert_eq!(block.header.hash(), net.genesis_hash(), "{net:?}");
+        assert_eq!(block.merkle_root(), block.header.merkle_root, "{net:?}");
+        block
+            .header
+            .validate(net, &[])
             .unwrap_or_else(|e| panic!("{net:?}: {e}"));
+        // Block validation follows BSV's rules only, so it refuses BTC and
+        // BCH (#318)
+        let result = block.validate(0, net, &[], &none, &HashSet::new());
+        if net.is_bsv() {
+            result.unwrap_or_else(|e| panic!("{net:?}: {e}"));
+        } else {
+            assert!(result.is_err(), "{net:?}");
+        }
     }
 }
 
