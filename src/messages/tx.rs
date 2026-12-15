@@ -367,6 +367,16 @@ impl Tx {
             ),
             ValidationEra::Explicit(ctx) => (ctx.block_height >= ctx.activation_height, Some(ctx)),
         };
+        // BIP16, as the node's SCRIPT_VERIFY_P2SH: from the block after the
+        // network's p2sh_height, as the node tests the previous block's height
+        // (#309). Without a height, assume a block after activation.
+        let p2sh_active = match era {
+            ValidationEra::AssumeActive => true,
+            ValidationEra::AtHeight(height, network) => {
+                i64::try_from(height).unwrap_or(i64::MAX) > i64::from(network.p2sh_height())
+            }
+            ValidationEra::Explicit(ctx) => ctx.p2sh_active,
+        };
         let number_policy_limit = explicit_context.and_then(|ctx| ctx.script_num_policy_limit);
         if !consensus_only && number_policy_limit.is_some_and(|limit| limit != 0 && limit < 4) {
             return Err(ChainGangError::BadArgument(
@@ -380,13 +390,10 @@ impl Tx {
             let tx_out = utxos.get(&tx_in.prev_output).unwrap();
             let is_pregenesis_input = pregenesis_outputs.contains(&tx_in.prev_output);
             let pregenesis_utxo = !use_genesis_rules || is_pregenesis_input;
+            let p2sh_spend = p2sh_active && pregenesis_utxo && is_p2sh(&tx_out.lock_script.0);
 
-            if push_only_required(
-                use_genesis_rules,
-                pregenesis_utxo,
-                script_version,
-                &tx_out.lock_script.0,
-            ) && !is_push_only(&tx_in.unlock_script.0)
+            if push_only_required(use_genesis_rules, p2sh_spend, script_version)
+                && !is_push_only(&tx_in.unlock_script.0)
             {
                 return Err(ChainGangError::BadData(
                     "Unlock script must be push-only".to_string(),
@@ -450,9 +457,10 @@ impl Tx {
                 flags |= DISCOURAGE_UPGRADABLE_NOPS;
             }
 
-            if pregenesis_utxo && is_p2sh(&tx_out.lock_script.0) {
-                // BIP-16 gives a pre-Genesis P2SH output its meaning, in any
-                // era: the redeem script it commits to has to run too. The
+            if p2sh_spend {
+                // Once active, BIP-16 gives a pre-Genesis P2SH output its
+                // meaning, in any era: the redeem script it commits to has to
+                // run too. Before it, the output is an ordinary script. The
                 // unlocking script is push-only, so two-phase evaluation has
                 // nothing to add here.
                 eval_p2sh(
@@ -607,20 +615,14 @@ impl fmt::Debug for Tx {
 ///   input when Genesis is active for the block (`InputScriptVerifyFlags`), and
 ///   then requires push-only unless Chronicle is active and the transaction is
 ///   malleable (version > 1). Before Genesis there is no general rule at all.
-/// - The P2SH rule (BIP-16) follows the age of the output: spending a P2SH
-///   output created before Genesis needs a push-only unlocking script, in any
-///   era and whatever the version.
+/// - The P2SH rule (BIP-16) follows the age of the output: once BIP-16 is
+///   active, spending a P2SH output created before Genesis (`p2sh_spend`)
+///   needs a push-only unlocking script, in any era and whatever the version.
 ///
 /// This used to apply the general rule in every era, so it rejected pre-Genesis
 /// spends the node accepts and mines.
-fn push_only_required(
-    genesis_active: bool,
-    pregenesis_utxo: bool,
-    script_version: u32,
-    lock_script: &[u8],
-) -> bool {
-    (genesis_active && !uses_relaxed_malleability(script_version))
-        || (pregenesis_utxo && is_p2sh(lock_script))
+fn push_only_required(genesis_active: bool, p2sh_spend: bool, script_version: u32) -> bool {
+    (genesis_active && !uses_relaxed_malleability(script_version)) || p2sh_spend
 }
 
 /// `OP_HASH160 <20 bytes> OP_EQUAL`, the shape BIP-16 gives P2SH meaning. The
@@ -1023,6 +1025,83 @@ mod tests {
         // The same, plus a non-push opcode that leaves the stack alone.
         unlock.push(op_codes::OP_NOP);
         assert_push_only_rejected(validate_spend(lock, unlock, 1, false, true));
+    }
+
+    /// BIP16 is active from the block after the network's p2sh_height, as the
+    /// node tests the previous block's height (#309). Before it, a P2SH output
+    /// is an ordinary script: its redeem script does not run, and its
+    /// unlocking script need not be push-only.
+    #[test]
+    fn p2sh_is_active_from_the_block_after_the_p2sh_height() {
+        use crate::chronicle::ChronicleValidationContext;
+        use crate::network::Network;
+        // A redeem script that fails when run: OP_0 leaves false.
+        let redeem = vec![op_codes::OP_0];
+        let mut lock = vec![OP_HASH160, 20];
+        lock.extend_from_slice(&crate::util::hash160(&redeem).0);
+        lock.push(OP_EQUAL);
+        let pushed = [vec![redeem.len() as u8], redeem.clone()].concat();
+        let not_push_only = [vec![op_codes::OP_NOP], pushed.clone()].concat();
+        let outpoint = OutPoint {
+            hash: Hash256([7; 32]),
+            index: 0,
+        };
+        let utxos = LinkedHashMap::from_iter([(
+            outpoint.clone(),
+            TxOut {
+                satoshis: 100,
+                lock_script: Script(lock),
+            },
+        )]);
+        let spend = |unlock: &[u8]| Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_output: outpoint.clone(),
+                unlock_script: Script(unlock.to_vec()),
+                sequence: 0xffffffff,
+            }],
+            outputs: vec![TxOut {
+                satoshis: 50,
+                lock_script: Script(vec![op_codes::OP_1]),
+            }],
+            lock_time: 0,
+        };
+        let none = HashSet::new();
+        for network in [
+            Network::BSV_Mainnet,
+            Network::BSV_Testnet,
+            Network::BSV_Regtest,
+        ] {
+            let p2sh_height = network.p2sh_height() as u64;
+            let at = |unlock: &[u8], height: u64| {
+                spend(unlock)
+                    .validate_at_height_consensus(false, false, &utxos, &none, height, network)
+            };
+            for unlock in [&pushed, &not_push_only] {
+                at(unlock, p2sh_height).unwrap();
+            }
+            assert!(
+                at(&pushed, p2sh_height + 1).is_err(),
+                "{network:?}: redeem script runs"
+            );
+            assert_push_only_rejected(at(&not_push_only, p2sh_height + 1));
+        }
+        // Without a height, BIP16 is taken to be active.
+        assert!(spend(&pushed)
+            .validate_consensus(false, false, &utxos, &none)
+            .is_err());
+        // The explicit context says either way, active by default.
+        let heights = std::collections::HashMap::from([(outpoint.clone(), 0)]);
+        let context = ChronicleValidationContext::new(1, 1_000, &heights, None);
+        assert!(context.p2sh_active);
+        let explicit = |context: &ChronicleValidationContext, unlock: &[u8]| {
+            spend(unlock)
+                .validate_with_chronicle_context(false, false, &utxos, &none, context, true)
+        };
+        assert!(explicit(&context, &pushed).is_err());
+        let context = context.with_p2sh_active(false);
+        explicit(&context, &pushed).unwrap();
+        explicit(&context, &not_push_only).unwrap();
     }
 
     /// The general rule follows the era, not the output's age: once Genesis is

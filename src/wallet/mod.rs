@@ -28,6 +28,6 @@ pub use self::mnemonic::{
 };
 
 pub use self::wallet::{
-    create_sighash, create_sighash_checksig_index, public_key_to_address, Wallet, MAIN_PRIVATE_KEY,
-    TEST_PRIVATE_KEY,
+    create_sighash, create_sighash_checksig_index, decode_wif, encode_wif, public_key_to_address,
+    wif_prefix, Wallet, MAIN_PRIVATE_KEY, TEST_PRIVATE_KEY,
 };
