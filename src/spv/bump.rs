@@ -97,24 +97,60 @@ impl MerklePath {
         Ok(())
     }
 
-    /// The node at `offset` of level `height`: stored, or computed from its
-    /// two children, as `@bsv/sdk`'s `findOrComputeLeaf`
-    fn node(&self, height: usize, offset: u64) -> Option<MerklePathLeaf> {
-        if let Some(leaf) = self.path[height].iter().find(|l| l.offset == offset) {
-            return Some(leaf.clone());
+    /// Each level's nodes by offset, so a node is found without a scan
+    fn index(&self) -> Vec<HashMap<u64, &MerklePathLeaf>> {
+        self.path
+            .iter()
+            .map(|level| level.iter().map(|leaf| (leaf.offset, leaf)).collect())
+            .collect()
+    }
+
+    /// The hash at `offset` of level `height`, `Some(None)` for a duplicate:
+    /// stored, or computed from its two children, as `@bsv/sdk`'s
+    /// `findOrComputeLeaf`
+    fn node(
+        index: &[HashMap<u64, &MerklePathLeaf>],
+        height: usize,
+        offset: u64,
+    ) -> Option<Option<Hash256>> {
+        if let Some(leaf) = index[height].get(&offset) {
+            return Some(leaf.hash);
         }
         if height == 0 {
             return None;
         }
-        let left = self.node(height - 1, offset << 1)?;
-        let left_hash = left.hash?;
-        let right = self.node(height - 1, (offset << 1) | 1)?;
-        let right_hash = right.hash.unwrap_or(left_hash);
-        Some(MerklePathLeaf {
-            offset,
-            hash: Some(parent(&left_hash, &right_hash)),
-            txid: false,
-        })
+        let left_hash = Self::node(index, height - 1, offset << 1)??;
+        let right_hash = Self::node(index, height - 1, (offset << 1) | 1)?.unwrap_or(left_hash);
+        Some(Some(parent(&left_hash, &right_hash)))
+    }
+
+    /// The root from the level-0 node at `offset` with hash `hash`
+    fn root_from(
+        &self,
+        index: &[HashMap<u64, &MerklePathLeaf>],
+        offset: u64,
+        hash: Hash256,
+    ) -> Result<Hash256, ChainGangError> {
+        // A block of one transaction, whose root is its txid, as `@bsv/sdk`
+        // encodes it: one level holding just that transaction
+        if self.path.len() == 1 && self.path[0].len() == 1 {
+            return Ok(hash);
+        }
+        let mut working = hash;
+        for height in 0..self.path.len() {
+            let sibling_offset = (offset >> height) ^ 1;
+            let sibling = Self::node(index, height, sibling_offset).ok_or_else(|| {
+                bad(format!(
+                    "BUMP lacks the node at offset {sibling_offset} of level {height}"
+                ))
+            })?;
+            working = match sibling {
+                None => parent(&working, &working),
+                Some(hash) if sibling_offset % 2 == 1 => parent(&working, &hash),
+                Some(hash) => parent(&hash, &working),
+            };
+        }
+        Ok(working)
     }
 
     /// The merkle root this path gives for `txid`, which must be a hash at
@@ -126,27 +162,37 @@ impl MerklePath {
             .iter()
             .find(|l| l.hash.as_ref() == Some(txid))
             .ok_or_else(|| bad(format!("{} is not in the BUMP", txid.encode())))?;
-        // A block of one transaction, whose root is its txid, as `@bsv/sdk`
-        // encodes it: one level holding just that transaction
-        if self.path.len() == 1 && self.path[0].len() == 1 {
-            return Ok(*txid);
+        self.root_from(&self.index(), leaf.offset, *txid)
+    }
+
+    /// The merkle root of the path: the root every hash at level 0 gives. An
+    /// error if they do not all give the same root, as `@bsv/sdk`'s
+    /// `MerklePath` constructor rejects such a path, or a node is missing.
+    /// [`MerklePath::read`] and [`MerklePath::from_json`] check this, so a
+    /// path they return lists in [`MerklePath::txids`] only transactions
+    /// with its root.
+    pub fn root(&self) -> Result<Hash256, ChainGangError> {
+        self.check()?;
+        let index = self.index();
+        let mut root = None;
+        for leaf in self.path[0].iter() {
+            let Some(hash) = leaf.hash else { continue };
+            let this = self.root_from(&index, leaf.offset, hash)?;
+            match root {
+                None => root = Some(this),
+                Some(r) if r != this => {
+                    return Err(bad(format!(
+                        "BUMP gives root {} for {} but {} for others",
+                        this.encode(),
+                        hash.encode(),
+                        r.encode()
+                    )))
+                }
+                Some(_) => {}
+            }
         }
-        let index = leaf.offset;
-        let mut working = *txid;
-        for height in 0..self.path.len() {
-            let sibling_offset = (index >> height) ^ 1;
-            let sibling = self.node(height, sibling_offset).ok_or_else(|| {
-                bad(format!(
-                    "BUMP lacks the node at offset {sibling_offset} of level {height}"
-                ))
-            })?;
-            working = match sibling.hash {
-                None => parent(&working, &working),
-                Some(hash) if sibling_offset % 2 == 1 => parent(&working, &hash),
-                Some(hash) => parent(&hash, &working),
-            };
-        }
-        Ok(working)
+        // check() requires a hash at level 0
+        root.ok_or_else(|| bad("BUMP has no hash at level 0"))
     }
 
     /// Whether `txid` is in this path with `merkle_root` as its root
@@ -249,7 +295,7 @@ impl MerklePath {
             block_height: json.block_height,
             path,
         };
-        path.check()?;
+        path.root()?;
         Ok(path)
     }
 
@@ -326,7 +372,7 @@ impl Serializable<MerklePath> for MerklePath {
             path.push(level);
         }
         let path = MerklePath { block_height, path };
-        path.check()?;
+        path.root()?;
         Ok(path)
     }
 
@@ -405,6 +451,40 @@ mod tests {
         let mut bump = MerklePath::from_hex(BUMP_HEX).unwrap();
         bump.path[3][0].hash = Some(Hash256([9; 32]));
         assert_ne!(bump.compute_root(&h(TXIDS[0])).unwrap(), h(ROOT));
+    }
+
+    #[test]
+    fn a_bump_whose_leaves_give_different_roots_is_rejected() {
+        assert_eq!(
+            MerklePath::from_hex(BUMP_HEX).unwrap().root().unwrap(),
+            h(ROOT)
+        );
+        // Four transactions, with a stored level-1 node that is not the
+        // parent of the last two: the first two give a root from it, the
+        // last two from their own parent
+        let hashes = [1u8, 2, 3, 4].map(|b| Hash256([b; 32]));
+        let leaf = |offset, hash| MerklePathLeaf {
+            offset,
+            hash: Some(hash),
+            txid: true,
+        };
+        let mut bump = MerklePath {
+            block_height: 1,
+            path: vec![
+                (0..4).map(|i| leaf(i, hashes[i as usize])).collect(),
+                vec![MerklePathLeaf {
+                    offset: 1,
+                    hash: Some(parent(&hashes[2], &hashes[3])),
+                    txid: false,
+                }],
+            ],
+        };
+        bump.root().unwrap();
+        bump.path[1][0].hash = Some(Hash256([9; 32]));
+        let err = bump.root().unwrap_err();
+        assert!(err.to_string().contains("for others"), "{err}");
+        assert!(MerklePath::from_hex(&bump.to_hex()).is_err());
+        assert!(MerklePath::from_json(&bump.to_json()).is_err());
     }
 
     #[test]

@@ -3,9 +3,12 @@
 //! examples.
 
 use chain_gang::messages::{Block, BlockHeader, OutPoint, Tx, TxIn, TxOut};
+use chain_gang::network::Network;
+use chain_gang::script::op_codes::{OP_0, OP_EQUAL, OP_HASH160};
 use chain_gang::script::Script;
 use chain_gang::spv::{
-    Beef, BeefTx, MerklePath, MerklePathLeaf, TscNode, TscProof, TscTarget, TxOrId, BEEF_V2,
+    Beef, BeefTx, MerklePath, MerklePathLeaf, TscNode, TscProof, TscTarget, TxOrId, VerifyOptions,
+    BEEF_V2,
 };
 use chain_gang::util::{sha256d, Hash256};
 
@@ -382,9 +385,36 @@ fn beef_v2_carries_txid_only_entries() {
     v2.bumps.clear();
     let parsed = Beef::from_hex(&v2.to_hex()).unwrap();
     assert_eq!(parsed, v2);
-    parsed.verify(&any, false).unwrap();
-    let err = parsed.verify(&any, true).unwrap_err().to_string();
+    // Nothing in it is proven, so it is rejected unless txid-only entries
+    // are allowed, as in `@bsv/sdk`
+    let err = parsed.verify(&any, false).unwrap_err().to_string();
+    assert!(err.contains("is txid-only"), "{err}");
+    let allow = |verify_scripts| VerifyOptions {
+        verify_scripts,
+        allow_txid_only: true,
+        ..VerifyOptions::default()
+    };
+    parsed.verify_with(&any, &allow(false)).unwrap();
+    let err = parsed
+        .verify_with(&any, &allow(true))
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("spends a txid-only transaction"), "{err}");
+    // An Atomic BEEF whose subject is txid-only never asks the chain
+    let asked = std::cell::Cell::new(false);
+    let watching = |_: &Hash256, _: u64| {
+        asked.set(true);
+        true
+    };
+    let subject = Beef {
+        version: BEEF_V2,
+        bumps: vec![],
+        txs: vec![BeefTx::TxidOnly(Hash256([5; 32]))],
+        atomic_txid: Some(Hash256([5; 32])),
+    };
+    assert!(subject.verify(&watching, false).is_err());
+    subject.verify_with(&watching, &allow(false)).unwrap();
+    assert!(!asked.get());
     // Version 1 has no txid-only entries
     let mut v1 = v2;
     v1.version = chain_gang::spv::BEEF_V1;
@@ -419,7 +449,132 @@ fn a_bump_must_give_one_root_for_all_its_transactions() {
     let right = bump.path[1].iter_mut().find(|l| l.offset == 1).unwrap();
     right.hash = Some(Hash256([9; 32]));
     let err = entries(&bump).verify(&any, false).unwrap_err().to_string();
-    assert!(err.contains("different roots"), "{err}");
+    assert!(err.contains("for others"), "{err}");
+}
+
+/// An unmined transaction with no inputs rests on nothing, so it cannot be
+/// the root of a chain of unmined transactions
+#[test]
+fn an_unmined_transaction_needs_inputs() {
+    let root = Tx {
+        version: 1,
+        inputs: vec![],
+        outputs: vec![TxOut {
+            satoshis: 100,
+            lock_script: Script(vec![]),
+        }],
+        lock_time: 0,
+    };
+    let child = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: OutPoint {
+                hash: root.hash(),
+                index: 0,
+            },
+            unlock_script: Script(vec![]),
+            sequence: 0xffff_ffff,
+        }],
+        outputs: vec![],
+        lock_time: 0,
+    };
+    let beef = Beef {
+        version: chain_gang::spv::BEEF_V1,
+        bumps: vec![],
+        txs: vec![
+            BeefTx::Raw {
+                tx: root,
+                bump_index: None,
+            },
+            BeefTx::Raw {
+                tx: child,
+                bump_index: None,
+            },
+        ],
+        atomic_txid: None,
+    };
+    let any = |_: &Hash256, _: u64| true;
+    let err = beef.verify(&any, false).unwrap_err().to_string();
+    assert!(err.contains("has no inputs and no BUMP"), "{err}");
+}
+
+/// A parent mined before Genesis is checked as pre-Genesis: its P2SH output
+/// runs its redeem script
+#[test]
+fn a_parent_is_checked_in_the_era_of_its_block() {
+    // A P2SH output whose redeem script, OP_0, fails when run
+    let redeem = vec![OP_0];
+    let mut lock = vec![OP_HASH160, 20];
+    lock.extend_from_slice(&chain_gang::util::hash160(&redeem).0);
+    lock.push(OP_EQUAL);
+    let parent = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: OutPoint {
+                hash: Hash256([3; 32]),
+                index: 0,
+            },
+            unlock_script: Script(vec![]),
+            sequence: 0xffff_ffff,
+        }],
+        outputs: vec![TxOut {
+            satoshis: 1_000,
+            lock_script: Script(lock),
+        }],
+        lock_time: 0,
+    };
+    let child = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: OutPoint {
+                hash: parent.hash(),
+                index: 0,
+            },
+            unlock_script: Script(vec![1, OP_0]),
+            sequence: 0xffff_ffff,
+        }],
+        outputs: vec![TxOut {
+            satoshis: 900,
+            lock_script: Script(vec![]),
+        }],
+        lock_time: 0,
+    };
+    let txid = parent.hash();
+    let beef_at = |height: u64| Beef {
+        version: chain_gang::spv::BEEF_V1,
+        bumps: vec![MerklePath {
+            block_height: height,
+            path: vec![vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(txid),
+                txid: true,
+            }]],
+        }],
+        txs: vec![
+            BeefTx::Raw {
+                tx: parent.clone(),
+                bump_index: Some(0),
+            },
+            BeefTx::Raw {
+                tx: child.clone(),
+                bump_index: None,
+            },
+        ],
+        atomic_txid: None,
+    };
+    let any = |_: &Hash256, _: u64| true;
+    let genesis = Network::BSV_Mainnet.genesis_height().unwrap() as u64;
+    // Mined after Genesis, the output is a plain hash check, which passes
+    beef_at(genesis).verify(&any, true).unwrap();
+    // Mined before it, BIP16 runs the redeem script, which fails
+    assert!(beef_at(genesis - 1).verify(&any, true).is_err());
+    beef_at(genesis - 1).verify(&any, false).unwrap();
+    // The era follows the network's heights
+    let testnet = VerifyOptions {
+        network: Network::BSV_Testnet,
+        ..VerifyOptions::default()
+    };
+    assert!(beef_at(genesis).verify_with(&any, &testnet).is_err());
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! Python bindings for TSC proofs, BUMPs and BEEF (#313)
 
 use crate::messages::BlockHeader;
-use crate::spv::{Beef, MerklePath, TscProof};
+use crate::network::Network;
+use crate::spv::{Beef, MerklePath, TscProof, VerifyOptions};
 use crate::util::{ChainGangError, Hash256, Serializable};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
@@ -198,10 +199,22 @@ impl PyBeef {
     /// Verifies the BEEF by SPV (see the Rust `Beef::verify`).
     /// `is_valid_root(root_hex, height) -> bool` must answer from headers the
     /// caller trusts. With `verify_scripts`, each unmined transaction's
-    /// scripts are run against its parents' outputs. Raises if it does not
-    /// verify.
-    #[pyo3(signature = (is_valid_root, verify_scripts=true))]
-    fn verify(&self, is_valid_root: &Bound<'_, PyAny>, verify_scripts: bool) -> PyResult<()> {
+    /// scripts are run against its parents' outputs, each parent in the era
+    /// its block height gives on `network`. A txid-only entry is an error
+    /// unless `allow_txid_only`. Raises if it does not verify.
+    #[pyo3(signature = (is_valid_root, verify_scripts=true, allow_txid_only=false, network="BSV_Mainnet"))]
+    fn verify(
+        &self,
+        is_valid_root: &Bound<'_, PyAny>,
+        verify_scripts: bool,
+        allow_txid_only: bool,
+        network: &str,
+    ) -> PyResult<()> {
+        let options = VerifyOptions {
+            verify_scripts,
+            allow_txid_only,
+            network: network.parse::<Network>()?,
+        };
         // A Python exception in the callback is kept and raised in place of
         // a plain "not valid"
         let raised: std::cell::RefCell<Option<PyErr>> = std::cell::RefCell::new(None);
@@ -217,7 +230,7 @@ impl PyBeef {
                 }
             }
         };
-        let result = self.beef.verify(&chain, verify_scripts);
+        let result = self.beef.verify_with(&chain, &options);
         if let Some(e) = raised.into_inner() {
             return Err(e);
         }

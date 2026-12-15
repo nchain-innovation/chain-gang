@@ -2,7 +2,9 @@
 //! BEEF (BRC-95): transactions with the merkle paths and ancestors needed
 //! to verify them by SPV
 
-use crate::messages::{OutPoint, Tx, TxOut};
+use crate::chronicle::{activation_height, ChronicleValidationContext};
+use crate::messages::Tx;
+use crate::network::Network;
 use crate::spv::MerklePath;
 use crate::util::{var_int, ChainGangError, Hash256, Serializable};
 use linked_hash_map::LinkedHashMap;
@@ -31,6 +33,31 @@ pub trait ChainTracker {
 impl<F: Fn(&Hash256, u64) -> bool> ChainTracker for F {
     fn is_valid_root_for_height(&self, root: &Hash256, height: u64) -> bool {
         self(root, height)
+    }
+}
+
+/// What [`Beef::verify_with`] checks beyond the merkle paths
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyOptions {
+    /// Run each unmined transaction's scripts against its parents' outputs.
+    /// `true` by default.
+    pub verify_scripts: bool,
+    /// Accept txid-only entries (BRC-96) as valid without a proof, as
+    /// `@bsv/sdk`'s `allowTxidOnly`. `false` by default: a BEEF that leans
+    /// on one is not anchored to a block by anything in it.
+    pub allow_txid_only: bool,
+    /// The network whose Genesis and Chronicle heights give each parent's
+    /// era, from the height of the block its BUMP is in. Mainnet by default.
+    pub network: Network,
+}
+
+impl Default for VerifyOptions {
+    fn default() -> Self {
+        VerifyOptions {
+            verify_scripts: true,
+            allow_txid_only: false,
+            network: Network::BSV_Mainnet,
+        }
     }
 }
 
@@ -82,6 +109,8 @@ impl Beef {
             return Err(bad(format!("BEEF version {:#010x}", self.version)));
         }
         let mut seen = HashSet::with_capacity(self.txs.len());
+        // Each BUMP's level-0 hashes, built when first needed
+        let mut level0: HashMap<usize, HashSet<Hash256>> = HashMap::new();
         for entry in self.txs.iter() {
             let txid = entry.txid();
             if !seen.insert(txid) {
@@ -98,7 +127,15 @@ impl Beef {
                     let bump = self.bumps.get(*i).ok_or_else(|| {
                         bad(format!("BUMP index {i} of {} BUMPs", self.bumps.len()))
                     })?;
-                    if !bump.contains(&txid) {
+                    let hashes = level0.entry(*i).or_insert_with(|| {
+                        bump.path
+                            .first()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|l| l.hash)
+                            .collect()
+                    });
+                    if !hashes.contains(&txid) {
                         return Err(bad(format!(
                             "{} is not in its BUMP at index {i}",
                             txid.encode()
@@ -111,35 +148,83 @@ impl Beef {
         Ok(())
     }
 
-    /// Verifies the BEEF by SPV, as BRC-62 describes:
-    ///
-    /// - each mined transaction's merkle path gives a root that `chain`
-    ///   confirms for the path's block height;
-    /// - each other transaction spends only outputs of transactions before
-    ///   it in the BEEF;
-    /// - with `verify_scripts`, each other transaction's inputs and scripts
-    ///   are valid against those outputs, as [`Tx::validate`] checks them:
-    ///   with FORKID and Genesis rules, and taking the outputs to be from
-    ///   the current (post-Chronicle) era. A transaction spending a
-    ///   txid-only entry cannot be checked so, and is an error;
-    /// - for Atomic BEEF, the subject transaction is in it and every other
-    ///   transaction is one of its ancestors.
-    ///
-    /// A txid-only entry is taken as valid (BRC-96). Nothing here shows that
-    /// an output has not already been spent.
+    /// [`Beef::verify_with`], with [`VerifyOptions`]' defaults but for
+    /// `verify_scripts`: txid-only entries are rejected, and eras follow
+    /// mainnet's heights
     pub fn verify<C: ChainTracker + ?Sized>(
         &self,
         chain: &C,
         verify_scripts: bool,
     ) -> Result<(), ChainGangError> {
+        self.verify_with(
+            chain,
+            &VerifyOptions {
+                verify_scripts,
+                ..VerifyOptions::default()
+            },
+        )
+    }
+
+    /// Verifies the BEEF by SPV, as BRC-62 describes:
+    ///
+    /// - each mined transaction's merkle path gives a root that `chain`
+    ///   confirms for the path's block height;
+    /// - each other transaction has inputs, and spends only outputs of
+    ///   transactions before it in the BEEF, so every one rests on mined
+    ///   transactions;
+    /// - a txid-only entry is an error unless `allow_txid_only` is set, as
+    ///   in `@bsv/sdk`. With it, the entry is taken as valid (BRC-96);
+    /// - with `verify_scripts`, each other transaction's inputs and scripts
+    ///   are valid against those outputs, in policy mode with FORKID and
+    ///   Genesis rules for a transaction mined now. Each parent output's era
+    ///   comes from the height of its BUMP on `network`: pre-Genesis below
+    ///   the Genesis height, pre-Chronicle below the Chronicle height. An
+    ///   unmined parent's outputs are taken to be current. A transaction
+    ///   spending a txid-only entry cannot be checked so, and is an error;
+    /// - for Atomic BEEF, the subject transaction is in it and every other
+    ///   transaction is one of its ancestors.
+    ///
+    /// Nothing here shows that an output has not already been spent.
+    pub fn verify_with<C: ChainTracker + ?Sized>(
+        &self,
+        chain: &C,
+        options: &VerifyOptions,
+    ) -> Result<(), ChainGangError> {
         self.check()?;
-        // Each BUMP's root once, checked with the chain
-        let mut roots: HashMap<usize, Hash256> = HashMap::new();
-        let mut known: HashMap<Hash256, Option<&Tx>> = HashMap::with_capacity(self.txs.len());
+        let chronicle_height = activation_height(options.network).ok_or_else(|| {
+            ChainGangError::BadArgument(format!(
+                "{:?} has no Chronicle height to verify a BEEF against",
+                options.network
+            ))
+        })?;
+        let genesis_height = options
+            .network
+            .genesis_height()
+            .map_or(0, |h| u64::try_from(h).unwrap_or(0));
+        // Each BUMP's root once, checked with the chain, and its level-0
+        // hashes, so finding a transaction in it is not a scan
+        let mut roots: HashMap<usize, HashSet<Hash256>> = HashMap::new();
+        // A transaction mined now: after every BUMP, and under Chronicle
+        let spend_height = self
+            .bumps
+            .iter()
+            .map(|b| b.block_height.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+            .max(chronicle_height);
+        // Each transaction before this one, with its block height if mined
+        let mut known: HashMap<Hash256, Option<(&Tx, u64)>> =
+            HashMap::with_capacity(self.txs.len());
         for entry in self.txs.iter() {
             let txid = entry.txid();
             match entry {
                 BeefTx::TxidOnly(_) => {
+                    if !options.allow_txid_only {
+                        return Err(bad(format!(
+                            "{} is txid-only, so nothing in the BEEF proves it (allow_txid_only)",
+                            txid.encode()
+                        )));
+                    }
                     known.insert(txid, None);
                 }
                 BeefTx::Raw {
@@ -147,32 +232,39 @@ impl Beef {
                     bump_index: Some(i),
                 } => {
                     let bump = &self.bumps[*i];
-                    let root = bump.compute_root(&txid)?;
-                    match roots.get(i) {
-                        Some(r) if *r != root => {
+                    if !roots.contains_key(i) {
+                        let root = bump.root()?;
+                        if !chain.is_valid_root_for_height(&root, bump.block_height) {
                             return Err(bad(format!(
-                                "BUMP {i} gives different roots for different transactions"
-                            )))
+                                "BUMP {i} root {} is not the merkle root at height {}",
+                                root.encode(),
+                                bump.block_height
+                            )));
                         }
-                        Some(_) => {}
-                        None => {
-                            if !chain.is_valid_root_for_height(&root, bump.block_height) {
-                                return Err(bad(format!(
-                                    "BUMP {i} root {} is not the merkle root at height {}",
-                                    root.encode(),
-                                    bump.block_height
-                                )));
-                            }
-                            roots.insert(*i, root);
-                        }
+                        let hashes = bump.path[0].iter().filter_map(|l| l.hash).collect();
+                        roots.insert(*i, hashes);
                     }
-                    known.insert(txid, Some(tx));
+                    if !roots[i].contains(&txid) {
+                        return Err(bad(format!(
+                            "{} is not in its BUMP at index {i}",
+                            txid.encode()
+                        )));
+                    }
+                    known.insert(txid, Some((tx, bump.block_height)));
                 }
                 BeefTx::Raw {
                     tx,
                     bump_index: None,
                 } => {
+                    if tx.inputs.is_empty() {
+                        return Err(bad(format!(
+                            "{} has no inputs and no BUMP, so nothing proves it",
+                            txid.encode()
+                        )));
+                    }
                     let mut utxos = LinkedHashMap::new();
+                    let mut heights = HashMap::new();
+                    let mut pregenesis = HashSet::new();
                     let mut checkable = true;
                     for input in tx.inputs.iter() {
                         let prev = &input.prev_output;
@@ -184,7 +276,7 @@ impl Beef {
                             ))
                         })?;
                         match parent {
-                            Some(parent) => {
+                            Some((parent, height)) => {
                                 let out =
                                     parent.outputs.get(prev.index as usize).ok_or_else(|| {
                                         bad(format!(
@@ -196,20 +288,38 @@ impl Beef {
                                         ))
                                     })?;
                                 utxos.insert(prev.clone(), out.clone());
+                                heights.insert(prev.clone(), *height);
+                                if *height < genesis_height {
+                                    pregenesis.insert(prev.clone());
+                                }
                             }
                             None => checkable = false,
                         }
                     }
-                    if verify_scripts {
+                    if options.verify_scripts {
                         if !checkable {
                             return Err(bad(format!(
                                 "{} spends a txid-only transaction, so its scripts cannot be checked",
                                 txid.encode()
                             )));
                         }
-                        validate_spend(tx, &utxos)?;
+                        let context = ChronicleValidationContext::new(
+                            spend_height,
+                            chronicle_height,
+                            &heights,
+                            None,
+                        );
+                        tx.validate_with_chronicle_context(
+                            true,
+                            true,
+                            &utxos,
+                            &pregenesis,
+                            &context,
+                            false,
+                        )?;
                     }
-                    known.insert(txid, Some(tx));
+                    // Its outputs are current, as a transaction mined now
+                    known.insert(txid, Some((tx, spend_height)));
                 }
             }
         }
@@ -277,11 +387,6 @@ impl Beef {
             .expect("writing to a Vec cannot fail");
         hex::encode(bytes)
     }
-}
-
-/// [`Tx::validate`], with a non-coinbase transaction's inputs from `utxos`
-fn validate_spend(tx: &Tx, utxos: &LinkedHashMap<OutPoint, TxOut>) -> Result<(), ChainGangError> {
-    tx.validate(true, true, utxos, &HashSet::new())
 }
 
 fn read_u32(reader: &mut dyn Read) -> io::Result<u32> {

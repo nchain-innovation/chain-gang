@@ -100,6 +100,19 @@ class BeefTest(unittest.TestCase):
         with self.assertRaises(Boom):
             beef.verify(broken, verify_scripts=False)
 
+    def test_txid_only_entries_need_opting_in(self):
+        # BEEF v2 with one txid-only entry: nothing in it is proven
+        beef = Beef.from_hex("0200beef" + "00" + "01" + "02" + "55" * 32)
+        with self.assertRaises(ValueError):
+            beef.verify(lambda r, h: True, verify_scripts=False)
+        beef.verify(lambda r, h: True, verify_scripts=False, allow_txid_only=True)
+
+    def test_network_gives_the_eras(self):
+        beef = Beef.from_hex(BEEF_HEX)
+        beef.verify(lambda r, h: True, network="BSV_Testnet")
+        with self.assertRaises(ValueError):
+            beef.verify(lambda r, h: True, network="not a network")
+
     def test_bump_round_trip_and_verify(self):
         bump = Beef.from_hex(BEEF_HEX).bumps()[0]
         again = MerklePath.from_hex(bump.to_hex())

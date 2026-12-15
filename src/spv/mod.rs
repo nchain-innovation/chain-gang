@@ -10,6 +10,8 @@ mod beef;
 mod bump;
 mod tsc;
 
-pub use self::beef::{Beef, BeefTx, ChainTracker, ATOMIC_BEEF_PREFIX, BEEF_V1, BEEF_V2};
+pub use self::beef::{
+    Beef, BeefTx, ChainTracker, VerifyOptions, ATOMIC_BEEF_PREFIX, BEEF_V1, BEEF_V2,
+};
 pub use self::bump::{MerklePath, MerklePathLeaf, MAX_TREE_HEIGHT};
 pub use self::tsc::{TscNode, TscProof, TscTarget, TxOrId};
