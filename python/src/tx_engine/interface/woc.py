@@ -206,7 +206,8 @@ def get_verified_merkle_proof(tx_id: str, merkle_root: str, testnet: bool = True
         raise ValueError(f"No TSC proof for {tx_id}")
     errors = []
     for proof in TscProof.from_json_list(json.dumps(response)):
-        if proof.txid != tx_id:
+        # TscProof.txid is lowercase hex
+        if proof.txid != tx_id.lower():
             errors.append(f"proof is for {proof.txid}")
             continue
         try:

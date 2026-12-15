@@ -97,49 +97,54 @@ impl MerklePath {
         Ok(())
     }
 
-    /// Each level's nodes by offset, so a node is found without a scan
-    fn index(&self) -> Vec<HashMap<u64, &MerklePathLeaf>> {
-        self.path
-            .iter()
-            .map(|level| level.iter().map(|leaf| (leaf.offset, leaf)).collect())
-            .collect()
-    }
-
-    /// The hash at `offset` of level `height`, `Some(None)` for a duplicate:
-    /// stored, or computed from its two children, as `@bsv/sdk`'s
-    /// `findOrComputeLeaf`
-    fn node(
-        index: &[HashMap<u64, &MerklePathLeaf>],
-        height: usize,
-        offset: u64,
-    ) -> Option<Option<Hash256>> {
-        if let Some(leaf) = index[height].get(&offset) {
-            return Some(leaf.hash);
+    /// Every node the path holds or can compute, level by level: a stored
+    /// node, or else the parent of two known children (a duplicate right
+    /// child is a copy of the left), as `@bsv/sdk`'s `findOrComputeLeaf`
+    /// finds them. `None` is a duplicate. Each level is built once from the
+    /// one below, so this is linear in the size of the path; computing each
+    /// node afresh for each transaction made reading a large BUMP quadratic.
+    fn levels(&self) -> Vec<HashMap<u64, Option<Hash256>>> {
+        let mut levels: Vec<HashMap<u64, Option<Hash256>>> = Vec::with_capacity(self.path.len());
+        for level in self.path.iter() {
+            let mut nodes: HashMap<u64, Option<Hash256>> =
+                level.iter().map(|leaf| (leaf.offset, leaf.hash)).collect();
+            if let Some(below) = levels.last() {
+                for (&offset, &hash) in below.iter() {
+                    // A left child, which check() makes a hash
+                    let (true, Some(left)) = (offset % 2 == 0, hash) else {
+                        continue;
+                    };
+                    let right = match below.get(&(offset | 1)) {
+                        Some(Some(right)) => *right,
+                        Some(None) => left,
+                        None => continue,
+                    };
+                    nodes
+                        .entry(offset >> 1)
+                        .or_insert_with(|| Some(parent(&left, &right)));
+                }
+            }
+            levels.push(nodes);
         }
-        if height == 0 {
-            return None;
-        }
-        let left_hash = Self::node(index, height - 1, offset << 1)??;
-        let right_hash = Self::node(index, height - 1, (offset << 1) | 1)?.unwrap_or(left_hash);
-        Some(Some(parent(&left_hash, &right_hash)))
+        levels
     }
 
     /// The root from the level-0 node at `offset` with hash `hash`
     fn root_from(
         &self,
-        index: &[HashMap<u64, &MerklePathLeaf>],
+        levels: &[HashMap<u64, Option<Hash256>>],
         offset: u64,
         hash: Hash256,
     ) -> Result<Hash256, ChainGangError> {
         // A block of one transaction, whose root is its txid, as `@bsv/sdk`
-        // encodes it: one level holding just that transaction
-        if self.path.len() == 1 && self.path[0].len() == 1 {
+        // encodes it: one level holding just that transaction, at offset 0
+        if self.path.len() == 1 && self.path[0].len() == 1 && offset == 0 {
             return Ok(hash);
         }
         let mut working = hash;
-        for height in 0..self.path.len() {
+        for (height, level) in levels.iter().enumerate() {
             let sibling_offset = (offset >> height) ^ 1;
-            let sibling = Self::node(index, height, sibling_offset).ok_or_else(|| {
+            let sibling = level.get(&sibling_offset).copied().ok_or_else(|| {
                 bad(format!(
                     "BUMP lacks the node at offset {sibling_offset} of level {height}"
                 ))
@@ -162,7 +167,7 @@ impl MerklePath {
             .iter()
             .find(|l| l.hash.as_ref() == Some(txid))
             .ok_or_else(|| bad(format!("{} is not in the BUMP", txid.encode())))?;
-        self.root_from(&self.index(), leaf.offset, *txid)
+        self.root_from(&self.levels(), leaf.offset, *txid)
     }
 
     /// The merkle root of the path: the root every hash at level 0 gives. An
@@ -173,11 +178,11 @@ impl MerklePath {
     /// with its root.
     pub fn root(&self) -> Result<Hash256, ChainGangError> {
         self.check()?;
-        let index = self.index();
+        let levels = self.levels();
         let mut root = None;
         for leaf in self.path[0].iter() {
             let Some(hash) = leaf.hash else { continue };
-            let this = self.root_from(&index, leaf.offset, hash)?;
+            let this = self.root_from(&levels, leaf.offset, hash)?;
             match root {
                 None => root = Some(this),
                 Some(r) if r != this => {
@@ -252,12 +257,14 @@ impl MerklePath {
         Ok(path)
     }
 
-    /// Encodes the BUMP as hex
-    pub fn to_hex(&self) -> String {
+    /// Encodes the BUMP as hex. An error for a path [`MerklePath::read`]
+    /// would reject: one that fails [`MerklePath::check`] or whose leaves
+    /// give different roots.
+    pub fn to_hex(&self) -> Result<String, ChainGangError> {
+        self.root()?;
         let mut bytes = Vec::new();
-        self.write(&mut bytes)
-            .expect("writing to a Vec cannot fail");
-        hex::encode(bytes)
+        self.write_unchecked(&mut bytes)?;
+        Ok(hex::encode(bytes))
     }
 
     /// Decodes the JSON encoding: `{"blockHeight": n, "path": [[{"offset":
@@ -299,8 +306,10 @@ impl MerklePath {
         Ok(path)
     }
 
-    /// Encodes the BUMP as JSON, as [`MerklePath::from_json`] reads it
-    pub fn to_json(&self) -> String {
+    /// Encodes the BUMP as JSON, as [`MerklePath::from_json`] reads it. An
+    /// error for a path it would reject, as [`MerklePath::to_hex`].
+    pub fn to_json(&self) -> Result<String, ChainGangError> {
+        self.root()?;
         let json = JsonPath {
             block_height: self.block_height,
             path: self
@@ -319,7 +328,30 @@ impl MerklePath {
                 })
                 .collect(),
         };
-        serde_json::to_string(&json).expect("a BUMP always serialises")
+        Ok(serde_json::to_string(&json)?)
+    }
+
+    /// The binary form, for a path already checked
+    fn write_unchecked(&self, writer: &mut dyn Write) -> io::Result<()> {
+        // check() keeps the height to 1..=64
+        let height = u8::try_from(self.path.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "BUMP tree height"))?;
+        var_int::write(self.block_height, writer)?;
+        writer.write_all(&[height])?;
+        for level in self.path.iter() {
+            var_int::write(level.len() as u64, writer)?;
+            for leaf in level {
+                var_int::write(leaf.offset, writer)?;
+                match (&leaf.hash, leaf.txid) {
+                    (None, _) => writer.write_all(&[FLAG_DUPLICATE])?,
+                    (Some(hash), txid) => {
+                        writer.write_all(&[if txid { FLAG_TXID } else { FLAG_HASH }])?;
+                        hash.write(writer)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -376,23 +408,12 @@ impl Serializable<MerklePath> for MerklePath {
         Ok(path)
     }
 
+    /// Writes the binary form. An `InvalidData` error, with nothing
+    /// written, for a path [`MerklePath::read`] would reject.
     fn write(&self, writer: &mut dyn Write) -> io::Result<()> {
-        var_int::write(self.block_height, writer)?;
-        writer.write_all(&[self.path.len() as u8])?;
-        for level in self.path.iter() {
-            var_int::write(level.len() as u64, writer)?;
-            for leaf in level {
-                var_int::write(leaf.offset, writer)?;
-                match (&leaf.hash, leaf.txid) {
-                    (None, _) => writer.write_all(&[FLAG_DUPLICATE])?,
-                    (Some(hash), txid) => {
-                        writer.write_all(&[if txid { FLAG_TXID } else { FLAG_HASH }])?;
-                        hash.write(writer)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.root()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        self.write_unchecked(writer)
     }
 }
 
@@ -424,13 +445,13 @@ mod tests {
             bump.verify(&h(txid), &h(ROOT)).unwrap();
         }
         assert_eq!(bump.txids(), vec![h(TXIDS[1]), h(TXIDS[2])]);
-        assert_eq!(bump.to_hex(), BUMP_HEX);
+        assert_eq!(bump.to_hex().unwrap(), BUMP_HEX);
     }
 
     #[test]
     fn json_round_trips_and_matches_the_binary() {
         let bump = MerklePath::from_hex(BUMP_HEX).unwrap();
-        let json = bump.to_json();
+        let json = bump.to_json().unwrap();
         assert_eq!(MerklePath::from_json(&json).unwrap(), bump);
         assert!(
             json.starts_with(r#"{"blockHeight":813706,"path":[[{"offset":3048,"hash":"304e737f"#)
@@ -483,8 +504,56 @@ mod tests {
         bump.path[1][0].hash = Some(Hash256([9; 32]));
         let err = bump.root().unwrap_err();
         assert!(err.to_string().contains("for others"), "{err}");
-        assert!(MerklePath::from_hex(&bump.to_hex()).is_err());
-        assert!(MerklePath::from_json(&bump.to_json()).is_err());
+        // Nor is it written, as it could not be read back
+        assert!(bump.to_hex().is_err());
+        assert!(bump.to_json().is_err());
+        let mut bytes = Vec::new();
+        assert!(bump.write(&mut bytes).is_err());
+        assert!(bytes.is_empty());
+    }
+
+    /// Each node is computed once: reading a BUMP of 16,384 level-0 hashes,
+    /// and no others, used to take minutes, as every hash recomputed the
+    /// nodes above it
+    #[test]
+    fn a_large_bump_reads_in_linear_time() {
+        const HEIGHT: usize = 14;
+        let hashes: Vec<Hash256> = (0..1u64 << HEIGHT)
+            .map(|i| {
+                let mut h = [0u8; 32];
+                h[..8].copy_from_slice(&i.to_le_bytes());
+                Hash256(h)
+            })
+            .collect();
+        let mut level = hashes.clone();
+        while level.len() > 1 {
+            level = level.chunks(2).map(|p| parent(&p[0], &p[1])).collect();
+        }
+        let mut path = vec![vec![]; HEIGHT];
+        path[0] = hashes
+            .iter()
+            .enumerate()
+            .map(|(i, hash)| MerklePathLeaf {
+                offset: i as u64,
+                hash: Some(*hash),
+                txid: false,
+            })
+            .collect();
+        let bump = MerklePath {
+            block_height: 1,
+            path,
+        };
+        let hex = bump.to_hex().unwrap();
+        let start = std::time::Instant::now();
+        let read = MerklePath::from_hex(&hex).unwrap();
+        // Linear takes well under a second, even unoptimised
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(read.root().unwrap(), level[0]);
+        assert_eq!(read.compute_root(&hashes[12_345]).unwrap(), level[0]);
     }
 
     #[test]
@@ -508,6 +577,12 @@ mod tests {
             }]],
         };
         assert_eq!(single.compute_root(&a).unwrap(), a);
+        // Only at offset 0: a lone right-hand node lacks its sibling
+        let mut right = single.clone();
+        right.path[0][0].offset = 1;
+        let err = right.compute_root(&a).unwrap_err().to_string();
+        assert!(err.contains("lacks the node at offset 0"), "{err}");
+        assert!(right.to_hex().is_err());
         let bump = MerklePath {
             block_height: 1,
             path: vec![vec![
@@ -551,6 +626,7 @@ mod tests {
                 path,
             };
             assert!(bump.check().is_err(), "{what}");
+            assert!(bump.to_hex().is_err(), "{what}");
         }
         // A level-1 txid flag
         let bump = MerklePath {

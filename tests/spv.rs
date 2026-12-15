@@ -283,8 +283,11 @@ fn bumps_give_the_nodes_merkle_root() {
             );
             bump.verify_header(&tx.hash(), &block.header).unwrap();
         }
-        assert_eq!(MerklePath::from_hex(&bump.to_hex()).unwrap(), bump);
-        assert_eq!(MerklePath::from_json(&bump.to_json()).unwrap(), bump);
+        assert_eq!(MerklePath::from_hex(&bump.to_hex().unwrap()).unwrap(), bump);
+        assert_eq!(
+            MerklePath::from_json(&bump.to_json().unwrap()).unwrap(),
+            bump
+        );
     }
 }
 
@@ -312,7 +315,7 @@ fn the_brc_62_example_parses_and_verifies() {
     let beef = Beef::from_hex(BRC62_EXAMPLE.trim()).unwrap();
     assert_eq!(beef.bumps.len(), 1);
     assert_eq!(beef.txs.len(), 2);
-    assert_eq!(beef.to_hex(), BRC62_EXAMPLE.trim());
+    assert_eq!(beef.to_hex().unwrap(), BRC62_EXAMPLE.trim());
     let BeefTx::Raw {
         tx: parent_tx,
         bump_index: Some(0),
@@ -356,7 +359,7 @@ fn atomic_beef_is_about_one_transaction() {
     let any = |_: &Hash256, _: u64| true;
     let child = beef.last_txid().unwrap();
     beef.atomic_txid = Some(child);
-    let hex = beef.to_hex();
+    let hex = beef.to_hex().unwrap();
     assert!(hex.starts_with("01010101"));
     let parsed = Beef::from_hex(&hex).unwrap();
     assert_eq!(parsed, beef);
@@ -377,13 +380,13 @@ fn beef_v2_carries_txid_only_entries() {
     let any = |_: &Hash256, _: u64| true;
     let mut v2 = beef.clone();
     v2.version = BEEF_V2;
-    assert_eq!(Beef::from_hex(&v2.to_hex()).unwrap(), v2);
+    assert_eq!(Beef::from_hex(&v2.to_hex().unwrap()).unwrap(), v2);
     v2.verify(&any, true).unwrap();
     // The parent by its txid alone: the child's spend is taken on trust,
     // so its scripts cannot be checked
     v2.txs[0] = BeefTx::TxidOnly(beef.txs[0].txid());
     v2.bumps.clear();
-    let parsed = Beef::from_hex(&v2.to_hex()).unwrap();
+    let parsed = Beef::from_hex(&v2.to_hex().unwrap()).unwrap();
     assert_eq!(parsed, v2);
     // Nothing in it is proven, so it is rejected unless txid-only entries
     // are allowed, as in `@bsv/sdk`
@@ -450,6 +453,9 @@ fn a_bump_must_give_one_root_for_all_its_transactions() {
     right.hash = Some(Hash256([9; 32]));
     let err = entries(&bump).verify(&any, false).unwrap_err().to_string();
     assert!(err.contains("for others"), "{err}");
+    // Nor is such a BEEF written, as it could not be read back
+    let err = entries(&bump).to_hex().unwrap_err().to_string();
+    assert!(err.contains("BUMP 0 cannot be written"), "{err}");
 }
 
 /// An unmined transaction with no inputs rests on nothing, so it cannot be
@@ -599,4 +605,247 @@ fn malformed_beef_is_rejected() {
     let mut beef = Beef::from_hex(hex).unwrap();
     beef.txs.push(beef.txs[1].clone());
     assert!(beef.check().is_err());
+}
+
+/// A transaction spending `prevs`, with one output per entry of `outputs`
+fn spend(prevs: &[(Hash256, u32)], outputs: usize, lock_time: u32, sequence: u32) -> Tx {
+    Tx {
+        version: 1,
+        inputs: prevs
+            .iter()
+            .map(|(hash, index)| TxIn {
+                prev_output: OutPoint {
+                    hash: *hash,
+                    index: *index,
+                },
+                unlock_script: Script(vec![]),
+                sequence,
+            })
+            .collect(),
+        outputs: (0..outputs)
+            .map(|_| TxOut {
+                satoshis: 100,
+                lock_script: Script(vec![]),
+            })
+            .collect(),
+        lock_time,
+    }
+}
+
+/// A BEEF of `mined`, each in a block of its own at its height with a
+/// one-transaction BUMP, then `unmined`, in that order
+fn beef_of(mined: &[(Tx, u64)], unmined: &[Tx]) -> Beef {
+    let bumps = mined
+        .iter()
+        .map(|(tx, height)| MerklePath {
+            block_height: *height,
+            path: vec![vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(tx.hash()),
+                txid: true,
+            }]],
+        })
+        .collect();
+    let txs = mined
+        .iter()
+        .enumerate()
+        .map(|(i, (tx, _))| BeefTx::Raw {
+            tx: tx.clone(),
+            bump_index: Some(i),
+        })
+        .chain(unmined.iter().map(|tx| BeefTx::Raw {
+            tx: tx.clone(),
+            bump_index: None,
+        }))
+        .collect();
+    Beef {
+        version: chain_gang::spv::BEEF_V1,
+        bumps,
+        txs,
+        atomic_txid: None,
+    }
+}
+
+const FINAL: u32 = 0xffff_ffff;
+
+fn verify_err(beef: &Beef, options: &VerifyOptions) -> String {
+    let any = |_: &Hash256, _: u64| true;
+    match beef.verify_with(&any, options) {
+        Ok(()) => panic!("should fail"),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn no_scripts() -> VerifyOptions {
+    VerifyOptions {
+        verify_scripts: false,
+        ..VerifyOptions::default()
+    }
+}
+
+/// At most one of two transactions spending the same output can be mined
+#[test]
+fn no_two_transactions_spend_one_output() {
+    let any = |_: &Hash256, _: u64| true;
+    let parent = spend(&[(Hash256([3; 32]), 0)], 2, 0, FINAL);
+    let p = parent.hash();
+    let x = spend(&[(p, 0)], 1, 0, FINAL);
+    let y = spend(&[(p, 1)], 1, 0, FINAL);
+    let z = spend(&[(x.hash(), 0), (y.hash(), 0)], 1, 0, FINAL);
+    beef_of(&[(parent.clone(), 100)], &[x.clone(), y, z])
+        .verify_with(&any, &no_scripts())
+        .unwrap();
+    // Y spends P:0 as X does
+    let y = spend(&[(p, 0)], 1, 1, FINAL);
+    let z = spend(&[(x.hash(), 0), (y.hash(), 0)], 1, 0, FINAL);
+    let err = verify_err(
+        &beef_of(&[(parent.clone(), 100)], &[x, y, z]),
+        &no_scripts(),
+    );
+    assert!(
+        err.contains("which another transaction in the BEEF spends"),
+        "{err}"
+    );
+    // An unmined transaction spending what a mined one spends
+    let mined = spend(&[(p, 0)], 1, 0, FINAL);
+    let unmined = spend(&[(p, 0)], 1, 1, FINAL);
+    let err = verify_err(
+        &beef_of(&[(parent.clone(), 100), (mined, 101)], &[unmined]),
+        &no_scripts(),
+    );
+    assert!(err.contains("which another transaction"), "{err}");
+    // One transaction spending an output twice
+    let twice = spend(&[(p, 0), (p, 0)], 1, 0, FINAL);
+    let err = verify_err(&beef_of(&[(parent, 100)], &[twice]), &no_scripts());
+    assert!(err.contains("which another transaction"), "{err}");
+}
+
+/// Coinbases all spend the null outpoint, but none of them spends anything
+#[test]
+fn coinbases_are_not_double_spends() {
+    let any = |_: &Hash256, _: u64| true;
+    let coinbase = |n: u8| Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: OutPoint {
+                hash: chain_gang::messages::COINBASE_OUTPOINT_HASH,
+                index: chain_gang::messages::COINBASE_OUTPOINT_INDEX,
+            },
+            unlock_script: Script(vec![3, n, 0, 0]),
+            sequence: FINAL,
+        }],
+        outputs: vec![TxOut {
+            satoshis: 100,
+            lock_script: Script(vec![]),
+        }],
+        lock_time: 0,
+    };
+    beef_of(&[(coinbase(1), 100), (coinbase(2), 101)], &[])
+        .verify_with(&any, &no_scripts())
+        .unwrap();
+}
+
+/// An unmined transaction must be final in the next block, as the node's
+/// mempool requires (`IsFinalTx`)
+#[test]
+fn an_unmined_transaction_must_be_final() {
+    let any = |_: &Hash256, _: u64| true;
+    let parent = spend(&[(Hash256([3; 32]), 0)], 1, 0, FINAL);
+    let p = parent.hash();
+    let check = |lock_time, sequence, options: &VerifyOptions| {
+        beef_of(
+            &[(parent.clone(), 100)],
+            &[spend(&[(p, 0)], 1, lock_time, sequence)],
+        )
+        .verify_with(&any, options)
+    };
+    // With no tip given, the next block is the Chronicle height
+    let next = chain_gang::chronicle::CHRONICLE_ACTIVATION_MAINNET;
+    let lock = u32::try_from(next).unwrap();
+    check(lock - 1, 0, &no_scripts()).unwrap();
+    let err = check(lock, 0, &no_scripts()).unwrap_err().to_string();
+    assert!(err.contains("is not final in block"), "{err}");
+    // Final sequence numbers make any lock time final
+    check(lock, FINAL, &no_scripts()).unwrap();
+    check(2_000_000_000, FINAL, &no_scripts()).unwrap();
+    // A tip moves the next block on
+    let tip = |tip_height, median_time_past| VerifyOptions {
+        tip_height,
+        median_time_past,
+        ..no_scripts()
+    };
+    check(1_000_000, 0, &tip(Some(1_000_000), None)).unwrap();
+    assert!(check(1_000_001, 0, &tip(Some(1_000_000), None)).is_err());
+    // A time lock needs the tip's median time past
+    let time = 1_700_000_000;
+    let err = check(time, 0, &no_scripts()).unwrap_err().to_string();
+    assert!(err.contains("give median_time_past"), "{err}");
+    check(time, 0, &tip(None, Some(time + 1))).unwrap();
+    let err = check(time, 0, &tip(None, Some(time)))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is not final in block"), "{err}");
+}
+
+/// A coinbase output can be spent only 100 blocks on
+#[test]
+fn a_coinbase_must_mature_before_it_is_spent() {
+    let any = |_: &Hash256, _: u64| true;
+    let coinbase = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: OutPoint {
+                hash: chain_gang::messages::COINBASE_OUTPOINT_HASH,
+                index: chain_gang::messages::COINBASE_OUTPOINT_INDEX,
+            },
+            unlock_script: Script(vec![3, 1, 0, 0]),
+            sequence: FINAL,
+        }],
+        outputs: vec![TxOut {
+            satoshis: 100,
+            lock_script: Script(vec![]),
+        }],
+        lock_time: 0,
+    };
+    let child = spend(&[(coinbase.hash(), 0)], 1, 0, FINAL);
+    let beef = beef_of(&[(coinbase, 1_000_000)], &[child]);
+    let at = |tip_height| VerifyOptions {
+        tip_height: Some(tip_height),
+        ..no_scripts()
+    };
+    // Spent in block 1,000,001, then 1,000,099: too soon
+    let err = verify_err(&beef, &no_scripts());
+    assert!(err.contains("before it matures"), "{err}");
+    let err = verify_err(&beef, &at(1_000_098));
+    assert!(err.contains("before it matures"), "{err}");
+    // Block 1,000,100 is 100 blocks on
+    beef.verify_with(&any, &at(1_000_099)).unwrap();
+    // A mined parent that is not a coinbase can be spent at once
+    let parent = spend(&[(Hash256([3; 32]), 0)], 1, 0, FINAL);
+    let child = spend(&[(parent.hash(), 0)], 1, 0, FINAL);
+    beef_of(&[(parent, 1_000_000)], &[child])
+        .verify_with(&any, &no_scripts())
+        .unwrap();
+}
+
+/// A mined parent's own parents are ancestors of the subject too
+#[test]
+fn atomic_beef_may_carry_a_mined_parents_ancestors() {
+    let any = |_: &Hash256, _: u64| true;
+    let grandparent = spend(&[(Hash256([3; 32]), 0)], 1, 0, FINAL);
+    let parent = spend(&[(grandparent.hash(), 0)], 1, 0, FINAL);
+    let subject = spend(&[(parent.hash(), 0)], 1, 0, FINAL);
+    let mined = [(grandparent, 100), (parent, 101)];
+    let mut beef = beef_of(&mined, std::slice::from_ref(&subject));
+    beef.atomic_txid = Some(subject.hash());
+    beef.verify_with(&any, &no_scripts()).unwrap();
+    // A mined transaction that is not an ancestor still fails
+    let stranger = spend(&[(Hash256([4; 32]), 0)], 1, 0, FINAL);
+    let mut beef = beef_of(
+        &[mined[0].clone(), mined[1].clone(), (stranger, 102)],
+        std::slice::from_ref(&subject),
+    );
+    beef.atomic_txid = Some(subject.hash());
+    let err = verify_err(&beef, &no_scripts());
+    assert!(err.contains("is not an ancestor of"), "{err}");
 }
