@@ -6,7 +6,9 @@ use crate::spv::TscProof;
 use crate::util::{ChainGangError, Serializable};
 
 /// The datareftx message: a miner ID data reference transaction and its
-/// merkle proof, the answer to a `getdata` for `MSG_DATAREF_TX`
+/// merkle proof, the answer to a `getdata` for
+/// [`INV_VECT_DATAREF_TX`](crate::messages::INV_VECT_DATAREF_TX)
+/// (the node's `MSG_DATAREF_TX`)
 ///
 /// Read as the node's `DataRefTx` (bitcoin-sv `src/miner_id/datareftx.h`):
 /// the transaction, then the proof. The node checks neither when it reads
