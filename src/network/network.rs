@@ -1,7 +1,10 @@
 use crate::messages::{Block, BlockHeader, OutPoint, Tx, TxIn, TxOut};
 use crate::network::SeedIter;
 use crate::script::Script;
-use crate::util::Hash256;
+use crate::util::{
+    Hash256, BITCOIN_CASH_FORK_HEIGHT_MAINNET, BITCOIN_CASH_FORK_HEIGHT_TESTNET,
+    GENESIS_UPGRADE_HEIGHT_MAINNET, GENESIS_UPGRADE_HEIGHT_TESTNET,
+};
 use hex;
 use std::fmt;
 
@@ -308,8 +311,7 @@ impl Network {
     ///
     /// As the node's `consensus.BIP66Height`: 363,725 on mainnet, 330,776 on
     /// testnet, 1,251 on regtest. The node leaves STN's unset; chain-gang
-    /// takes it as 0, as it takes STN's other upgrades to be active from the
-    /// first block.
+    /// takes it as 0, active from the first block.
     pub fn bip66_height(&self) -> i32 {
         match self {
             Network::BSV_Mainnet | Network::BTC_Mainnet | Network::BCH_Mainnet => 363_725,
@@ -359,6 +361,41 @@ impl Network {
             Network::BSV_Mainnet | Network::BTC_Mainnet | Network::BCH_Mainnet => 173_805,
             Network::BSV_Testnet | Network::BTC_Testnet | Network::BCH_Testnet => 519,
             Network::BSV_STN | Network::BSV_Regtest => 1,
+        }
+    }
+
+    /// The node's `consensus.uahfHeight`, the August 2017 fork after which
+    /// signatures must use `SIGHASH_FORKID`: 478,558 on mainnet, 1,155,875 on
+    /// testnet, 15 on STN and 0 on regtest. `None` on BTC, which never forked.
+    ///
+    /// The node tests it against the previous block's height, so the block
+    /// after it is the first to require FORKID.
+    pub fn uahf_height(&self) -> Option<i32> {
+        match self {
+            Network::BSV_Mainnet | Network::BCH_Mainnet => Some(BITCOIN_CASH_FORK_HEIGHT_MAINNET),
+            Network::BSV_Testnet | Network::BCH_Testnet => Some(BITCOIN_CASH_FORK_HEIGHT_TESTNET),
+            Network::BSV_STN => Some(15),
+            Network::BSV_Regtest => Some(0),
+            Network::BTC_Mainnet | Network::BTC_Testnet => None,
+        }
+    }
+
+    /// The node's default `consensus.genesisHeight`, from which Genesis rules
+    /// apply to a block: 620,538 on mainnet, 1,344,302 on testnet, 100 on STN
+    /// and 10,000 on regtest. `None` on BTC and BCH, which never ran Genesis.
+    ///
+    /// The node lets `-genesisactivationheight` change it, on regtest in
+    /// particular; a node started that way disagrees with this below it.
+    pub fn genesis_height(&self) -> Option<i32> {
+        match self {
+            Network::BSV_Mainnet => Some(GENESIS_UPGRADE_HEIGHT_MAINNET),
+            Network::BSV_Testnet => Some(GENESIS_UPGRADE_HEIGHT_TESTNET),
+            Network::BSV_STN => Some(100),
+            Network::BSV_Regtest => Some(10_000),
+            Network::BTC_Mainnet
+            | Network::BTC_Testnet
+            | Network::BCH_Mainnet
+            | Network::BCH_Testnet => None,
         }
     }
 
@@ -433,6 +470,31 @@ mod tests {
                 net.p2sh_height(),
             );
             assert_eq!(actual, heights, "{net}");
+        }
+    }
+
+    /// The fork and default Genesis heights, from v1.2.3's
+    /// `src/chainparams.cpp` (`uahfHeight`, `GENESIS_ACTIVATION_*`).
+    #[test]
+    fn fork_and_genesis_heights_are_the_nodes() {
+        // (network, uahfHeight, genesisHeight)
+        let expected = [
+            (Network::BSV_Mainnet, Some(478_558), Some(620_538)),
+            (Network::BSV_Testnet, Some(1_155_875), Some(1_344_302)),
+            (Network::BSV_STN, Some(15), Some(100)),
+            (Network::BSV_Regtest, Some(0), Some(10_000)),
+            (Network::BCH_Mainnet, Some(478_558), None),
+            (Network::BCH_Testnet, Some(1_155_875), None),
+            (Network::BTC_Mainnet, None, None),
+            (Network::BTC_Testnet, None, None),
+        ];
+        assert_eq!(expected.len(), ALL.len());
+        for (net, uahf, genesis) in expected {
+            assert_eq!(
+                (net.uahf_height(), net.genesis_height()),
+                (uahf, genesis),
+                "{net}"
+            );
         }
     }
 

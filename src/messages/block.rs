@@ -6,11 +6,7 @@ use crate::messages::sigops::{
 use crate::messages::{BlockHeader, OutPoint, Payload, Tx, TxOut, MAX_SATOSHIS};
 use crate::network::Network;
 use crate::script::Script;
-use crate::util::{
-    bounded_capacity, sha256d, var_int, ChainGangError, Hash256, Serializable,
-    BITCOIN_CASH_FORK_HEIGHT_MAINNET, BITCOIN_CASH_FORK_HEIGHT_TESTNET,
-    GENESIS_UPGRADE_HEIGHT_MAINNET, GENESIS_UPGRADE_HEIGHT_TESTNET,
-};
+use crate::util::{bounded_capacity, sha256d, var_int, ChainGangError, Hash256, Serializable};
 use linked_hash_map::LinkedHashMap;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -115,7 +111,9 @@ impl Block {
     /// - no outpoint spent twice in the block, no spend of an output created
     ///   later in the block, and no spend of this block's coinbase;
     /// - each other transaction against the supplied outputs, under consensus
-    ///   rules;
+    ///   rules: Genesis rules from the network's [`Network::genesis_height`],
+    ///   and signatures with `SIGHASH_FORKID` from the block after its
+    ///   [`Network::uahf_height`];
     /// - the coinbase paying no more than the subsidy plus the fees.
     ///
     /// `prev_headers` must be the headers before this block, in chain order,
@@ -163,7 +161,7 @@ impl Block {
     /// Validate with complete Chronicle UTXO metadata and configurable activation.
     /// Use this for mixed-era or historical outputs. The height-only
     /// [`Block::validate`] assumes post-Genesis outputs belong to the spending block's era.
-    /// Genesis and FORKID selection retain this library's existing network rules.
+    /// Genesis and FORKID follow the network's heights, as in [`Block::validate`].
     /// This selects script rules only; the partial-validation limitations on
     /// [`Block::validate`] still apply. Chronicle context supplies neither a
     /// previous-block MTP nor a stateful UTXO view.
@@ -311,29 +309,16 @@ impl Block {
             return Err(bad("Txn count is zero (bad-cb-missing)"));
         }
 
-        let require_sighash_forkid = match network {
-            Network::BSV_Mainnet | Network::BCH_Mainnet => {
-                height >= BITCOIN_CASH_FORK_HEIGHT_MAINNET
-            }
-            Network::BSV_Testnet | Network::BCH_Testnet => {
-                height >= BITCOIN_CASH_FORK_HEIGHT_TESTNET
-            }
-            // A private chain runs the fork rules from its first block
-            Network::BSV_STN | Network::BSV_Regtest => true,
-            Network::BTC_Mainnet | Network::BTC_Testnet => false,
-        };
-        let use_genesis_rules = match network {
-            Network::BSV_Mainnet => height >= GENESIS_UPGRADE_HEIGHT_MAINNET,
-            Network::BSV_Testnet => height >= GENESIS_UPGRADE_HEIGHT_TESTNET,
-            // As for STN, assume Genesis rules from the first block. Note that
-            // bitcoin-sv makes the regtest activation height configurable, so a
-            // node started with a non-default height will disagree below it.
-            Network::BSV_STN | Network::BSV_Regtest => true,
-            Network::BTC_Mainnet
-            | Network::BTC_Testnet
-            | Network::BCH_Mainnet
-            | Network::BCH_Testnet => false,
-        };
+        // The node sets SCRIPT_ENABLE_SIGHASH_FORKID from the previous
+        // block's height (GetBlockScriptFlags(pindex->GetPrev()) tests
+        // height >= uahfHeight), so FORKID is required from the block after
+        // the fork height (#308).
+        let require_sighash_forkid = network.uahf_height().is_some_and(|uahf| height > uahf);
+        // Genesis follows the block's own height: the node's protocol era is
+        // taken at the previous block's height + 1.
+        let use_genesis_rules = network
+            .genesis_height()
+            .is_some_and(|genesis| height >= genesis);
         let max_tx_size = if use_genesis_rules {
             MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS
         } else {
@@ -476,7 +461,8 @@ impl Block {
         // (GetBlockScriptFlags(pindex->GetPrev()) tests height >= p2shHeight),
         // so the first block that counts redeem-script sigops is the one after
         // p2shHeight.
-        let count_p2sh = !use_genesis_rules && height > network.p2sh_height();
+        let p2sh_active = height > network.p2sh_height();
+        let count_p2sh = !use_genesis_rules && p2sh_active;
         let mut block_sigops = legacy_sigops.first().copied().unwrap_or(0);
         let mut fees: i128 = 0;
         for (i, txn) in self.txns.iter().enumerate().skip(1) {
@@ -501,12 +487,16 @@ impl Block {
             }
             // A block is held to consensus, not to the node's mempool policy.
             if let Some(context) = context {
+                let context = crate::chronicle::ChronicleValidationContext {
+                    p2sh_active,
+                    ..*context
+                };
                 txn.validate_with_chronicle_context(
                     require_sighash_forkid,
                     use_genesis_rules,
                     utxos,
                     pregenesis_outputs,
-                    context,
+                    &context,
                     true,
                 )?;
             } else {
@@ -826,9 +816,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("bad-txns-oversize"), "{err}");
-        // Regtest runs Genesis rules: the same coinbase is fine.
-        over.validate_unmined(1_000, Network::BSV_Regtest, &prev(), &utxos, &none)
-            .unwrap();
+        // From regtest's default Genesis height, 10,000, the same coinbase is
+        // fine; below it, regtest is held to 1 MB too (#308).
+        let mut over = over;
+        over.header.version = 4;
+        let regtest = |height| {
+            over.validate_unmined(height, Network::BSV_Regtest, &prev(), &utxos, &none)
+                .map_err(|e| e.to_string())
+        };
+        regtest(10_000).unwrap();
+        assert!(regtest(9_999).unwrap_err().contains("bad-txns-oversize"));
     }
 
     #[test]
@@ -941,13 +938,13 @@ mod tests {
                 lock_script: Script(vec![OP_1, OP_2MUL, OP_2, OP_EQUAL]),
             },
         );
-        for (created, expected) in [(100, false), (200, true)] {
+        for (created, expected) in [(19_999, false), (20_000, true)] {
             let heights = HashMap::from([(point.clone(), created)]);
-            let context = ChronicleValidationContext::new(200, 200, &heights, None);
+            let context = ChronicleValidationContext::new(20_000, 20_000, &heights, None);
             assert_eq!(
                 block
                     .validate_with_chronicle_context(
-                        200,
+                        20_000,
                         Network::BSV_Regtest,
                         &prev(),
                         &utxos,
@@ -959,7 +956,7 @@ mod tests {
             );
             assert!(block
                 .validate_with_chronicle_context(
-                    201,
+                    20_001,
                     Network::BSV_Regtest,
                     &prev(),
                     &utxos,
@@ -973,7 +970,7 @@ mod tests {
             // height, but not the proof of work.
             assert!(unmined
                 .validate_with_chronicle_context(
-                    200,
+                    20_000,
                     Network::BSV_Regtest,
                     &prev(),
                     &utxos,
@@ -986,7 +983,7 @@ mod tests {
             assert_eq!(
                 unmined
                     .validate_unmined_with_chronicle_context(
-                        200,
+                        20_000,
                         Network::BSV_Regtest,
                         &prev(),
                         &utxos,
@@ -998,7 +995,7 @@ mod tests {
             );
             assert!(unmined
                 .validate_unmined_with_chronicle_context(
-                    201,
+                    20_001,
                     Network::BSV_Regtest,
                     &prev(),
                     &utxos,
