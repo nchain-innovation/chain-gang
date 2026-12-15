@@ -683,6 +683,7 @@ impl fmt::Debug for Tx {
 
 /// What [`Tx::eval_input`] leaves after evaluating an input's scripts
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct InputEvaluation {
     /// The main stack
     pub stack: Stack,

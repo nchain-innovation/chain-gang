@@ -120,6 +120,31 @@ class ContextTxTest(unittest.TestCase):
         self.assertTrue(context.evaluate_core())
         self.assertEqual(context.get_stack().size(), 1)
 
+    def test_evaluate_is_false_when_stopped_early(self):
+        # Stopped before any signature is checked, so not a pass, even
+        # though what the unlocking script left looks true
+        fund, spend = self.spend()
+        for limit in (0, 35):
+            context = Context(tx=spend, index=0, prev_tx=fund, ip_limit=limit)
+            self.assertFalse(context.evaluate(quiet=True))
+        # A limit at or past the end runs it all
+        context = Context(tx=spend, index=0, prev_tx=fund, ip_limit=1_000)
+        self.assertTrue(context.evaluate())
+
+    def test_ip_limit_can_stop_inside_an_if(self):
+        # OP_1 OP_IF OP_1 OP_ENDIF, stopped before the inner OP_1
+        lock = Script([0x51, 0x63, 0x51, 0x68])
+        fund = Tx(version=1, tx_ins=[], tx_outs=[TxOut(amount=AMOUNT, script_pubkey=lock)])
+        spend = Tx(
+            version=1,
+            tx_ins=[TxIn(display_tx_hash(fund), 0, Script([]))],
+            tx_outs=[TxOut(amount=900, script_pubkey=Script([0x51]))],
+        )
+        context = Context(tx=spend, index=0, prev_tx=fund, ip_limit=2)
+        self.assertTrue(context.evaluate_core())
+        self.assertEqual(context.get_stack().size(), 0)
+        self.assertTrue(Context(tx=spend, index=0, prev_tx=fund).evaluate())
+
     def test_arguments_are_checked(self):
         fund, spend = self.spend()
         with self.assertRaises(ValueError):
@@ -130,6 +155,13 @@ class ContextTxTest(unittest.TestCase):
             Context(tx=spend, index=0, prev_tx=fund, script=self.lock)
         with self.assertRaises(ValueError):
             Context(tx=spend, index=0, prev_tx=fund, ip_start=1).evaluate_core()
+        # Nor can they be set afterwards
+        context = Context(tx=spend, index=0, prev_tx=fund)
+        with self.assertRaises(ValueError):
+            context.set_commands(self.lock)
+        with self.assertRaises(ValueError):
+            context.set_ip_start(1)
+        self.assertTrue(context.evaluate())
         # The wrong previous transaction, or input, is an evaluation failure
         self.assertFalse(Context(tx=spend, index=0, prev_tx=spend).evaluate(quiet=True))
         self.assertFalse(Context(tx=spend, index=1, prev_tx=fund).evaluate(quiet=True))

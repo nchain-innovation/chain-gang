@@ -28,8 +28,14 @@ class Context:
       signatures with different sighash flags can be checked in one script.
       ``evaluate()`` passes exactly when ``tx.validate`` would find the
       input's scripts valid. ``ip_limit`` stops evaluation at that byte offset
-      of the locking script, after the unlocking script has run;
-      ``ip_start`` is not supported.
+      of the locking script, after the unlocking script has run, and 0 stops
+      before it; ``evaluate_core()`` and ``get_stack()`` then show the stacks
+      there, and ``evaluate()`` is False, as the input has not been checked.
+      ``ip_start`` and ``set_commands()`` are not supported.
+
+    ``ip_limit`` is a byte offset into the script. In the first mode, 0 (or
+    None) means no limit; with a transaction, 0 stops before the locking
+    script and None means no limit.
     """
     def __init__(
         self,
@@ -94,6 +100,8 @@ class Context:
     def set_commands(self, script: Script) -> None:
         """ Set the commands
         """
+        if self._uses_tx():
+            raise ValueError("a transaction context runs the scripts of tx and prev_tx, so commands cannot be set")
         self.cmds = script.get_commands()
 
     def reset_stacks(self) -> None:
@@ -166,8 +174,13 @@ class Context:
         if not self.evaluate_core(quiet):
             return False
 
-        # A transaction context that ran to the end: Tx.validate's own checks
-        if self._uses_tx() and self._ran_to_end:
+        if self._uses_tx():
+            # Stopped at ip_limit: the input has not been checked
+            if not self._ran_to_end:
+                if not quiet:
+                    print("script_eval stopped at ip_limit; use evaluate_core() and get_stack() to inspect it")
+                return False
+            # Ran to the end: Tx.validate's own final-stack checks
             if self._final_error is not None:
                 if not quiet:
                     print(f"script_eval final stack '{self._final_error}'")
@@ -215,6 +228,8 @@ class Context:
         return self.stack.get_stack_hex()
 
     def set_ip_start(self, start: int) -> None:
+        if self._uses_tx():
+            raise ValueError("ip_start is not supported with a transaction context")
         self.ip_start = start
 
     def set_ip_limit(self, limit: int) -> None:

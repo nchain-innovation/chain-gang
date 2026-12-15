@@ -113,10 +113,13 @@ pub(crate) fn core_eval_with_memory_baseline<T: Checker>(
         )));
     }
 
+    // Set when evaluation stops at `break_at` rather than at the end
+    let mut stopped_at_break = false;
     'outer: while i < script.len() {
         if let Some(val) = break_at {
             // hit our breakpoint
             if i >= val {
+                stopped_at_break = true;
                 break;
             }
         }
@@ -1072,7 +1075,9 @@ pub(crate) fn core_eval_with_memory_baseline<T: Checker>(
         i = next_op(i, script);
     }
 
-    if !conditions.is_empty() {
+    // A script must close every IF by its end. Stopped at a breakpoint inside
+    // one, it has not ended, and the stacks so far are what the caller wants.
+    if !stopped_at_break && !conditions.is_empty() {
         return Err(ChainGangError::ScriptError("ENDIF missing".to_string()));
     }
 

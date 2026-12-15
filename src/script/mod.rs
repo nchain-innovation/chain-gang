@@ -262,6 +262,39 @@ mod tests {
         assert_eq!(stack[0], encode_num(3).unwrap());
     }
 
+    /// A breakpoint inside an IF returns the stacks so far (#29); a script
+    /// that ends with an IF open is still an error, breakpoint or not.
+    #[test]
+    fn eval_with_stack_can_stop_inside_an_if() {
+        use crate::script::op_codes::*;
+        let run = |script: &[u8], break_at| {
+            Script(script.to_vec()).eval_with_stack(
+                &mut TransactionlessChecker {},
+                NO_FLAGS,
+                None,
+                break_at,
+                None,
+                None,
+            )
+        };
+        // Stops before OP_3, after OP_1 OP_IF OP_2
+        let (stack, _, at) = run(&[OP_1, OP_IF, OP_2, OP_3, OP_ENDIF], Some(3)).unwrap();
+        assert_eq!(stack, vec![encode_num(2).unwrap()]);
+        assert_eq!(at, Some(3));
+        // Inside the branch that does not run
+        let (stack, _, _) = run(&[OP_0, OP_IF, OP_2, OP_ENDIF], Some(3)).unwrap();
+        assert!(stack.is_empty());
+
+        let unclosed = [OP_1, OP_IF, OP_2];
+        for break_at in [None, Some(3), Some(10)] {
+            let result = run(&unclosed, break_at);
+            assert!(
+                matches!(&result, Err(e) if e.to_string().contains("ENDIF missing")),
+                "{break_at:?}: {result:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_debug() {
         let mut script = Script::new();

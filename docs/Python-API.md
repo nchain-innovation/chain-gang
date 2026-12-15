@@ -94,7 +94,7 @@ The `Context` class is the environment in which bitcoin scripts are executed. Fo
 Context has the following properties:
 * `cmds` - the commands to execute
 * `ip_start` - the byte offset of where to start executing the script from (optional)
-* `ip_limit` - the number of commands to execute before stopping (optional)
+* `ip_limit` - the byte offset in the script at which to stop executing (optional). 0 or `None` means no limit, except with a transaction, where 0 stops before the locking script
 * `z` - the hash of the transaction
 * `tx_version` - optional transaction version for Chronicle opcodes and rules (optional)
 * `lock_script` - optional lock script for Chronicle two-phase eval when `tx_version > 1` (optional)
@@ -112,7 +112,7 @@ When `tx_version > 1` and `lock_script` are set, Chronicle **two-phase** unlock/
 
 ### Evaluating a transaction input
 
-With `z`, every `OP_CHECKSIG` checks its signature against that one message, so a script whose signatures use different sighash flags cannot pass. `Context(tx=..., index=..., prev_tx=...)` instead evaluates input `index` of `tx`, spending its output in `prev_tx`, exactly as `tx.validate([prev_tx])` does: the unlocking script, then the locking script, with each `OP_CHECKSIG` hashing `tx` for its own signature's sighash type and the amount being spent. `evaluate()` returns true exactly when `Tx.validate` finds the input's scripts valid; it does not check values or locktimes. `ip_limit` stops evaluation at that byte offset of the locking script, after the unlocking script has run, and 0 stops before it. `script`, `z`, `tx_version`, `lock_script` and `ip_start` cannot be given with `tx`.
+With `z`, every `OP_CHECKSIG` checks its signature against that one message, so a script whose signatures use different sighash flags cannot pass. `Context(tx=..., index=..., prev_tx=...)` instead evaluates input `index` of `tx`, spending its output in `prev_tx`, exactly as `tx.validate([prev_tx])` does: the unlocking script, then the locking script, with each `OP_CHECKSIG` hashing `tx` for its own signature's sighash type and the amount being spent. `evaluate()` returns true exactly when `Tx.validate` finds the input's scripts valid; it does not check values or locktimes. `ip_limit` stops evaluation at that byte offset of the locking script, after the unlocking script has run, and 0 stops before it; `evaluate_core()` and `get_stack()` then show the stacks there, including inside an `OP_IF` branch, and `evaluate()` returns false, as the input has not been checked. `script`, `z`, `tx_version`, `lock_script` and `ip_start` cannot be given with `tx`, and `set_commands()` and `set_ip_start()` raise `ValueError`.
 
 ```python
 from tx_engine import Context
