@@ -3,6 +3,7 @@ use std::io::Read;
 
 use crate::messages::{is_extmsg, Message, MessageHeader, MAX_PAYLOAD_SIZE};
 use crate::util::{ChainGangError, Serializable};
+use log::warn;
 
 /// Most bytes asked of the socket in one read.
 const SCRATCH_LEN: usize = 64 * 1024;
@@ -102,18 +103,41 @@ fn timeout_or_error<T>(e: io::Error) -> Result<Option<T>, ChainGangError> {
     }
 }
 
-/// Reads the next whole message, or `Ok(None)` if the reader timed out first.
+/// Reads the next whole message, or `Ok(None)` if the reader timed out first
+/// or the message was dropped for a bad checksum.
 ///
-/// After a timeout, call again: reading resumes where it stopped, and the
-/// bytes that arrived before the timeout are kept.
+/// After `Ok(None)`, call again: reading resumes where it stopped, and the
+/// bytes that arrived before a timeout are kept.
+///
+/// A message whose checksum is wrong is dropped and the connection kept, as
+/// the node does (`net_processing.cpp`, `ProcessMessages`): its bytes have
+/// all been read, so the stream is still in step. Any other error, such as a
+/// payload that does not parse, is returned.
 pub fn read_message(
     reader: &mut AtomicReader,
     magic: [u8; 4],
 ) -> Result<Option<Message>, ChainGangError> {
     match reader.read_frame(magic)? {
-        Some((header, payload)) => Message::from_payload(&header, payload).map(Some),
+        Some((header, payload)) => {
+            // read_frame has checked the payload's length
+            if let Err(e) = header.verify_checksum(&payload) {
+                warn!("Dropped a {} message: {e:?}", command_name(&header));
+                return Ok(None);
+            }
+            Message::parse_payload(&header, payload).map(Some)
+        }
         None => Ok(None),
     }
+}
+
+/// A header's command, for a log line
+fn command_name(header: &MessageHeader) -> String {
+    let command = header.message_command();
+    let end = command
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(command.len());
+    String::from_utf8_lossy(&command[..end]).into_owned()
 }
 
 #[cfg(test)]
@@ -440,6 +464,46 @@ mod test {
                 other => return other,
             }
         }
+    }
+
+    /// A message with a bad checksum is dropped and the next one read: the
+    /// node drops the message and keeps the connection (#316). Before, the
+    /// error ended the connection.
+    #[test]
+    fn a_bad_checksum_drops_the_message_not_the_connection() {
+        let mut wire = Vec::new();
+        Message::Ping(Ping { nonce: 1 })
+            .write(&mut wire, MAGIC)
+            .unwrap();
+        // The checksum is the header's last 4 bytes
+        wire[MessageHeader::SIZE - 1] ^= 1;
+        // An empty payload's checksum is checked too
+        wire.extend(header_only(crate::messages::commands::VERACK, MAGIC, 0));
+        Message::Ping(Ping { nonce: 2 })
+            .write(&mut wire, MAGIC)
+            .unwrap();
+        match first_result(wire) {
+            Ok(Some(Message::Ping(p))) => assert_eq!(p.nonce, 2),
+            other => panic!("expected the second ping, got {other:?}"),
+        }
+    }
+
+    /// A payload that does not parse still ends the read with an error
+    #[test]
+    fn a_payload_that_does_not_parse_is_an_error() {
+        // A ping's payload is 8 bytes
+        let payload = [0u8; 4];
+        let header = MessageHeader {
+            magic: MAGIC,
+            command: crate::messages::commands::PING,
+            payload_size: 4,
+            checksum: crate::util::sha256d(&payload).0[..4].try_into().unwrap(),
+            extended: None,
+        };
+        let mut wire = Vec::new();
+        header.write(&mut wire).unwrap();
+        wire.extend_from_slice(&payload);
+        assert!(first_result(wire).is_err());
     }
 
     #[test]
