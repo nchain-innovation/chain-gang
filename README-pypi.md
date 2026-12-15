@@ -47,6 +47,7 @@ Chronicle script rules apply when **`tx.version > 1`**. Use `version: 2` (or hig
 | Version-only (offline / mempool-style) | `Tx.validate(utxos)` |
 | Consensus at a known block height | `Tx.validate_at_height(utxos, block_height, network)` — `network` is `BSV_Mainnet`, `BSV_Testnet`, or `BSV_STN` |
 | Script debugger / partial eval | `Context(tx_version=2, lock_script=...)` |
+| Debug a transaction input as `validate` runs it | `Context(tx=..., index=..., prev_tx=...)` |
 
 See [docs/Chronicle.md](docs/Chronicle.md) for sighash routing, opcodes, two-phase evaluation, malleability rules, and script number limits.
 

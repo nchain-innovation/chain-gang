@@ -257,6 +257,61 @@ fn py_script_eval_two_phase_pystack(
     ))
 }
 
+/// `py_eval_input`'s result: the main and alt stacks, where evaluation
+/// stopped, whether it ran to the end, and the final-stack error
+type InputEvaluationTuple = (PyStack, PyStack, Option<usize>, bool, Option<String>);
+
+/// Evaluates input `index` of `tx`, spending its output in `prev_tx`, as
+/// `Tx.validate` does (`Tx::eval_input`): each `OP_CHECKSIG` hashes `tx` for
+/// its own signature's sighash type.
+///
+/// Returns the main and alt stacks, where in the locking script evaluation
+/// stopped if given `break_at`, whether it ran to the end, and the error the
+/// final-stack checks give, if any, when it did. A script error is raised.
+#[pyfunction]
+#[pyo3(signature = (tx, index, prev_tx, break_at=None))]
+fn py_eval_input(
+    tx: &PyTx,
+    index: usize,
+    prev_tx: &PyTx,
+    break_at: Option<usize>,
+) -> PyResult<InputEvaluationTuple> {
+    let tx = tx.as_tx()?;
+    let prev_tx = prev_tx.as_tx()?;
+    let Some(tx_in) = tx.inputs.get(index) else {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "index {index} is out of range for a transaction with {} inputs",
+            tx.inputs.len()
+        )));
+    };
+    if tx_in.prev_output.hash != prev_tx.hash() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "input {index} spends {}, not prev_tx {}",
+            tx_in.prev_output.hash.encode(),
+            prev_tx.hash().encode()
+        )));
+    }
+    let Some(prev_out) = prev_tx.outputs.get(tx_in.prev_output.index as usize) else {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "input {index} spends output {} of prev_tx, which has {} outputs",
+            tx_in.prev_output.index,
+            prev_tx.outputs.len()
+        )));
+    };
+    let evaluation = tx.eval_input(index, prev_out, break_at)?;
+    let (ran_to_end, final_error) = match evaluation.final_stack {
+        None => (false, None),
+        Some(result) => (true, result.err().map(|e| e.to_string())),
+    };
+    Ok((
+        PyStack::from_stack(evaluation.stack),
+        PyStack::from_stack(evaluation.alt_stack),
+        evaluation.stopped_at,
+        ran_to_end,
+        final_error,
+    ))
+}
+
 /// Return the transaction data prior to the hash function
 ///
 /// # Arguments
@@ -470,6 +525,7 @@ fn chain_gang(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_num_stack, m)?)?;
     m.add_function(wrap_pyfunction!(py_script_eval_pystack, m)?)?;
     m.add_function(wrap_pyfunction!(py_script_eval_two_phase_pystack, m)?)?;
+    m.add_function(wrap_pyfunction!(py_eval_input, m)?)?;
     // Script
     m.add_class::<PyScript>()?;
 

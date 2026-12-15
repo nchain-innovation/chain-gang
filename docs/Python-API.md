@@ -98,16 +98,33 @@ Context has the following properties:
 * `z` - the hash of the transaction
 * `tx_version` - optional transaction version for Chronicle opcodes and rules (optional)
 * `lock_script` - optional lock script for Chronicle two-phase eval when `tx_version > 1` (optional)
+* `tx`, `index`, `prev_tx` - a transaction, the index of one of its inputs and the transaction whose output it spends, to evaluate that input as `Tx.validate` does (optional; see below)
 * `stack` - main data stack
 * `alt_stack` - seconary stack
 
 Context has the following methods:
 
-* `__init__(self, script: Script, ip_start: int = None, ip_limit: int = None, z: bytes = None, tx_version: int = None, lock_script: Script = None)` - constructor
+* `__init__(self, script: Script, ip_start: int = None, ip_limit: int = None, z: bytes = None, tx_version: int = None, lock_script: Script = None, tx: Tx = None, index: int = None, prev_tx: Tx = None)` - constructor
 * `evaluate_core(self, quiet: bool = False) -> bool` - evaluates the script/cmds using the interpreter and returns the stacks (`stack`, `alt_stack`). If `quiet` is true, do not print exceptions
 * `evaluate(self, quiet: bool = False) -> bool` - executes the script and decode stack elements to numbers (`stack`, `alt_stack`). Checks `stack` is true on return. If `quiet` is true, do not print exceptions
 
 When `tx_version > 1` and `lock_script` are set, Chronicle **two-phase** unlock/lock evaluation runs. When `tx_version > 1` alone, Chronicle opcodes and relaxed clean-stack rules apply. Block-height activation is not applied in `Context`; use `Tx.validate_at_height()` for that — see [README.md#chronicle-upgrade](../README.md#chronicle-upgrade) and [Chronicle-Python.md](Chronicle-Python.md).
+
+### Evaluating a transaction input
+
+With `z`, every `OP_CHECKSIG` checks its signature against that one message, so a script whose signatures use different sighash flags cannot pass. `Context(tx=..., index=..., prev_tx=...)` instead evaluates input `index` of `tx`, spending its output in `prev_tx`, exactly as `tx.validate([prev_tx])` does: the unlocking script, then the locking script, with each `OP_CHECKSIG` hashing `tx` for its own signature's sighash type and the amount being spent. `evaluate()` returns true exactly when `Tx.validate` finds the input's scripts valid; it does not check values or locktimes. `ip_limit` stops evaluation at that byte offset of the locking script, after the unlocking script has run, and 0 stops before it. `script`, `z`, `tx_version`, `lock_script` and `ip_start` cannot be given with `tx`.
+
+```python
+from tx_engine import Context
+
+context = Context(tx=spend, index=0, prev_tx=fund)
+assert context.evaluate()
+print(context.get_stack())
+
+# Where the stack is once the unlocking script has run
+context = Context(tx=spend, index=0, prev_tx=fund, ip_limit=0)
+context.evaluate_core()
+```
 
 * `get_stack(self) -> Stack` - Return the `stack` as human readable
 * `get_altstack(self) -> Stack`-  Return the `alt_stack` as human readable

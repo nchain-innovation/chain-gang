@@ -128,7 +128,7 @@ pub use self::sigops::{
 };
 #[cfg(feature = "interface")]
 pub(crate) use self::tx::money_range;
-pub use self::tx::{Tx, MAX_SATOSHIS};
+pub use self::tx::{InputEvaluation, Tx, MAX_SATOSHIS};
 pub use self::tx_in::TxIn;
 pub use self::tx_out::TxOut;
 pub use self::version::{

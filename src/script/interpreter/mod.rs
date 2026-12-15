@@ -217,38 +217,7 @@ pub fn eval_two_phase<T: Checker>(
     checker: &mut T,
     flags: u32,
 ) -> Result<(), ChainGangError> {
-    let ctx_unlock = TwoPhaseEvalContext {
-        lock_script: lock,
-        phase: TwoPhasePhase::Unlock,
-    };
-    let (stack, unlock_alt_stack, _) = core_eval(
-        unlock,
-        checker,
-        flags,
-        None,
-        None,
-        None,
-        None,
-        Some(&ctx_unlock),
-    )?;
-
-    let ctx_lock = TwoPhaseEvalContext {
-        lock_script: lock,
-        phase: TwoPhasePhase::Lock,
-    };
-    let (stack, _, _) = core_eval_with_memory_baseline(
-        lock,
-        checker,
-        flags,
-        None,
-        None,
-        Some(stack),
-        None,
-        Some(&ctx_lock),
-        stack_usage(&unlock_alt_stack),
-    )?;
-
-    validate_final_stack(&stack, enforces_policy_rules(checker, flags))
+    eval_two_phase_with_stack(unlock, lock, checker, flags).map(|_| ())
 }
 
 /// Like [`eval_two_phase`], but returns the final main and alt stacks after validation.
@@ -258,6 +227,21 @@ pub fn eval_two_phase_with_stack<T: Checker>(
     checker: &mut T,
     flags: u32,
 ) -> Result<(Stack, Stack), ChainGangError> {
+    let (stack, alt_stack, _) = two_phase_stacks(unlock, lock, checker, flags, None)?;
+    check_final_stack(&stack, checker, flags)?;
+    Ok((stack, alt_stack))
+}
+
+/// The two phases of [`eval_two_phase`], without its final-stack check. The
+/// locking phase stops at byte offset `break_at` of the locking script, if
+/// given, and the offset it stopped at is returned with the stacks.
+pub(crate) fn two_phase_stacks<T: Checker>(
+    unlock: &[u8],
+    lock: &[u8],
+    checker: &mut T,
+    flags: u32,
+    break_at: Option<usize>,
+) -> Result<(Stack, Stack, Option<usize>), ChainGangError> {
     let ctx_unlock = TwoPhaseEvalContext {
         lock_script: lock,
         phase: TwoPhasePhase::Unlock,
@@ -277,18 +261,25 @@ pub fn eval_two_phase_with_stack<T: Checker>(
         lock_script: lock,
         phase: TwoPhasePhase::Lock,
     };
-    let (stack, alt_stack, _) = core_eval_with_memory_baseline(
+    core_eval_with_memory_baseline(
         lock,
         checker,
         flags,
         None,
-        None,
+        break_at,
         Some(stack),
         None,
         Some(&ctx_lock),
         stack_usage(&unlock_alt_stack),
-    )?;
+    )
+}
 
-    validate_final_stack(&stack, enforces_policy_rules(checker, flags))?;
-    Ok((stack, alt_stack))
+/// The checks a script's final stack must pass: not empty, true on top, and,
+/// where `checker` and `flags` apply the policy rules, nothing else on it.
+pub(crate) fn check_final_stack<T: Checker>(
+    stack: &Stack,
+    checker: &T,
+    flags: u32,
+) -> Result<(), ChainGangError> {
+    validate_final_stack(stack, enforces_policy_rules(checker, flags))
 }
