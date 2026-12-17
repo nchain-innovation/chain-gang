@@ -15,6 +15,10 @@ pub const INV_VECT_BLOCK: u32 = 2;
 pub const INV_VECT_FILTERED_BLOCK: u32 = 3;
 /// Hash of a block header. Indicates the reply should be a cmpctblock message.
 pub const INV_VECT_COMPACT_BLOCK: u32 = 4;
+/// Hash of a transaction in the node's dataref index. A `getdata` for it is
+/// answered with a `datareftx` message, or `notfound` (the node's
+/// `MSG_DATAREF_TX`).
+pub const INV_VECT_DATAREF_TX: u32 = 5;
 
 /// Inventory vector describing an object being requested or announced
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
@@ -65,5 +69,21 @@ mod tests {
         iv.write(&mut v).unwrap();
         assert!(v.len() == iv.size());
         assert!(InvVect::read(&mut Cursor::new(&v)).unwrap() == iv);
+    }
+
+    /// `GetDataMsg` in bitcoin-sv v1.2.3's `src/protocol.h`
+    #[test]
+    fn types_are_the_nodes() {
+        assert_eq!(
+            [
+                INV_VECT_ERROR,
+                INV_VECT_TX,
+                INV_VECT_BLOCK,
+                INV_VECT_FILTERED_BLOCK,
+                INV_VECT_COMPACT_BLOCK,
+                INV_VECT_DATAREF_TX,
+            ],
+            [0, 1, 2, 3, 4, 5]
+        );
     }
 }

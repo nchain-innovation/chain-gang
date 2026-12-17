@@ -348,6 +348,67 @@ Path helpers for account-level `xpub`:
 `HdWallet.scan_external_addresses(account, gap_limit, is_used)` scans receive addresses for a full HD wallet.
 
 
+## SPV: TscProof, MerklePath and Beef
+
+These check that transactions are in blocks, against merkle roots or block
+headers that the caller must take from headers it trusts, never from whoever
+sent the proof. Hashes and txids are hex in the usual reversed byte order.
+
+### TscProof
+A TSC merkle proof (BRC-10, with BRC-11's height target), as WhatsOnChain
+serves at `/tx/{txid}/proof/tsc`. Only branch proofs are supported.
+
+* `TscProof.from_json(json: str) -> TscProof` - Parse one proof in the JSON form
+* `TscProof.from_json_list(json: str) -> List[TscProof]` - Parse a WhatsOnChain response: one proof or a list of them
+* `TscProof.from_hex(hex: str) -> TscProof` - Parse the binary form
+* `to_json(self) -> str`, `to_hex(self) -> str` - Encode
+* `index` - The transaction's position in its block
+* `txid` - The proven transaction's txid
+* `compute_root(self) -> str` - The merkle root the proof gives
+* `verify(self, header: bytes, txid: Optional[str] = None)` - Check the proof against an 80-byte block header: its target must identify the header, and it must give the header's merkle root. Raises `ValueError` if not
+* `verify_merkle_root(self, merkle_root: str, txid: Optional[str] = None)` - Check only that the proof gives `merkle_root`
+
+Without `txid`, `verify` and `verify_merkle_root` prove only that the proof's
+own transaction is in the block: a proof of any transaction in that block
+passes. Give `txid` to prove that transaction.
+
+### MerklePath
+A BUMP (BRC-74): the merkle paths of one or more transactions in one block.
+
+* `MerklePath.from_hex(hex: str) -> MerklePath`, `MerklePath.from_json(json: str) -> MerklePath` - Parse, refusing a path whose transactions give different roots
+* `to_hex(self) -> str`, `to_json(self) -> str` - Encode
+* `block_height` - The height of the block
+* `txids(self) -> List[str]` - The transactions flagged as of interest
+* `compute_root(self, txid: str) -> str` - The merkle root the path gives for `txid`
+* `verify(self, txid: str, merkle_root: str)` - Check that the path gives `merkle_root` for `txid`. Raises `ValueError` if not
+
+### Beef
+A BEEF (BRC-62), its version 2 with txid-only entries (BRC-96), or Atomic BEEF (BRC-95).
+
+* `Beef.from_hex(hex: str) -> Beef` - Parse
+* `to_hex(self) -> str` - Encode
+* `txids(self) -> List[str]` - Its transactions, parents first
+* `bumps(self) -> List[MerklePath]` - Its BUMPs
+* `atomic_txid` - For Atomic BEEF, the subject's txid, else `None`
+* `verify(self, is_valid_root, verify_scripts=True, allow_txid_only=False, network="BSV_Mainnet", tip_height=None, median_time_past=None)` - Verify by SPV. Raises if it does not verify
+
+`is_valid_root(root: str, height: int) -> bool` must answer from headers the
+caller trusts. It is asked about every BUMP in the BEEF, whether or not a
+transaction uses it; an exception it raises is raised from `verify`. `verify`
+checks that:
+
+* the BEEF has at least one transaction;
+* each unmined transaction has inputs and spends only outputs of transactions before it, and no two transactions spend the same output;
+* each unmined transaction's outputs total no more than what it spends, whatever `verify_scripts` says;
+* with `verify_scripts`, its scripts pass in policy mode against its parents' outputs, each parent in the era of its block on `network`;
+* it could be mined in the block after `tip_height`: its lock time is final there (a time lock needs `median_time_past`), and any coinbase it spends is 100 blocks deep. This is stricter than the node, which keeps a valid non-final transaction until it is final. With no `tip_height`, the next block is the one after the highest BUMP, and at least the network's Chronicle height;
+* a txid-only entry is an error unless `allow_txid_only`;
+* for Atomic BEEF, every transaction is an ancestor of the subject.
+
+Nothing in a BEEF shows that an output has not already been spent on the chain.
+Reading a BUMP or BEEF can take some 45 times the input's size in memory, so
+cap the size of one received from others.
+
 ## Interface Factory
 The InterfaceFactory is class for creating interfaces to the BSV blockchain (`BlockchainInterface`).
 
@@ -379,6 +440,11 @@ BlockchainInterface class has the following methods:
 ### WoC Interface
 The `WoCInterface` is a `BlockchainInterface` that communicates with the WhatsOnChain API. 
 Note that if you are using this you will need to install the python library `requests`.
+
+`tx_engine.interface.woc.get_verified_merkle_proof(tx_id: str, merkle_root: str, testnet: bool = True) -> TscProof`
+fetches WhatsOnChain's TSC proofs of `tx_id` and returns one that proves `tx_id`
+under `merkle_root`, which must come from block headers the caller trusts, not
+from WhatsOnChain. It raises `ValueError` if there is no such proof.
 
 ### Mock Interface 
 The `Mock Interface` is a `BlockchainInterface` that is used for unit testing.

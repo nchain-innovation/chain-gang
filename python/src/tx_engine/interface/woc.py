@@ -6,6 +6,7 @@ Python package can reach WhatsOnChain without the Rust `interface` feature.
 Keep the endpoint paths and the network -> main/test/stn mapping in sync across
 both when either changes.
 """
+import json
 import logging
 import time
 from typing import Optional, Dict
@@ -190,6 +191,31 @@ def get_merkle_proof(tx_id: str, testnet: bool = True):
     """ This endpoint retrieves the merkle tree info for a given confirmed tx
     """
     return get_response(f"{get_url(testnet)}/tx/{tx_id}/proof/tsc")
+
+
+def get_verified_merkle_proof(tx_id: str, merkle_root: str, testnet: bool = True):
+    """ Fetches the TSC merkle proof of a confirmed tx and checks that it
+    proves `tx_id` under `merkle_root` (hex). The merkle root must come from
+    block headers the caller trusts, not from WhatsOnChain. Returns the
+    `TscProof`; raises ValueError if WhatsOnChain gives no proof, or none
+    that verifies.
+    """
+    from tx_engine.tx_engine import TscProof
+    response = get_merkle_proof(tx_id, testnet)
+    if not response:
+        raise ValueError(f"No TSC proof for {tx_id}")
+    errors = []
+    for proof in TscProof.from_json_list(json.dumps(response)):
+        # TscProof.txid is lowercase hex
+        if proof.txid != tx_id.lower():
+            errors.append(f"proof is for {proof.txid}")
+            continue
+        try:
+            proof.verify_merkle_root(merkle_root)
+            return proof
+        except ValueError as e:
+            errors.append(str(e))
+    raise ValueError(f"No TSC proof of {tx_id} under {merkle_root}: {'; '.join(errors)}")
 
 
 def broadcast_tx(transaction: str, testnet: bool = True):

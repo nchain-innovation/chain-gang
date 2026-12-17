@@ -11,6 +11,7 @@ pub mod messages;
 pub mod network;
 pub mod peer;
 pub mod script;
+pub mod spv;
 pub mod transaction;
 pub mod util;
 pub mod wallet;
