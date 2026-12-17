@@ -1339,9 +1339,10 @@ mod tests {
     fn interpreter_script_codes(lock_script: &[u8], checks: usize) -> Vec<Vec<u8>> {
         let mut script = Script::new();
         for _ in 0..checks {
-            // Any non-empty signature carrying FORKID, so nothing is removed
-            // from the script code as a pre-fork signature would be.
-            script.append_data(&[0x30, SIGHASH_ALL | SIGHASH_FORKID]);
+            // Any DER signature carrying FORKID, so nothing is removed from
+            // the script code as a pre-fork signature would be. LOW_S reads
+            // the DER before the checker is asked.
+            script.append_data(&[0x30, 6, 2, 1, 1, 2, 1, 1, SIGHASH_ALL | SIGHASH_FORKID]);
         }
         script.append(OP_CODESEPARATOR);
         script.append_slice(lock_script);

@@ -5,7 +5,10 @@ use crate::messages::sigops::{
 };
 use crate::messages::{BlockHeader, OutPoint, Payload, Tx, TxOut, MAX_SATOSHIS};
 use crate::network::Network;
-use crate::script::Script;
+use crate::script::{
+    Script, SEQUENCE_LOCKTIME_DISABLE_FLAG, SEQUENCE_LOCKTIME_GRANULARITY, SEQUENCE_LOCKTIME_MASK,
+    SEQUENCE_LOCKTIME_TYPE_FLAG,
+};
 use crate::util::{bounded_capacity, sha256d, var_int, ChainGangError, Hash256, Serializable};
 use linked_hash_map::LinkedHashMap;
 use std::collections::{HashMap, HashSet};
@@ -34,6 +37,45 @@ const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 /// The sequence number that makes an input ignore the lock time (the node's
 /// `CTxIn::SEQUENCE_FINAL`)
 const SEQUENCE_FINAL: u32 = 0xffff_ffff;
+
+/// Blocks before a coinbase output can be spent, as the node's
+/// `COINBASE_MATURITY`
+pub const COINBASE_MATURITY: i32 = 100;
+
+/// What the node's UTXO set records about a spent output beside the output
+/// itself, for [`Block::validate_with_coins`]: where it was created
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Coin {
+    /// The height of the block that created the output
+    pub height: i32,
+    /// Whether a coinbase created it. Such an output can be spent only
+    /// [`COINBASE_MATURITY`] blocks later.
+    pub coinbase: bool,
+    /// The median time past of the block before the one that created the
+    /// output, which a BIP68 time lock counts from (the node's
+    /// `GetAncestor(height - 1)->GetMedianTimePast()`). Needed only for an
+    /// input with a time lock, and only where `prev_headers` does not reach
+    /// back to that block.
+    pub median_time_past: Option<u32>,
+}
+
+impl Coin {
+    /// A coin created at `height`, by a coinbase or not
+    pub fn new(height: i32, coinbase: bool) -> Self {
+        Coin {
+            height,
+            coinbase,
+            median_time_past: None,
+        }
+    }
+
+    /// Sets [`Coin::median_time_past`]
+    pub fn with_median_time_past(mut self, median_time_past: u32) -> Self {
+        self.median_time_past = Some(median_time_past);
+        self
+    }
+}
 
 fn bad(msg: impl Into<String>) -> ChainGangError {
     ChainGangError::BadData(msg.into())
@@ -138,8 +180,9 @@ impl Block {
     /// `prev_hash` links to `prev_headers`, that the timestamp is not too far
     /// in the future (network time), the block size limit (node
     /// configuration), coinbase maturity for outputs from earlier blocks,
-    /// and BIP68 relative lock times (both need the height each spent output
-    /// was created at).
+    /// and BIP68 relative lock times. Those last two need the height each
+    /// spent output was created at: [`Block::validate_with_coins`] checks
+    /// them.
     pub fn validate(
         &self,
         height: i32,
@@ -206,6 +249,7 @@ impl Block {
             utxos,
             pregenesis_outputs,
             None,
+            None,
         )
     }
 
@@ -228,6 +272,82 @@ impl Block {
             utxos,
             pregenesis_outputs,
             Some(context),
+            None,
+        )
+    }
+
+    /// Checks everything [`Block::validate`] checks, and coinbase maturity
+    /// and BIP68 relative lock times, which need `coins`: where each spent
+    /// output was created.
+    ///
+    /// `coins` must hold a [`Coin`] for every output the block spends from an
+    /// earlier block; outputs created in the block itself have its height.
+    /// Then, as the node's `ConnectBlock`:
+    ///
+    /// - a coinbase output may be spent only [`COINBASE_MATURITY`] blocks
+    ///   after the block that created it
+    ///   (`bad-txns-premature-spend-of-coinbase`);
+    /// - from the network's [`Network::csv_height`] and before Genesis, the
+    ///   sequence number of each input of a version 2 or later transaction is
+    ///   a relative lock time (BIP68), unless its top bit is set, and the
+    ///   block must meet them (`bad-txns-nonfinal`). A height lock of `n`
+    ///   blocks is met from `n` blocks after the coin's; a time lock of `n`
+    ///   units from `n * 512` seconds after the median time past of the block
+    ///   before the coin's, measured against the median time past of
+    ///   `prev_headers`. That earlier median time past comes from
+    ///   `prev_headers` if they reach back to it, or else from
+    ///   [`Coin::median_time_past`], and the block is rejected if neither has
+    ///   it.
+    ///
+    /// `context` selects the script rules, as in
+    /// [`Block::validate_with_chronicle_context`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_with_coins(
+        &self,
+        height: i32,
+        network: Network,
+        prev_headers: &[BlockHeader],
+        utxos: &LinkedHashMap<OutPoint, TxOut>,
+        pregenesis_outputs: &HashSet<OutPoint>,
+        coins: &HashMap<OutPoint, Coin>,
+        context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
+    ) -> Result<(), ChainGangError> {
+        self.header.check_proof_of_work(network)?;
+        self.validate_unmined_with_coins(
+            height,
+            network,
+            prev_headers,
+            utxos,
+            pregenesis_outputs,
+            coins,
+            context,
+        )
+    }
+
+    /// [`Block::validate_with_coins`] without the proof of work, for a block
+    /// that is not mined yet (see [`Block::validate_unmined`])
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_unmined_with_coins(
+        &self,
+        height: i32,
+        network: Network,
+        prev_headers: &[BlockHeader],
+        utxos: &LinkedHashMap<OutPoint, TxOut>,
+        pregenesis_outputs: &HashSet<OutPoint>,
+        coins: &HashMap<OutPoint, Coin>,
+        context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
+    ) -> Result<(), ChainGangError> {
+        if let Some(context) = context {
+            check_context_height(height, context)?;
+        }
+        self.validate_body(
+            height,
+            network,
+            prev_headers,
+            utxos,
+            pregenesis_outputs,
+            context,
+            Some(coins),
         )
     }
 
@@ -248,10 +368,13 @@ impl Block {
             utxos,
             pregenesis_outputs,
             context,
+            None,
         )
     }
 
-    /// Everything [`Block::validate`] checks except the proof of work
+    /// Everything [`Block::validate`] checks except the proof of work, and
+    /// with `coins`, coinbase maturity and BIP68
+    #[allow(clippy::too_many_arguments)]
     fn validate_body(
         &self,
         height: i32,
@@ -260,6 +383,7 @@ impl Block {
         utxos: &LinkedHashMap<OutPoint, TxOut>,
         pregenesis_outputs: &HashSet<OutPoint>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
+        coins: Option<&HashMap<OutPoint, Coin>>,
     ) -> Result<(), ChainGangError> {
         // The median time past needs the 11 headers before the block, or all
         // of them nearer the start of the chain.
@@ -465,7 +589,26 @@ impl Block {
         let count_p2sh = !use_genesis_rules && p2sh_active;
         let mut block_sigops = legacy_sigops.first().copied().unwrap_or(0);
         let mut fees: i128 = 0;
+        // ConnectBlock enforces BIP68 from the CSV height, and only before
+        // Genesis (StandardNonFinalVerifyFlags), for the block's own era.
+        let enforce_bip68 = height >= network.csv_height() && !use_genesis_rules;
         for (i, txn) in self.txns.iter().enumerate().skip(1) {
+            // Where each spent output was created. ConnectBlock checks the
+            // sequence locks first, before the sigops.
+            let spent_coins = match coins {
+                Some(coins) => {
+                    let spent_coins = txn
+                        .inputs
+                        .iter()
+                        .map(|input| spent_coin(&input.prev_output, height, &position, coins))
+                        .collect::<Result<Vec<Coin>, _>>()?;
+                    if enforce_bip68 && txn.version >= 2 {
+                        check_sequence_locks(txn, &spent_coins, height, prev_headers, median)?;
+                    }
+                    Some(spent_coins)
+                }
+                None => None,
+            };
             // ConnectBlock counts sigops again with P2SH redeem scripts,
             // before it runs the scripts. An input missing from utxos is
             // left to the transaction checks below to report.
@@ -484,6 +627,17 @@ impl Block {
                 check_sigops(sigops)?;
                 block_sigops += sigops;
                 check_block_sigops(block_sigops)?;
+            }
+            // CheckTxInputs, before the scripts
+            for coin in spent_coins.iter().flatten() {
+                if coin.coinbase && height - coin.height < COINBASE_MATURITY {
+                    return Err(bad(format!(
+                        "Spends a coinbase output from height {} at depth {} \
+                         (bad-txns-premature-spend-of-coinbase)",
+                        coin.height,
+                        height - coin.height
+                    )));
+                }
             }
             // A block is held to consensus, not to the node's mempool policy.
             if let Some(context) = context {
@@ -559,6 +713,109 @@ pub(crate) fn is_final(tx: &Tx, height: i32, cutoff: u32) -> bool {
     tx.inputs
         .iter()
         .all(|input| input.sequence == SEQUENCE_FINAL)
+}
+
+/// The coin `prev` spends: from `coins`, or for an output created earlier in
+/// the block (in `position`), a non-coinbase coin at the block's height
+fn spent_coin(
+    prev: &OutPoint,
+    height: i32,
+    position: &HashMap<&Hash256, usize>,
+    coins: &HashMap<OutPoint, Coin>,
+) -> Result<Coin, ChainGangError> {
+    if position.contains_key(&prev.hash) {
+        return Ok(Coin::new(height, false));
+    }
+    let coin = coins.get(prev).copied().ok_or_else(|| {
+        bad(format!(
+            "No coin for {:?}:{}, so its maturity and sequence lock cannot be checked",
+            prev.hash, prev.index
+        ))
+    })?;
+    if coin.height > height {
+        return Err(bad(format!(
+            "A coin for {:?}:{} created at height {}, after the block's height {height}",
+            prev.hash, prev.index, coin.height
+        )));
+    }
+    // No block is below the genesis block, and a negative height would
+    // overflow the depth and median time calculations
+    if coin.height < 0 {
+        return Err(bad(format!(
+            "A coin for {:?}:{} created at negative height {}",
+            prev.hash, prev.index, coin.height
+        )));
+    }
+    Ok(coin)
+}
+
+/// The median time past a BIP68 time lock on `coin` counts from: that of
+/// the block at `max(coin.height - 1, 0)`, as the node's
+/// `CalculateSequenceLocks`. From `prev_headers`, which end at `height - 1`,
+/// where they hold that block and enough before it, or else from the coin.
+fn coin_median_time_past(
+    coin: &Coin,
+    height: i32,
+    prev_headers: &[BlockHeader],
+) -> Result<u32, ChainGangError> {
+    let target = (coin.height - 1).max(0);
+    let back = usize::try_from(height - 1 - target).unwrap_or(usize::MAX);
+    if let Some(end) = prev_headers.len().checked_sub(back) {
+        let needed = usize::try_from(target)
+            .unwrap_or(0)
+            .saturating_add(1)
+            .min(11);
+        if end >= needed {
+            if let Some(mtp) = median_time_past(&prev_headers[..end]) {
+                return Ok(mtp);
+            }
+        }
+    }
+    coin.median_time_past.ok_or_else(|| {
+        bad(format!(
+            "A time lock needs the median time past of block {target}, which \
+             prev_headers do not reach: set Coin::median_time_past"
+        ))
+    })
+}
+
+/// BIP68, as the node's `SequenceLocks`: the latest height and time the
+/// inputs' relative locks need must both be before the block, the time
+/// measured against the median time past of `prev_headers`.
+fn check_sequence_locks(
+    txn: &Tx,
+    spent_coins: &[Coin],
+    height: i32,
+    prev_headers: &[BlockHeader],
+    median: Option<u32>,
+) -> Result<(), ChainGangError> {
+    // As nLockTime, the last height and time at which the transaction is
+    // not yet valid
+    let mut min_height: i64 = -1;
+    let mut min_time: i64 = -1;
+    for (input, coin) in txn.inputs.iter().zip(spent_coins) {
+        let sequence = input.sequence;
+        if sequence & SEQUENCE_LOCKTIME_DISABLE_FLAG != 0 {
+            continue;
+        }
+        let value = i64::from(sequence & SEQUENCE_LOCKTIME_MASK);
+        if sequence & SEQUENCE_LOCKTIME_TYPE_FLAG != 0 {
+            let coin_time = i64::from(coin_median_time_past(coin, height, prev_headers)?);
+            min_time = min_time.max(coin_time + (value << SEQUENCE_LOCKTIME_GRANULARITY) - 1);
+        } else {
+            min_height = min_height.max(i64::from(coin.height) + value - 1);
+        }
+    }
+    let block_time = i64::from(median.unwrap_or(0));
+    if min_height >= i64::from(height) || min_time >= block_time {
+        return Err(bad(format!(
+            "Transaction's sequence locks need height {} and time {}, \
+             the block is at {height} and {block_time} (bad-txns-nonfinal)",
+            min_height + 1,
+            min_time + 1
+        )));
+    }
+    Ok(())
 }
 
 /// The Chronicle context must be for the block's own height

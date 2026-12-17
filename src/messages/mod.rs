@@ -82,6 +82,7 @@ mod protoconf;
 mod reject;
 mod send_cmpct;
 mod sigops;
+mod standard;
 mod streamack;
 mod tx;
 #[cfg(test)]
@@ -93,8 +94,9 @@ mod version;
 pub use self::addr::Addr;
 pub(crate) use self::block::is_final;
 pub use self::block::{
-    Block, MAX_COINBASE_SCRIPTSIG_SIZE, MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS,
-    MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS, MIN_COINBASE_SCRIPTSIG_SIZE,
+    Block, Coin, COINBASE_MATURITY, MAX_COINBASE_SCRIPTSIG_SIZE,
+    MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS, MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS,
+    MIN_COINBASE_SCRIPTSIG_SIZE,
 };
 pub use self::block_header::BlockHeader;
 pub use self::block_locator::{BlockLocator, NO_HASH_STOP};
@@ -121,11 +123,17 @@ pub use self::out_point::{OutPoint, COINBASE_OUTPOINT_HASH, COINBASE_OUTPOINT_IN
 pub use self::ping::Ping;
 pub use self::reject::{
     Reject, REJECT_CHECKPOINT, REJECT_DUPLICATE, REJECT_DUST, REJECT_INSUFFICIENT_FEE,
-    REJECT_INVALID, REJECT_MALFORMED, REJECT_NONSTANDARD, REJECT_OBSOLETE,
+    REJECT_INVALID, REJECT_MALFORMED, REJECT_NONSTANDARD, REJECT_OBSOLETE, REJECT_RATE_EXCEEDED,
+    REJECT_SOFT_CONSENSUS_FREEZE, REJECT_STREAM_SETUP, REJECT_TOOBUSY,
 };
 pub use self::send_cmpct::SendCmpct;
 pub use self::sigops::{
     MAX_BLOCK_SIGOPS_PER_MB_BEFORE_GENESIS, MAX_TX_SIGOPS_COUNT_BEFORE_GENESIS,
+};
+pub use self::standard::{
+    output_type, OutputType, StandardPolicy, DEFAULT_MAX_TX_SIZE_POLICY_AFTER_GENESIS,
+    DUST_THRESHOLD, MAX_SCRIPT_SIG_SIZE_POLICY_BEFORE_GENESIS, MAX_STANDARD_MULTISIG_KEYS,
+    MAX_TX_SIZE_POLICY_BEFORE_GENESIS,
 };
 #[cfg(feature = "interface")]
 pub(crate) use self::tx::money_range;
@@ -133,8 +141,8 @@ pub use self::tx::{Tx, MAX_SATOSHIS};
 pub use self::tx_in::TxIn;
 pub use self::tx_out::TxOut;
 pub use self::version::{
-    Version, MIN_SUPPORTED_PROTOCOL_VERSION, NODE_BITCOIN_CASH, NODE_NETWORK, NODE_NONE,
-    PROTOCOL_VERSION, UNKNOWN_IP,
+    Version, MIN_SUPPORTED_PROTOCOL_VERSION, NODE_BITCOIN_CASH, NODE_BLOOM, NODE_GETUTXO,
+    NODE_NETWORK, NODE_NONE, NODE_XTHIN, PROTOCOL_VERSION, UNKNOWN_IP,
 };
 
 pub use self::authch::Authch;
