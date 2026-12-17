@@ -4,7 +4,10 @@
 import unittest
 
 from tx_engine import Script, Context, p2pkh_script, hash160
-from tx_engine.engine.op_codes import OP_PUSHDATA4, OP_DUP, OP_HASH160
+from tx_engine.engine.op_codes import (
+    OP_PUSHDATA4, OP_DUP, OP_HASH160, OP_NOP1, OP_NOP9, OP_NOP10, OP_INVALIDOPCODE,
+)
+from tx_engine.engine.op_code_names import OP_CODE_NAMES
 
 
 class ScriptTest(unittest.TestCase):
@@ -238,6 +241,46 @@ class ScriptTest(unittest.TestCase):
         s = Script()
         s.append_big_integer(2**2100)
         self.assertEqual(s.get_commands()[:3], bytes([0x4D, 7, 1]))
+
+    def test_every_opcode_byte_round_trips_through_text(self):
+        # Unnamed opcodes used to print as decimal numbers, which parse back
+        # as number pushes
+        for byte in range(256):
+            if 1 <= byte <= OP_PUSHDATA4:
+                continue
+            text = str(Script(bytes([byte])))
+            self.assertEqual(Script.parse_string(text).get_commands(), bytes([byte]), text)
+
+    def test_reserved_and_spare_nops_by_name(self):
+        self.assertEqual((OP_NOP1, OP_NOP9, OP_NOP10, OP_INVALIDOPCODE), (0xB0, 0xB8, 0xB9, 0xFF))
+        # Every name a script prints has a Python constant, so OP_CODE_NAMES
+        # names every byte the Rust printer names
+        for byte in range(256):
+            if 1 <= byte <= OP_PUSHDATA4:
+                continue
+            text = str(Script(bytes([byte])))
+            if not text.startswith("OP_UNKNOWN"):
+                self.assertEqual(OP_CODE_NAMES.get(byte), text, hex(byte))
+        script = Script.parse_string("OP_NOP1 OP_NOP9 OP_NOP10 OP_RESERVED OP_UNKNOWN200 OP_1")
+        self.assertEqual(script.get_commands(), bytes([0xB0, 0xB8, 0xB9, 0x50, 0xC8, 0x51]))
+        self.assertEqual(str(script), "OP_NOP1 OP_NOP9 OP_NOP10 OP_RESERVED OP_UNKNOWN200 OP_1")
+        with self.assertRaises(ValueError):
+            Script.parse_string("OP_UNKNOWN81")
+
+    def test_truncated_push_text_does_not_parse(self):
+        # A script that ends part-way through a push used to print its tail as
+        # decimal numbers: 05 01 02 printed as "5 1 2", which parsed as OP_5 OP_1 OP_2
+        for raw, text in [
+            ("050102", "TRUNCATED:0x050102"),
+            ("02", "TRUNCATED:0x02"),
+            ("4c0501", "TRUNCATED:0x4c0501"),
+            ("4d0200aa", "TRUNCATED:0x4d0200aa"),
+            ("4e010000", "TRUNCATED:0x4e010000"),
+            ("93024c", "OP_ADD TRUNCATED:0x024c"),
+        ]:
+            self.assertEqual(str(Script([bytes.fromhex(raw)])), text)
+            with self.assertRaises(ValueError):
+                Script.parse_string(text)
 
 
 if __name__ == "__main__":

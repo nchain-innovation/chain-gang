@@ -137,6 +137,7 @@ impl MessageHeader {
     /// advertised protoconf limit (`net_processing.cpp`), which `Peer` sets
     /// to `default_max`, so it never needs more.
     ///
+    /// [`MAX_BLOCK_PAYLOAD_SIZE`]: messages::MAX_BLOCK_PAYLOAD_SIZE
     /// [`MAX_TX_PAYLOAD_SIZE`]: messages::MAX_TX_PAYLOAD_SIZE
     /// [`MAX_GETBLOCKTXN_PAYLOAD_SIZE`]: messages::MAX_GETBLOCKTXN_PAYLOAD_SIZE
     /// [`MAX_PROTOCONF_PAYLOAD_SIZE`]: messages::MAX_PROTOCONF_PAYLOAD_SIZE
@@ -301,6 +302,35 @@ mod tests {
             assert_eq!(v.len(), len);
             assert_eq!(MessageHeader::read(&mut Cursor::new(&v)).unwrap(), h);
         }
+    }
+
+    /// Only a command that starts with all six bytes of `extmsg` is
+    /// extended: one that starts `extms` and goes on otherwise is a plain
+    /// 24-byte header
+    #[test]
+    fn a_command_starting_extms_but_not_extmsg_is_not_extended() {
+        for command in [
+            *b"extms\0\0\0\0\0\0\0",
+            *b"extmsa\0\0\0\0\0\0",
+            *b"extmsG\0\0\0\0\0\0",
+        ] {
+            assert!(!is_extmsg(&command), "{command:?}");
+            let h = MessageHeader {
+                command,
+                payload_size: 3,
+                ..Default::default()
+            };
+            let mut v = Vec::new();
+            h.write(&mut v).unwrap();
+            assert_eq!(v.len(), MessageHeader::SIZE);
+            // Followed by bytes that would be an extended header's fields:
+            // the header ends after 24 bytes and does not read them
+            v.extend([0xff; MessageHeader::EXTENDED_SIZE - MessageHeader::SIZE]);
+            let mut c = Cursor::new(&v);
+            assert_eq!(MessageHeader::read(&mut c).unwrap(), h);
+            assert_eq!(c.position(), MessageHeader::SIZE as u64);
+        }
+        assert!(is_extmsg(b"extmsg\0\0\0\0\0\0"));
     }
 
     #[test]

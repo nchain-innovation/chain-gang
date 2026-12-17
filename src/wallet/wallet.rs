@@ -1,5 +1,5 @@
 use k256::ecdsa::{SigningKey, VerifyingKey};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     messages::Tx,
@@ -14,7 +14,9 @@ use crate::{
         sighash::{sighash, sighash_checksig_index, uses_constant_digest, SigHashCache},
     },
     util::{hash160, ChainGangError, Hash256},
-    wallet::base58_checksum::{decode_base58_checksum_zeroizing, encode_base58_checksum},
+    wallet::base58_checksum::{
+        decode_base58_checksum_zeroizing, encode_base58_checksum, encode_base58_checksum_zeroizing,
+    },
 };
 
 /// WIF version byte prefix for mainnet private keys.
@@ -49,15 +51,14 @@ pub fn encode_wif(
     network: Network,
     compressed: bool,
 ) -> Result<String, ChainGangError> {
-    Ok(encode_wif_bytes(
-        &private_key.to_bytes(),
-        wif_prefix(network)?,
-        compressed,
-    ))
+    // The key's bytes are wiped when dropped, as is every copy made on the
+    // way to the string
+    let key = Zeroizing::new(private_key.to_bytes());
+    Ok(encode_wif_bytes(&key, wif_prefix(network)?, compressed))
 }
 
-/// Encodes 32 private-key bytes as WIF under `prefix`. The copy made on the
-/// way is wiped when dropped.
+/// Encodes 32 private-key bytes as WIF under `prefix`. The copies made on
+/// the way are wiped when dropped.
 pub(crate) fn encode_wif_bytes(key: &[u8], prefix: u8, compressed: bool) -> String {
     let mut bytes = Zeroizing::new(Vec::with_capacity(34));
     bytes.push(prefix);
@@ -65,7 +66,7 @@ pub(crate) fn encode_wif_bytes(key: &[u8], prefix: u8, compressed: bool) -> Stri
     if compressed {
         bytes.push(0x01);
     }
-    encode_base58_checksum(&bytes)
+    encode_base58_checksum_zeroizing(&bytes)
 }
 
 /// Decodes a WIF string into its network, signing key and whether the key's
@@ -114,6 +115,49 @@ pub fn decode_wif(wif: &str) -> Result<(Network, SigningKey, bool), ChainGangErr
 pub fn wif_to_network_and_private_key(wif: &str) -> Result<(Network, SigningKey), ChainGangError> {
     let (network, private_key, _) = decode_wif(wif)?;
     Ok((network, private_key))
+}
+
+/// Decodes a WIF string into its network and private key bytes, which are
+/// wiped when dropped.
+///
+/// For callers that sign with [`crate::util::ecdsa`] and so hold no `k256`
+/// key. The wrapper is [`crate::util::Zeroizing`], so they need no `zeroize`
+/// dependency to store it either. Like [`wif_to_network_and_private_key`], it drops whether the key is
+/// compressed; [`crate::util::ecdsa::public_key`] gives the compressed public
+/// key.
+///
+/// ```rust
+/// use chain_gang::util::{ecdsa, Zeroizing};
+/// use chain_gang::wallet::wif_to_network_and_private_key_bytes;
+///
+/// struct Signer {
+///     key: Zeroizing<[u8; 32]>,
+/// }
+///
+/// let wif = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+/// let (_network, key) = wif_to_network_and_private_key_bytes(wif).unwrap();
+/// let signer = Signer { key };
+/// let signature = ecdsa::sign_buffer(&signer.key, b"payload").unwrap();
+/// let public_key = ecdsa::public_key(&signer.key).unwrap();
+/// assert!(ecdsa::verify_buffer(&public_key, b"payload", &signature));
+/// ```
+pub fn wif_to_network_and_private_key_bytes(
+    wif: &str,
+) -> Result<(Network, Zeroizing<[u8; 32]>), ChainGangError> {
+    let (network, private_key) = wif_to_network_and_private_key(wif)?;
+    Ok((network, private_key_bytes(&private_key)))
+}
+
+/// `key`'s scalar as bytes, in a buffer wiped on drop. The `FieldBytes` that
+/// `SigningKey::to_bytes` returns is wiped here before it goes out of scope,
+/// and the bytes are copied straight into the `Zeroizing` buffer rather than
+/// moved through an intermediate array.
+fn private_key_bytes(key: &SigningKey) -> Zeroizing<[u8; 32]> {
+    let mut field_bytes = key.to_bytes();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&field_bytes);
+    field_bytes.as_mut_slice().zeroize();
+    out
 }
 
 /// Converts a compressed or uncompressed public key into a P2PKH address for `network`.
@@ -218,6 +262,10 @@ pub struct Wallet {
 
 impl Wallet {
     /// Creates a wallet from a WIF-encoded private key.
+    ///
+    /// Testnet, STN and regtest share one WIF version byte (0xef), so a WIF
+    /// for any of them gives a [`Network::BSV_Testnet`] wallet. Set
+    /// [`Wallet::network`] afterwards for STN or regtest.
     pub fn from_wif(wif_key: &str) -> Result<Self, ChainGangError> {
         let (network, private_key, compressed) = decode_wif(wif_key)?;
         let public_key = *private_key.verifying_key();
@@ -319,8 +367,7 @@ impl Wallet {
         sighash_flags: u8,
     ) -> Result<Vec<u8>, ChainGangError> {
         // Get private key
-        let private_key_as_bytes: zeroize::Zeroizing<[u8; 32]> =
-            zeroize::Zeroizing::new(self.private_key.to_bytes().into());
+        let private_key_as_bytes = private_key_bytes(&self.private_key);
         let signature = generate_signature(&private_key_as_bytes, &sighash, sighash_flags)?;
         Ok(signature)
     }
@@ -464,6 +511,30 @@ mod tests {
             encode_wif(&key, Network::BSV_Mainnet, false).unwrap(),
             "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf"
         );
+    }
+
+    /// The byte form gives the same key and network as the `SigningKey`
+    /// form, compressed or not, and its public key is the wallet's.
+    #[test]
+    fn wif_to_bytes_matches_signing_key() {
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        for wif in [
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
+            "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf",
+        ] {
+            let (network, bytes) = wif_to_network_and_private_key_bytes(wif).unwrap();
+            assert_eq!((network, *bytes), (Network::BSV_Mainnet, one));
+        }
+        let key = SigningKey::from_slice(&[7; 32]).unwrap();
+        let wif = encode_wif(&key, Network::BSV_Testnet, true).unwrap();
+        let (network, bytes) = wif_to_network_and_private_key_bytes(&wif).unwrap();
+        assert_eq!((network, *bytes), (Network::BSV_Testnet, [7; 32]));
+        assert_eq!(
+            crate::util::ecdsa::public_key(&bytes).unwrap(),
+            Wallet::from_wif(&wif).unwrap().public_key_serialize()
+        );
+        assert!(wif_to_network_and_private_key_bytes("not a wif").is_err());
     }
 
     /// `encode_wif` and `decode_wif` round-trip the key and the compression

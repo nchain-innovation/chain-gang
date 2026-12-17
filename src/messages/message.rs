@@ -45,17 +45,20 @@ pub const NO_CHECKSUM: [u8; 4] = [0x5d, 0xf6, 0xe0, 0xe2];
 pub const MAX_PAYLOAD_SIZE: u32 = 0x02000000;
 
 /// The largest block-like payload (`block`, `cmpctblock`, `blocktxn`)
-/// accepted: 4 GiB, as before extmsg support. The node's maximum block size
-/// is unlimited by default, but chain-gang holds a payload in memory, so a
-/// peer must not be able to make it buffer without limit. Sending is not
-/// limited by this.
+/// accepted: `u32::MAX` bytes (4 GiB minus one byte), the most a plain
+/// header can declare, as before extmsg support. The node's maximum block
+/// size is unlimited by default, but chain-gang holds a payload in memory,
+/// so a peer must not be able to make it buffer without limit. Sending is
+/// not limited by this.
 ///
 /// The node sends a message as an extmsg only when its payload is over
 /// `u32::MAX` bytes, so every block-like extmsg a node sends is over this
 /// limit. Reading one is an error, and [`Peer`](crate::peer::Peer) then
-/// disconnects; requesting the block again does the same. A peer below
-/// protocol 70016 is never sent such a block, so it stays connected but
-/// never gets the block either.
+/// disconnects. Because chain-gang announces protocol 70016, the node does
+/// send such a block, so requesting it again after reconnecting leads to
+/// the same disconnect, and so on for as long as it is requested. A peer
+/// below protocol 70016 is never sent such a block, so it stays connected
+/// but never gets the block either.
 pub const MAX_BLOCK_PAYLOAD_SIZE: u64 = u32::MAX as u64;
 
 /// Max payload size of a `tx` message: the consensus maximum transaction size
@@ -925,6 +928,15 @@ mod tests {
                 other => panic!("expected a bad checksum, got {other:?}"),
             }
         }
+    }
+
+    /// The node's values (`protocol.h`, `protocol.cpp`), as literals so that
+    /// a change to a constant is not followed by the tests built from it
+    #[test]
+    fn size_limits_are_the_nodes() {
+        assert_eq!(MAX_PROTOCONF_PAYLOAD_SIZE, 1_048_576);
+        assert_eq!(MAX_BLOCK_PAYLOAD_SIZE, u32::MAX as u64);
+        assert_eq!(MAX_BLOCK_PAYLOAD_SIZE, 4_294_967_295);
     }
 
     #[test]
