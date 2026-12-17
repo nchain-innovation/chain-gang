@@ -33,11 +33,8 @@
 //! tx.inputs[0].unlock_script = create_unlock_script(&signature, &public_key);
 //! ```
 
-use crate::util::{ChainGangError, Hash256};
-use k256::ecdsa::{
-    signature::{hazmat::PrehashSigner, SignatureEncoding},
-    Signature, SigningKey,
-};
+use crate::util::{ecdsa::sign_prehash, ChainGangError, Hash256};
+use k256::ecdsa::{signature::SignatureEncoding, Signature};
 
 pub mod p2pkh;
 pub mod sighash;
@@ -63,6 +60,9 @@ fn encode_signature(signature: Signature, sighash_type: u8) -> Vec<u8> {
 
 /// Generates a signature for a transaction sighash.
 ///
+/// The same signer as [`crate::util::ecdsa::sign_digest`], with the sighash
+/// type byte appended; use that where the byte is added later.
+///
 /// Rejects the exact OTDA `uint256(1)` sentinel (raw bytes `01` followed by
 /// 31 zero bytes), regardless of `sighash_type`. It commits to no transaction
 /// fields, so its signature can be reused wherever that sentinel applies.
@@ -76,15 +76,7 @@ pub fn generate_signature(
     sighash: &Hash256,
     sighash_type: u8,
 ) -> Result<Vec<u8>, ChainGangError> {
-    let mut sentinel = [0; 32];
-    sentinel[0] = 1;
-    if sighash.0 == sentinel {
-        return Err(ChainGangError::BadArgument(
-            "refusing to sign an OTDA constant digest".to_string(),
-        ));
-    }
-    let signing_key = SigningKey::from_slice(private_key)?;
-    let signature: Signature = signing_key.sign_prehash(&sighash.0)?;
+    let signature = sign_prehash(private_key, &sighash.0)?;
     Ok(encode_signature(signature, sighash_type))
 }
 
@@ -93,7 +85,7 @@ mod tests {
     use super::*;
     use crate::test_util::flip_to_high_s;
     use crate::transaction::sighash::{SIGHASH_ALL, SIGHASH_CHRONICLE, SIGHASH_FORKID};
-    use k256::ecdsa::SigningKey;
+    use k256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey};
 
     fn signature_has_high_s(der: &[u8]) -> bool {
         let sig = Signature::from_der(der).unwrap();

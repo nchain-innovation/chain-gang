@@ -53,7 +53,8 @@ Tokens are separated by whitespace or commas. Each token is one of:
 
 | Token | Meaning | Example | Bytes |
 |---|---|---|---|
-| An opcode name | The opcode | `OP_ADD` | `93` |
+| An opcode name, as the node names it, including `OP_RESERVED`, `OP_NOP1`, `OP_NOP9`, `OP_NOP10` and `OP_INVALIDOPCODE` | The opcode | `OP_ADD` | `93` |
+| `OP_UNKNOWN` and a decimal byte value, for a byte with no name (0xba to 0xfe) | That byte | `OP_UNKNOWN186` | `ba` |
 | A decimal number | Pushed as a script number: `-1` and `0` to `16` as their opcodes, anything else as minimally encoded data | `17` | `01 11` |
 | `0x` and hex digits | The bytes, pushed | `0x010203` | `03 010203` |
 | `'text'` or `b'text'` | The text, one byte per character (U+0000 to U+00FF), pushed. It cannot contain spaces or commas | `'abc'` | `03 616263` |
@@ -72,7 +73,7 @@ The length is a decimal number, written in the opcode's 1, 2 or 4 bytes little-e
 
 Unlike bitcoin-sv's own script test format, where `0x...` is inserted into the script as it stands, here hex is always pushed data. To insert raw script bytes, build the script from them, `Script([bytes.fromhex("4c03010203")])`, or use `append_byte`.
 
-`Script.to_string()` writes scripts in this form, so its output parses back to the same bytes.
+`Script.to_string()` writes scripts in this form, so its output parses back to the same bytes. The one exception is a script that ends part-way through a push: from that push's opcode on, its bytes are written as one token, `TRUNCATED:0x` and their hex (`05 01 02` is written `TRUNCATED:0x050102`), which `Script.parse_string` refuses, so the text never parses back as different bytes. Those bytes used to be written as decimal numbers, which could parse with no error: `5 1 2` is `OP_5 OP_1 OP_2`. Opcode bytes without a name used to be written that way too, so `OP_NOP1` came out as `176`, which parses as a push of the number 176. bitcoin-sv prints those bytes as `OP_UNKNOWN`, with no value, and its parser refuses that.
 
 ## Stack
 
@@ -141,9 +142,41 @@ Tx represents a bitcoin transaction. Chronicle validation (`validate`, `validate
 
 Tx has the following properties:
 * `version` - unsigned integer
-* `tx_ins` - array of `TxIn` classes,
-* `tx_outs` - array of `TxOut` classes
+* `tx_ins` - tuple of `TxIn` objects
+* `tx_outs` - tuple of `TxOut` objects
 * `locktime` - unsigned integer
+
+`tx_ins` and `tx_outs` hold the `TxIn` and `TxOut` objects themselves, and each `TxIn` and `TxOut` holds its `Script` object itself, so changing one changes the transaction:
+
+```python
+tx.tx_ins[0].script_sig = unlock_script
+tx.tx_ins[0].script_sig.append_byte(0x51)   # changes tx.serialize() and tx.id()
+tx.tx_outs[1].amount -= 1
+tx.tx_outs[1].script_pubkey.append_data(b"abc")
+```
+
+Objects given are kept, not copied, so they are shared: a `TxIn` or `TxOut` given to two transactions is in both, and a `Script` given to two inputs or outputs (or read from one and given to another) is in both, so changing it in place changes all of them. Give each its own object when they are to differ: `Script(list(script.cmds))` makes a new one, and `tx.copy()` copies the inputs, outputs and scripts.
+
+`tx_ins` and `tx_outs` are tuples, so `tx.tx_ins.append(txin)` raises an error instead of changing a copy: use `add_tx_in` and `add_tx_out`, or assign a new sequence (`tx.tx_ins = [...]`, or `tx.tx_ins = tx.tx_ins + (txin,)`).
+
+**Before / after**
+
+In 0.15.0 and earlier, `tx_ins` and `tx_outs` were new lists of copies on every read, and `script_sig` and `script_pubkey` were new copies on every read. Changing an item, or changing a script in place, had no effect, and nor did changing the list unless it was assigned back. Now:
+
+* Code that read the list, changed it and assigned it back raises `TypeError` or `AttributeError` at the change, as the tuple can't be changed. Make a list first:
+
+  ```python
+  # Before: ins = tx.tx_ins; ins[0] = new_txin; tx.tx_ins = ins
+  ins = list(tx.tx_ins)
+  ins[0] = new_txin      # or del ins[i], ins.insert(i, txin), ins.pop()
+  tx.tx_ins = ins
+  ```
+
+* Adding a list raises `TypeError: can only concatenate tuple (not "list") to tuple`, both `tx.tx_ins += [txin]` and `tx.tx_ins + [txin]`. Use `tx.add_tx_in(txin)` (or `add_tx_out`), or assign a new list: `tx.tx_ins = list(tx.tx_ins) + [txin]`, or add a tuple: `tx.tx_ins += (txin,)`.
+
+* Comparisons with a list are False, with no error: `tx.tx_ins == [txin]` is `False`, and so is `tx.tx_ins == []` for a transaction with no inputs. Test for no inputs with `not tx.tx_ins` or `len(tx.tx_ins) == 0`, and compare with a tuple or with `list(tx.tx_ins)`.
+
+* Changing a script in place changes the transaction: `txin.script_sig.append_byte(b)` used to change a copy and now changes `txin`, and every input, output or transaction that shares that `Script`. `txin.script_sig is txin.script_sig` is now `True`.
 
 Tx has the following methods:
 
@@ -153,10 +186,10 @@ Tx has the following methods:
 * `is_coinbase(self) -> bool` - Returns true if it is a coinbase transaction
 * `serialize(self) -> bytes` - Returns Tx as bytes
 * `to_hexstr(self) -> str` - Returns Tx as hex string
-* `copy(self) -> Tx` - Returns a copy of the Tx
+* `copy(self) -> Tx` - Returns a copy of the Tx, with new `TxIn` and `TxOut` objects
 * `to_string(self) -> String` - return the Tx as a string. Note also that you can just print the tx (`print(tx)`).
-* `validate(self, [Tx]) -> Result` - provide the input txs, returns None on success and throws a RuntimeError exception on failure. Note can not validate coinbase or pre-genesis transactions. Chronicle rules apply when `version > 1` (block height ignored).
-* `validate_at_height(self, [Tx], block_height: int, network: str) -> Result` - like `validate`, but gates Chronicle rules on the documented activation height for `network` (`BSV_Mainnet`, `BSV_Testnet`, or `BSV_STN`). See [Chronicle-Python.md](Chronicle-Python.md#height-aware-validation).
+* `validate(self, [Tx]) -> Result` - provide the input txs, returns None on success and raises `ValueError` on failure. Note can not validate coinbase or pre-genesis transactions. Chronicle rules apply when `version > 1` (block height ignored).
+* `validate_at_height(self, [Tx], block_height: int, network: str) -> Result` - like `validate` (raising `ValueError` on failure), but gates Chronicle rules on the documented activation height for `network` (`BSV_Mainnet`, `BSV_Testnet`, or `BSV_STN`). See [Chronicle-Python.md](Chronicle-Python.md#height-aware-validation).
 
     
 Tx has the following class methods:
@@ -184,11 +217,11 @@ TxIn has the following properties:
 
 * `prev_tx` - Transaction Id as hex string
 * `prev_index` - unsigned int
-* `script_sig` - Script
+* `script_sig` - Script, the object itself: changing it in place (`append_byte`, `append_data`, ...) changes the input. Assigning keeps the `Script` given, so a `Script` given to two inputs is shared by both
 * `sequence` -  int
 
 TxIn has the following constructor method:
-* `__init__(prev_tx: String, prev_index: int, script_sig: Script=[], sequence: int=0xFFFFFFFF) -> TxIn` - Constructor that takes the fields 
+* `__init__(prev_tx: String, prev_index: int, script: Script=Script(), sequence: int=0xFFFFFFFF) -> TxIn` - Constructor that takes the fields. It keeps the `Script` given; left out, each `TxIn` gets a new empty one
 
 Note txin can be printed using the standard print, for example: 
 ```Python
@@ -203,12 +236,12 @@ TxOut represents a bitcoin transaction output.
 TxOut has the following properties:
 
 * `amount` - int
-* `script_pubkey` - Script
+* `script_pubkey` - Script, the object itself, as `TxIn.script_sig`
 
 
 TxOut has the following constructor method:
 
-* `__init__(amount: int, script_pubkey: Script) -> TxOut` - Constructor that takes the fields 
+* `__init__(amount: int, script_pubkey: Script) -> TxOut` - Constructor that takes the fields. It keeps the `Script` given
 
 Note txin can be printed using the standard print, for example: 
 ```Python
