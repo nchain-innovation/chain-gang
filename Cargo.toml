@@ -9,6 +9,9 @@ authors = ["Arthur Gordon <a.gordon@teranode.group>"]
 keywords = ["bitcoin", "sv", "cash", "crypto"]
 license = "MIT"
 edition = "2021"
+# slice::as_chunks (src/util/siphash.rs) is stable from 1.88, and the
+# dependencies cargo resolves (sha2, icu_normalizer and others) need 1.88 too
+rust-version = "1.88"
 readme = "docs/README-chain-gang.md"
 # The consensus vectors in tests/data are bitcoin-sv's, under the Open BSV
 # License, not this crate's MIT. They stay in the repository, where the tests

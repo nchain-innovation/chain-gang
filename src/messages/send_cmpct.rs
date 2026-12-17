@@ -4,12 +4,18 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io;
 use std::io::{Read, Write};
 
-/// Specifies whether compact blocks are supported
+/// A peer's compact block support (BIP152): the version it supports, and
+/// whether it wants new blocks announced with `cmpctblock`
+///
+/// A BSV node sends `enable` 0 and `version` 1: it supports version 1 but
+/// does not ask for announcements by `cmpctblock` (`net_processing.cpp`).
 #[derive(Debug, Default, PartialEq, Eq, Hash, Clone)]
 pub struct SendCmpct {
-    /// Whether compact blocks may be sent
+    /// Whether the sender wants new blocks announced with `cmpctblock`
+    /// rather than `inv` or `headers`. Any non-zero byte is true, as the node
+    /// reads a `bool`.
     pub enable: u8,
-    /// Should always be 1
+    /// The compact block version; 1 is the only one BSV has
     pub version: u64,
 }
 
@@ -17,9 +23,23 @@ impl SendCmpct {
     /// Size of the SendCmpct payload in bytes
     pub const SIZE: usize = 9;
 
-    /// Returns whether compact blocks should be used
+    /// Whether the sender supports version 1 compact blocks. The node acts
+    /// on a `sendcmpct` only for this version, and ignores any other.
+    pub fn supports_version_1(&self) -> bool {
+        self.version == 1
+    }
+
+    /// Whether the sender wants new blocks announced with `cmpctblock`
+    pub fn announce(&self) -> bool {
+        self.enable != 0
+    }
+
+    /// Whether the sender supports version 1 and wants announcements by
+    /// `cmpctblock`. This is false for a BSV node, which supports compact
+    /// blocks without asking for those announcements: use
+    /// [`SendCmpct::supports_version_1`] to know whether it supports them.
     pub fn use_cmpctblock(&self) -> bool {
-        self.enable == 1 && self.version == 1
+        self.supports_version_1() && self.announce()
     }
 }
 

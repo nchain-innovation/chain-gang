@@ -172,6 +172,7 @@ pub struct Peer {
     minfee: Mutex<u64>,
     sendheaders: AtomicBool,
     sendcmpct: AtomicBool,
+    sendcmpct_announce: AtomicBool,
     version: Mutex<Option<Version>>,
     protoconf: Mutex<Option<Protoconf>>,
 
@@ -203,6 +204,7 @@ impl Peer {
             minfee: Mutex::new(0),
             sendheaders: AtomicBool::new(false),
             sendcmpct: AtomicBool::new(false),
+            sendcmpct_announce: AtomicBool::new(false),
             version: Mutex::new(None),
             protoconf: Mutex::new(None),
             weak_self: Mutex::new(None),
@@ -321,9 +323,18 @@ impl Peer {
         self.sendheaders.load(Ordering::Relaxed)
     }
 
-    /// Returns whether compact blocks are supported
+    /// Returns whether the peer supports version 1 compact blocks: whether
+    /// it has sent a version 1 `sendcmpct`, whether or not it asked for
+    /// announcements by `cmpctblock`. As in the node, this stays true once
+    /// set. A BSV node sends one after the handshake.
     pub fn sendcmpct(&self) -> bool {
         self.sendcmpct.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether the peer wants new blocks announced with `cmpctblock`,
+    /// from its latest version 1 `sendcmpct`. A BSV node does not.
+    pub fn sendcmpct_announce(&self) -> bool {
+        self.sendcmpct_announce.load(Ordering::Relaxed)
     }
 
     /// The peer's protoconf, once it has sent one
@@ -536,9 +547,11 @@ impl Peer {
             Message::SendHeaders => {
                 self.sendheaders.store(true, Ordering::Relaxed);
             }
-            Message::SendCmpct(sendcmpct) => {
-                let enable = sendcmpct.use_cmpctblock();
-                self.sendcmpct.store(enable, Ordering::Relaxed);
+            // As the node's ProcessSendCompactMessage: only version 1 counts
+            Message::SendCmpct(sendcmpct) if sendcmpct.supports_version_1() => {
+                self.sendcmpct.store(true, Ordering::Relaxed);
+                self.sendcmpct_announce
+                    .store(sendcmpct.announce(), Ordering::Relaxed);
             }
             Message::Protoconf(protoconf) => {
                 // The node disconnects a peer that sends a second one
@@ -775,6 +788,59 @@ mod tests {
             stall_at,
         };
         read_handshake_message(&mut r, MAGIC, expected, what)
+    }
+
+    /// A peer that was never connected, to feed messages to
+    fn unconnected() -> Peer {
+        Peer {
+            id: PeerId::new(),
+            ip: IpAddr::from([127, 0, 0, 1]),
+            port: 0,
+            network: Network::BSV_Regtest,
+            connected_event: Single::new(),
+            disconnected_event: Single::new(),
+            messages: Subject::new(),
+            tcp_writer: Mutex::new(None),
+            connected: AtomicBool::new(false),
+            time_delta: Mutex::new(0),
+            minfee: Mutex::new(0),
+            sendheaders: AtomicBool::new(false),
+            sendcmpct: AtomicBool::new(false),
+            sendcmpct_announce: AtomicBool::new(false),
+            protoconf: Mutex::new(None),
+            version: Mutex::new(None),
+            weak_self: Mutex::new(None),
+        }
+    }
+
+    /// As the node's ProcessSendCompactMessage: a version 1 sendcmpct marks
+    /// compact blocks supported for good, and sets announcement by its own
+    /// flag; other versions are ignored (#315)
+    #[test]
+    fn sendcmpct_is_read_as_the_node_reads_it() {
+        use crate::messages::SendCmpct;
+        let send = |peer: &Peer, enable, version| {
+            peer.handle_message(&Message::SendCmpct(SendCmpct { enable, version }))
+                .unwrap();
+            (peer.sendcmpct(), peer.sendcmpct_announce())
+        };
+        // What a BSV node sends: supported, not announced
+        let peer = unconnected();
+        assert_eq!(
+            (peer.sendcmpct(), peer.sendcmpct_announce()),
+            (false, false)
+        );
+        assert_eq!(send(&peer, 0, 1), (true, false));
+        assert_eq!(send(&peer, 1, 1), (true, true));
+        // Any non-zero byte is true, as the node reads a bool
+        assert_eq!(send(&peer, 0, 1), (true, false));
+        assert_eq!(send(&peer, 2, 1), (true, true));
+        // Support stays once set; another version changes nothing
+        assert_eq!(send(&peer, 0, 2), (true, true));
+        // A version other than 1 alone is not support
+        let peer = unconnected();
+        assert_eq!(send(&peer, 1, 2), (false, false));
+        assert_eq!(send(&peer, 1, 0), (false, false));
     }
 
     #[test]

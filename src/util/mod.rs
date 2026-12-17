@@ -22,6 +22,8 @@ mod serdes;
 pub mod sha1;
 /// SHA-256 hashing helper
 pub mod sha256;
+/// SipHash-2-4, for BIP152 short transaction IDs
+pub mod siphash;
 pub(crate) mod var_int;
 
 /// Error types used throughout the crate
@@ -40,6 +42,7 @@ pub use self::hash256::{sha256d, Hash256};
 pub use self::serdes::serde_bytes;
 #[allow(unused_imports)]
 pub use self::serdes::Serializable;
+pub use self::siphash::{siphash24, siphash_hash256};
 /// Holds secret bytes and wipes them when dropped, as
 /// [`crate::wallet::wif_to_network_and_private_key_bytes`] returns them.
 /// Re-exported so a caller can name the type without a `zeroize` dependency
