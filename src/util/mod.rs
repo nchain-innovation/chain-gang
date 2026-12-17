@@ -39,6 +39,11 @@ pub use self::hash256::{sha256d, Hash256};
 pub use self::serdes::serde_bytes;
 #[allow(unused_imports)]
 pub use self::serdes::Serializable;
+/// Holds secret bytes and wipes them when dropped, as
+/// [`crate::wallet::wif_to_network_and_private_key_bytes`] returns them.
+/// Re-exported so a caller can name the type without a `zeroize` dependency
+/// of its own, whose version would then have to match chain-gang's.
+pub use zeroize::Zeroizing;
 
 /// Gets the time in seconds since a time in the past
 pub fn secs_since(time: SystemTime) -> u32 {

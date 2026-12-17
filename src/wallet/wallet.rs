@@ -120,9 +120,26 @@ pub fn wif_to_network_and_private_key(wif: &str) -> Result<(Network, SigningKey)
 /// wiped when dropped.
 ///
 /// For callers that sign with [`crate::util::ecdsa`] and so hold no `k256`
-/// key. Like [`wif_to_network_and_private_key`], it drops whether the key is
+/// key. The wrapper is [`crate::util::Zeroizing`], so they need no `zeroize`
+/// dependency to store it either. Like [`wif_to_network_and_private_key`], it drops whether the key is
 /// compressed; [`crate::util::ecdsa::public_key`] gives the compressed public
 /// key.
+///
+/// ```rust
+/// use chain_gang::util::{ecdsa, Zeroizing};
+/// use chain_gang::wallet::wif_to_network_and_private_key_bytes;
+///
+/// struct Signer {
+///     key: Zeroizing<[u8; 32]>,
+/// }
+///
+/// let wif = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+/// let (_network, key) = wif_to_network_and_private_key_bytes(wif).unwrap();
+/// let signer = Signer { key };
+/// let signature = ecdsa::sign_buffer(&signer.key, b"payload").unwrap();
+/// let public_key = ecdsa::public_key(&signer.key).unwrap();
+/// assert!(ecdsa::verify_buffer(&public_key, b"payload", &signature));
+/// ```
 pub fn wif_to_network_and_private_key_bytes(
     wif: &str,
 ) -> Result<(Network, Zeroizing<[u8; 32]>), ChainGangError> {
