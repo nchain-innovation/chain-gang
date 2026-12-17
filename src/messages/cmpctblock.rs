@@ -28,12 +28,17 @@ pub struct PrefilledTransaction {
 
 impl PrefilledTransaction {
     /// Prefilled transactions from transactions and their indexes in the
-    /// block, which must increase: each `index` encoded as BIP152 encodes it,
-    /// as the difference from the previous index less one
+    /// block, which must increase and fit in 32 bits: each `index` encoded as
+    /// BIP152 encodes it, as the difference from the previous index less one
     pub fn from_indexes(txs: Vec<(u64, Tx)>) -> Result<Vec<PrefilledTransaction>, ChainGangError> {
         let mut next = 0u64;
         txs.into_iter()
             .map(|(index, tx)| {
+                if index > u64::from(u32::MAX) {
+                    return Err(ChainGangError::BadArgument(format!(
+                        "Prefilled index {index} overflows 32 bits"
+                    )));
+                }
                 let diff = index.checked_sub(next).ok_or_else(|| {
                     ChainGangError::BadArgument(format!(
                         "Prefilled index {index} does not follow the one before it"
@@ -67,13 +72,9 @@ impl Serializable<PrefilledTransaction> for PrefilledTransaction {
             ..Default::default()
         };
         // Read index
+        // var_int::read refuses an index over 32 bits, as the node's
+        // ReadCompactSize does
         ret.index = var_int::read(reader)?;
-        // As the node's PrefilledTransaction
-        if ret.index > u64::from(u32::MAX) {
-            return Err(ChainGangError::BadData(
-                "Prefilled transaction index overflowed 32 bits".to_string(),
-            ));
-        }
         // Read tx
         ret.tx = Tx::read(reader)?;
         Ok(ret)
@@ -129,7 +130,10 @@ impl Cmpctblock {
                 tx: coinbase.clone(),
             });
         }
-        cmpct.shortids = txns.map(|tx| cmpct.short_id(&tx.hash())).collect();
+        let keys = cmpct.short_id_keys();
+        cmpct.shortids = txns
+            .map(|tx| Cmpctblock::short_id_with_keys(keys, &tx.hash()))
+            .collect();
         cmpct
     }
 
@@ -152,15 +156,29 @@ impl Cmpctblock {
     /// [`Cmpctblock::short_id_keys`], little-endian, as the node's
     /// `GetShortID`. Compare it with the short IDs to find which
     /// transactions you already have.
+    ///
+    /// This computes the keys, a SHA-256 of the header, on every call. To
+    /// compute many short IDs, call [`Cmpctblock::short_id_keys`] once and
+    /// pass the keys to [`Cmpctblock::short_id_with_keys`].
     pub fn short_id(&self, txid: &Hash256) -> ShortTXID {
-        let (k0, k1) = self.short_id_keys();
+        Cmpctblock::short_id_with_keys(self.short_id_keys(), txid)
+    }
+
+    /// The short ID of `txid` under `keys`, from
+    /// [`Cmpctblock::short_id_keys`]: the same as [`Cmpctblock::short_id`]
+    /// without computing the keys each time
+    pub fn short_id_with_keys(keys: (u64, u64), txid: &Hash256) -> ShortTXID {
+        let (k0, k1) = keys;
         siphash_hash256(k0, k1, txid).to_le_bytes()[..SHORT_TX_ID_LEN].to_vec()
     }
 
     /// Each prefilled transaction's index in the block, from the
     /// differential [`PrefilledTransaction::index`], checked as the node's
     /// `PartiallyDownloadedBlock::InitData` checks it: no index beyond the
-    /// short IDs and prefilled transactions before it
+    /// short IDs and prefilled transactions before it. This is stricter than
+    /// the node, which adds each index in 32 bits: after an index of
+    /// 0xffffffff its sum wraps round, and it accepts a position the
+    /// prefilled transactions before it already took.
     pub fn prefilled_indexes(&self) -> Result<Vec<u64>, ChainGangError> {
         let mut last: i128 = -1;
         let mut indexes = Vec::with_capacity(self.prefilledtxn.len());

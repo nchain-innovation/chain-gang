@@ -46,25 +46,34 @@ impl Getblocktxn {
     }
 
     /// The indexes in the block of the transactions requested, from the
-    /// differential [`Getblocktxn::indexes`], checked as the node's
-    /// `BlockTransactionsRequest` checks them: each within 32 bits
+    /// differential [`Getblocktxn::indexes`], each within 32 bits. This is
+    /// stricter than the node's `BlockTransactionsRequest`, which computes
+    /// the next offset in 32 bits: after index 0xffffffff it wraps to 0, so
+    /// the node accepts a later index as it reads the request and refuses
+    /// the request afterwards as out of range.
     pub fn block_indexes(&self) -> Result<Vec<u64>, ChainGangError> {
         let mut offset = 0u64;
         let mut out = Vec::with_capacity(self.indexes.len());
         for &diff in &self.indexes {
-            // offset is at most 2^32, so this cannot overflow once diff is
-            // within 32 bits
-            if diff > u64::from(u32::MAX) || diff + offset > u64::from(u32::MAX) {
-                return Err(ChainGangError::BadData(
-                    "getblocktxn indexes overflowed 32 bits".to_string(),
-                ));
-            }
-            let index = diff + offset;
+            let index = next_index(diff, offset)?;
             out.push(index);
             offset = index + 1;
         }
         Ok(out)
     }
+}
+
+/// The block index `diff` encodes after the offset `offset` (the previous
+/// index plus one), if it is within 32 bits
+fn next_index(diff: u64, offset: u64) -> Result<u64, ChainGangError> {
+    // offset is at most 2^32, so this cannot overflow once diff is within
+    // 32 bits
+    if diff > u64::from(u32::MAX) || diff + offset > u64::from(u32::MAX) {
+        return Err(ChainGangError::BadData(
+            "getblocktxn indexes overflowed 32 bits".to_string(),
+        ));
+    }
+    Ok(diff + offset)
 }
 
 impl Serializable<Getblocktxn> for Getblocktxn {
@@ -77,14 +86,15 @@ impl Serializable<Getblocktxn> for Getblocktxn {
 
         // read indexes_length: var_int,
         if let Some(indexes_length) = var_int::read_optional(reader)? {
+            // Each index is checked as it is read, as Getblocktxn::block_indexes
+            // checks it, without building the list of block indexes
+            let mut offset = 0u64;
             for _i in 0..indexes_length {
-                let index = var_int::read(reader)?;
-                ret.indexes.push(index);
+                let diff = var_int::read(reader)?;
+                offset = next_index(diff, offset)? + 1;
+                ret.indexes.push(diff);
             }
         }
-        // The node refuses a request whose indexes overflow 32 bits as it
-        // reads it
-        ret.block_indexes()?;
         Ok(ret)
     }
 
