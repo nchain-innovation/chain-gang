@@ -198,11 +198,47 @@ class ChronicleTxValidateTest(unittest.TestCase):
         signed = wallet.sign_tx_sighash(
             0, fund, spend, int(SIGHASH.ALL_FORKID_CHRONICLE)
         )
-        high_s_unlock = replace_first_push_with_high_s(
-            signed.tx_ins[0].script_sig
-        )
+        low_s_unlock = signed.tx_ins[0].script_sig
+        high_s_unlock = replace_first_push_with_high_s(low_s_unlock)
+        self.assertNotEqual(high_s_unlock, low_s_unlock)
         signed.tx_ins[0].script_sig = high_s_unlock
+        # The high-S signature is what is validated
+        self.assertEqual(signed.tx_ins[0].script_sig, high_s_unlock)
         self.assertIsNone(signed.validate([fund]))
+
+    def test_high_s_p2pkh_is_rejected_for_version_one(self):
+        # The counterpart: LOW_S still applies to version 1
+        private_key = int.from_bytes(bytes([2] * 32), "big")
+        wallet = Wallet.from_int("BSV_Mainnet", private_key)
+
+        fund = Tx(
+            version=1,
+            tx_ins=[],
+            tx_outs=[TxOut(amount=10, script_pubkey=wallet.get_locking_script())],
+        )
+        spend = Tx(
+            version=1,
+            tx_ins=[
+                TxIn(
+                    display_tx_hash(fund),
+                    0,
+                    Script([]),
+                )
+            ],
+            tx_outs=[TxOut(amount=5, script_pubkey=Script([]))],
+        )
+        signed = wallet.sign_tx_sighash(
+            0, fund, spend, int(SIGHASH.ALL_FORKID)
+        )
+        # The spend is valid as signed, so the rejection below is the high S
+        self.assertIsNone(signed.validate([fund]))
+        low_s_unlock = signed.tx_ins[0].script_sig
+        high_s_unlock = replace_first_push_with_high_s(low_s_unlock)
+        self.assertNotEqual(high_s_unlock, low_s_unlock)
+        signed.tx_ins[0].script_sig = high_s_unlock
+        self.assertEqual(signed.tx_ins[0].script_sig, high_s_unlock)
+        with self.assertRaisesRegex(ValueError, "S value is unnecessarily high"):
+            signed.validate([fund])
 
 
 if __name__ == "__main__":

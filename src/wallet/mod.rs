@@ -29,5 +29,5 @@ pub use self::mnemonic::{
 
 pub use self::wallet::{
     create_sighash, create_sighash_checksig_index, decode_wif, encode_wif, public_key_to_address,
-    wif_prefix, Wallet, MAIN_PRIVATE_KEY, TEST_PRIVATE_KEY,
+    wif_prefix, wif_to_network_and_private_key_bytes, Wallet, MAIN_PRIVATE_KEY, TEST_PRIVATE_KEY,
 };

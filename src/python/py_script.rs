@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    script::{op_codes, stack::encode_bigint, Script},
+    script::{op_codes, stack::encode_bigint, Script, TRUNCATED_PUSH_PREFIX},
     util::{var_int, ChainGangError},
 };
 
@@ -193,12 +193,22 @@ fn parse_script_string(in_string: &str) -> Result<Vec<u8>, ChainGangError> {
         .filter(|token| !token.is_empty());
     let mut script = Vec::new();
     while let Some(token) = tokens.next() {
+        // Printed for a script that ends part-way through a push; there is no
+        // way to write those bytes as tokens that parse back to them
+        if token.starts_with(TRUNCATED_PUSH_PREFIX) {
+            return Err(ChainGangError::BadData(format!(
+                "'{token}' is a script that ends part-way through a push, which cannot be parsed"
+            )));
+        }
         match op_codes::name_to_byte(token) {
             Some(
                 op @ (op_codes::OP_PUSHDATA1 | op_codes::OP_PUSHDATA2 | op_codes::OP_PUSHDATA4),
             ) => script.extend(explicit_push_bytes(op, tokens.next(), tokens.next())?),
             Some(op) => script.push(op),
-            None => script.extend(decode_token(token)?),
+            None => match op_codes::unknown_opcode_byte(token) {
+                Some(op) => script.push(op),
+                None => script.extend(decode_token(token)?),
+            },
         }
     }
     Ok(script)
@@ -449,6 +459,70 @@ mod tests {
         }
     }
 
+    /// Every one-byte script except a bare push opcode prints as text that
+    /// parses back to the same byte. Unnamed opcodes used to print as decimal
+    /// numbers, which parse back as number pushes.
+    #[test]
+    fn every_opcode_byte_round_trips_through_text() {
+        for byte in (0..=u8::MAX).filter(|b| !(1..=op_codes::OP_PUSHDATA4).contains(b)) {
+            let text = Script(vec![byte]).string_representation(false);
+            assert_eq!(parse(&text), vec![byte], "{byte:#04x} printed as {text}");
+        }
+        let script = vec![0x51, 0xb0, 0x02, 0xb8, 0xb9, 0xb8, 0xc8, 0xff, 0x50];
+        let text = Script(script.clone()).string_representation(false);
+        assert_eq!(parse(&text), script, "{text}");
+    }
+
+    /// The node's names (`GetOpName`, bitcoin-sv v1.2.3), and `OP_UNKNOWN`
+    /// with the byte's value for a byte the node doesn't name
+    #[test]
+    fn opcodes_print_and_parse_as_the_node_names_them() {
+        for (byte, name) in [
+            (0x50, "OP_RESERVED"),
+            (0x83, "OP_INVERT"),
+            (0x89, "OP_RESERVED1"),
+            (0x8a, "OP_RESERVED2"),
+            (0xb0, "OP_NOP1"),
+            (0xb8, "OP_NOP9"),
+            (0xb9, "OP_NOP10"),
+            (0xff, "OP_INVALIDOPCODE"),
+            (0xba, "OP_UNKNOWN186"),
+            (0xfa, "OP_UNKNOWN250"),
+            (0xfd, "OP_UNKNOWN253"),
+            (0xfe, "OP_UNKNOWN254"),
+        ] {
+            assert_eq!(Script(vec![byte]).string_representation(false), name);
+            assert_eq!(format!("{:?}", Script(vec![byte])), format!("[{name}]"));
+            assert_eq!(parse(name), vec![byte], "{name}");
+        }
+    }
+
+    /// One spelling per byte: OP_UNKNOWN only for bytes without a name,
+    /// written as the printer writes them
+    #[test]
+    fn unknown_opcode_names_are_strict() {
+        for bad in [
+            "OP_UNKNOWN",
+            "OP_UNKNOWN81",
+            "OP_UNKNOWN0",
+            // Push opcodes have no name, but are not OP_UNKNOWN either
+            "OP_UNKNOWN1",
+            "OP_UNKNOWN5",
+            "OP_UNKNOWN76",
+            "OP_UNKNOWN78",
+            "OP_UNKNOWN185",
+            "OP_UNKNOWN255",
+            "OP_UNKNOWN256",
+            "OP_UNKNOWN+186",
+            "OP_UNKNOWN0186",
+            "OP_UNKNOWN-1",
+            "OP_UNKNOWNba",
+            "OP_UNKNOWN0xba",
+        ] {
+            parse_err(bad);
+        }
+    }
+
     #[test]
     fn small_numbers_are_unchanged() {
         assert_eq!(decode("-1").unwrap(), vec![op_codes::OP_1NEGATE]);
@@ -632,6 +706,57 @@ mod tests {
         script.append(op_codes::OP_ADD);
         let text = PyScript::new(&script.0).to_string();
         assert_eq!(parse(&text), script.0, "{text}");
+    }
+
+    /// A script that ends part-way through a push prints as text that does
+    /// not parse. Its tail used to print as decimal numbers: `05 01 02` came
+    /// out as `5 1 2` and parsed, with no error, as `OP_5 OP_1 OP_2`.
+    #[test]
+    fn truncated_push_text_is_refused() {
+        for script in [
+            vec![0x05, 0x01, 0x02],
+            vec![0x02],
+            vec![op_codes::OP_PUSHDATA1, 0x05, 0x01],
+            vec![op_codes::OP_PUSHDATA1],
+            vec![op_codes::OP_PUSHDATA2, 0x02],
+            vec![op_codes::OP_PUSHDATA2, 0x02, 0x00, 0xaa],
+            vec![op_codes::OP_PUSHDATA4, 0x01, 0x00, 0x00],
+            vec![op_codes::OP_PUSHDATA4, 0x02, 0x00, 0x00, 0x00, 0xaa],
+            vec![op_codes::OP_1, 0x4b, 0xaa],
+        ] {
+            let text = PyScript::new(&script).to_string();
+            let err = parse_err(&text);
+            assert!(err.contains("part-way through a push"), "{text}: {err}");
+        }
+    }
+
+    /// Random byte strings print as text that parses back to the same bytes,
+    /// or does not parse at all: never as different bytes.
+    #[test]
+    fn random_bytes_round_trip_or_are_refused() {
+        // xorshift64, fixed seed, so a failure can be reproduced
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut parsed, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let len = (next() % 24) as usize;
+            let script: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let text = PyScript::new(&script).to_string();
+            match parse_script_string(&text) {
+                Ok(bytes) => {
+                    assert_eq!(bytes, script, "{} printed as {text}", hex::encode(&script));
+                    parsed += 1;
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        // Both outcomes are exercised
+        assert!(parsed > 1_000 && refused > 1_000, "{parsed} {refused}");
     }
 
     #[test]

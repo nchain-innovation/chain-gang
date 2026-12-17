@@ -129,3 +129,6 @@ OP_LEFT: Final = 0xB4
 OP_RIGHT: Final = 0xB5
 OP_LSHIFTNUM: Final = 0xB6
 OP_RSHIFTNUM: Final = 0xB7
+OP_NOP9: Final = 0xB8
+OP_NOP10: Final = 0xB9
+OP_INVALIDOPCODE: Final = 0xFF
