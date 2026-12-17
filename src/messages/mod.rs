@@ -82,6 +82,7 @@ mod protoconf;
 mod reject;
 mod send_cmpct;
 mod sigops;
+mod standard;
 mod streamack;
 mod tx;
 #[cfg(test)]
@@ -92,8 +93,9 @@ mod version;
 
 pub use self::addr::Addr;
 pub use self::block::{
-    Block, MAX_COINBASE_SCRIPTSIG_SIZE, MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS,
-    MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS, MIN_COINBASE_SCRIPTSIG_SIZE,
+    Block, Coin, COINBASE_MATURITY, MAX_COINBASE_SCRIPTSIG_SIZE,
+    MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS, MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS,
+    MIN_COINBASE_SCRIPTSIG_SIZE,
 };
 pub use self::block_header::BlockHeader;
 pub use self::block_locator::{BlockLocator, NO_HASH_STOP};
@@ -126,6 +128,11 @@ pub use self::reject::{
 pub use self::send_cmpct::SendCmpct;
 pub use self::sigops::{
     MAX_BLOCK_SIGOPS_PER_MB_BEFORE_GENESIS, MAX_TX_SIGOPS_COUNT_BEFORE_GENESIS,
+};
+pub use self::standard::{
+    output_type, OutputType, StandardPolicy, DEFAULT_MAX_TX_SIZE_POLICY_AFTER_GENESIS,
+    DUST_THRESHOLD, MAX_SCRIPT_SIG_SIZE_POLICY_BEFORE_GENESIS, MAX_STANDARD_MULTISIG_KEYS,
+    MAX_TX_SIZE_POLICY_BEFORE_GENESIS,
 };
 #[cfg(feature = "interface")]
 pub(crate) use self::tx::money_range;
