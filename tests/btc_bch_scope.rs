@@ -153,6 +153,75 @@ fn a_block_is_refused_before_its_proof_of_work() {
             block.validate_with_coins(0, network, &[], &utxos, &pregenesis, &coins, None),
             network,
         );
+        // The unmined forms skip the proof of work, so they refuse it too
+        assert_refused(
+            block.validate_unmined(0, network, &[], &utxos, &pregenesis),
+            network,
+        );
+        assert_refused(
+            block.validate_unmined_with_chronicle_context(
+                0,
+                network,
+                &[],
+                &utxos,
+                &pregenesis,
+                &context,
+            ),
+            network,
+        );
+        assert_refused(
+            block.validate_unmined_with_coins(0, network, &[], &utxos, &pregenesis, &coins, None),
+            network,
+        );
+    }
+}
+
+/// The refusal comes before the Chronicle context's height is checked, so a
+/// BTC or BCH call with a context for another height gets the refusal, not
+/// the height error, from every validator that takes a context. On BSV the
+/// same calls give the height error.
+#[test]
+fn a_block_is_refused_before_its_chronicle_context_height() {
+    let utxos = LinkedHashMap::new();
+    let pregenesis = HashSet::new();
+    let heights = HashMap::new();
+    // For height 1, where the block is validated at height 0
+    let context = ChronicleValidationContext::new(1, 0, &heights, None);
+    let coins: HashMap<OutPoint, Coin> = HashMap::new();
+    for network in BSV.into_iter().chain(OTHERS) {
+        let block = network.genesis_block();
+        let results = [
+            block.validate_with_chronicle_context(0, network, &[], &utxos, &pregenesis, &context),
+            block.validate_unmined_with_chronicle_context(
+                0,
+                network,
+                &[],
+                &utxos,
+                &pregenesis,
+                &context,
+            ),
+            block.validate_with_coins(0, network, &[], &utxos, &pregenesis, &coins, Some(&context)),
+            block.validate_unmined_with_coins(
+                0,
+                network,
+                &[],
+                &utxos,
+                &pregenesis,
+                &coins,
+                Some(&context),
+            ),
+        ];
+        for result in results {
+            if network.is_bsv() {
+                assert!(
+                    matches!(&result, Err(ChainGangError::BadArgument(m))
+                        if m.contains("block height differs from Chronicle context")),
+                    "{network}: {result:?}"
+                );
+            } else {
+                assert_refused(result, network);
+            }
+        }
     }
 }
 

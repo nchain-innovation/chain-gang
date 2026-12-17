@@ -156,7 +156,7 @@ Tx has the following methods:
 * `copy(self) -> Tx` - Returns a copy of the Tx
 * `to_string(self) -> String` - return the Tx as a string. Note also that you can just print the tx (`print(tx)`).
 * `validate(self, [Tx]) -> Result` - provide the input txs, returns None on success and throws a RuntimeError exception on failure. Note can not validate coinbase or pre-genesis transactions. Chronicle rules apply when `version > 1` (block height ignored).
-* `validate_at_height(self, [Tx], block_height: int, network: str) -> Result` - like `validate`, but gates Chronicle rules on the documented activation height for `network` (`BSV_Mainnet`, `BSV_Testnet`, or `BSV_STN`). See [Chronicle-Python.md](Chronicle-Python.md#height-aware-validation).
+* `validate_at_height(self, [Tx], block_height: int, network: str) -> Result` - like `validate`, but gates Chronicle rules on the documented activation height for `network` (`BSV_Mainnet`, `BSV_Testnet`, `BSV_STN` or `BSV_Regtest`); a BTC or BCH network raises `ValueError`. See [Chronicle-Python.md](Chronicle-Python.md#height-aware-validation).
 
     
 Tx has the following class methods:
@@ -256,8 +256,8 @@ BIP-32 hierarchical deterministic wallet. Derive child keys along a path, obtain
 
 `HdWallet` class methods:
 
-* `HdWallet.from_seed(network: str, seed: bytes) -> HdWallet` - Master key from a 64-byte BIP-39 seed
-* `HdWallet.from_mnemonic(network: str, mnemonic: str, passphrase: str = "") -> HdWallet` - English BIP-39 mnemonic of 12, 15, 18, 21 or 24 words (validated, NFKD-normalised, whitespace between words ignored) then seed derivation
+* `HdWallet.from_seed(network: str, seed: bytes) -> HdWallet` - Master key from a 64-byte BIP-39 seed. `network` must be a BSV network; a BTC or BCH network raises `ValueError`
+* `HdWallet.from_mnemonic(network: str, mnemonic: str, passphrase: str = "") -> HdWallet` - English BIP-39 mnemonic of 12, 15, 18, 21 or 24 words (validated, NFKD-normalised, whitespace between words ignored) then seed derivation. A BTC or BCH network raises `ValueError`, as for `from_seed`
 * `HdWallet.from_xprv(xprv: str) -> HdWallet` - Root from an encoded extended private key (`xprv...`). Raises `ValueError` if the key is invalid under BIP-32
 
 `HdWallet` methods:

@@ -18,10 +18,10 @@ Features (all blockchains)
 * Block header checks (`BlockHeader::validate`: proof of work and median time past)
 * BIP-32 extended keys
 
-chain-gang does not read segwit transactions, has no bech32 or cashaddr addresses, and does not apply BTC's or BCH's own rules. Transaction and block validation, addresses, WIFs and HD wallets refuse a BTC or BCH network rather than give a BSV answer for it. Header checks don't check a chain's difficulty adjustment on any network.
+chain-gang does not read segwit transactions, has no bech32 or cashaddr addresses, and does not apply BTC's or BCH's own rules. Transaction and block validation, `public_key_to_address`, `Wallet` (its addresses and WIF encoding) and HD wallets refuse a BTC or BCH network rather than give a BSV answer for it. The base58 helpers in `address` (`addr_encode`, `addr_decode`) work on any network and give the legacy form. Header checks don't check a chain's difficulty adjustment on any network.
 
 BSV only Features
-* Address and WIF encoding and decoding
+* `public_key_to_address`, and `Wallet` addresses and WIF encoding (the base58 helpers `addr_encode` and `addr_decode` take any network)
 * Transaction and block validation
 * Transaction signing 
 * Script evaluation 

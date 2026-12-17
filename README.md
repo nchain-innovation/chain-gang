@@ -21,9 +21,9 @@ Full documentation index: [docs/README.md](docs/README.md).
 
 **All chains:** network parameters, P2P messages and node connections, block header checks (`BlockHeader::validate`: proof of work and median time past), and BIP-32 extended keys.
 
-**BSV only:** addresses and WIFs, transaction signing, script evaluation, transaction and block validation, HD wallets (`HdWallet`), Genesis upgrade, [Chronicle upgrade](docs/Chronicle.md) (OTDA sighash, opcodes, two-phase eval, `tx.version > 1` rules).
+**BSV only:** `public_key_to_address`, `Wallet` addresses and WIFs, transaction signing, script evaluation, transaction and block validation, HD wallets (`HdWallet`), Genesis upgrade, [Chronicle upgrade](docs/Chronicle.md) (OTDA sighash, opcodes, two-phase eval, `tx.version > 1` rules).
 
-chain-gang does not read segwit transactions, has no bech32 or cashaddr addresses, and does not apply BTC's or BCH's own rules. Transaction and block validation, addresses, WIFs and HD wallets refuse a BTC or BCH network rather than give a BSV answer for it. Header checks don't check a chain's difficulty adjustment on any network.
+chain-gang does not read segwit transactions, has no bech32 or cashaddr addresses, and does not apply BTC's or BCH's own rules. Transaction and block validation, `public_key_to_address`, `Wallet` (its addresses and WIF encoding) and HD wallets refuse a BTC or BCH network rather than give a BSV answer for it. The base58 helpers in `address` (`addr_encode`, `addr_decode`) work on any network and give the legacy form. Header checks don't check a chain's difficulty adjustment on any network.
 
 ## Rust usage
 

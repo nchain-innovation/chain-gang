@@ -45,14 +45,14 @@ Chronicle script rules apply when **`tx.version > 1`**. Use `version: 2` (or hig
 | Check | Python API |
 |-------|------------|
 | Version-only (offline / mempool-style) | `Tx.validate(utxos)` |
-| Consensus at a known block height | `Tx.validate_at_height(utxos, block_height, network)` — `network` is `BSV_Mainnet`, `BSV_Testnet`, or `BSV_STN` |
+| Consensus at a known block height | `Tx.validate_at_height(utxos, block_height, network)` — `network` is `BSV_Mainnet`, `BSV_Testnet`, `BSV_STN` or `BSV_Regtest`; a BTC or BCH network raises `ValueError` |
 | Script debugger / partial eval | `Context(tx_version=2, lock_script=...)` |
 
 See [docs/Chronicle.md](docs/Chronicle.md) for sighash routing, opcodes, two-phase evaluation, malleability rules, and script number limits.
 
 ## HD wallets
 
-BIP-32 / BIP-39 / BIP-44 support via `HdWallet` and watch-only `HdWatchWallet`. Guide: [docs/BIP-32-Python.md](docs/BIP-32-Python.md).
+BIP-32 / BIP-39 / BIP-44 support via `HdWallet` and watch-only `HdWatchWallet`. `HdWallet.from_seed` and `from_mnemonic` take a BSV network only; a BTC or BCH network raises `ValueError`. Guide: [docs/BIP-32-Python.md](docs/BIP-32-Python.md).
 
 ```python
 from tx_engine import HdWallet, bsv_coin_type

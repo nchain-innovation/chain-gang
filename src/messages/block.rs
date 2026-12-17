@@ -220,6 +220,8 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: &crate::chronicle::ChronicleValidationContext<'_>,
     ) -> Result<(), ChainGangError> {
+        // Before the context's height, so a BTC or BCH call gets the refusal
+        network.require_bsv_rules("Block validation")?;
         check_context_height(height, context)?;
         self.validate_contextual(
             height,
@@ -267,6 +269,8 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: &crate::chronicle::ChronicleValidationContext<'_>,
     ) -> Result<(), ChainGangError> {
+        // Before the context's height, so a BTC or BCH call gets the refusal
+        network.require_bsv_rules("Block validation")?;
         check_context_height(height, context)?;
         self.validate_body(
             height,
