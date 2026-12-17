@@ -53,7 +53,11 @@ fn validate(
         lock_time: 0,
     };
     let heights = HashMap::from([(point, 50)]);
-    let context = ChronicleValidationContext::new(200, 100, &heights, policy_limit);
+    // The scripts here are over the node's 500 kB script size policy (#312),
+    // which would stop them before the number limits this tests: lift it to
+    // the consensus limit
+    let context = ChronicleValidationContext::new(200, 100, &heights, policy_limit)
+        .with_script_size_policy_limit(Some(0));
     tx.validate_with_chronicle_context(
         true,
         true,

@@ -308,7 +308,7 @@ fn a_trimmed_bump_computes_the_nodes_it_leaves_out() {
 
 // --- BEEF ---
 
-const BRC62_EXAMPLE: &str = include_str!("data/brc62_beef.hex");
+const BRC62_EXAMPLE: &str = include_str!("vectors/brc62_beef.hex");
 
 #[test]
 fn the_brc_62_example_parses_and_verifies() {
@@ -392,10 +392,10 @@ fn beef_v2_carries_txid_only_entries() {
     // are allowed, as in `@bsv/sdk`
     let err = parsed.verify(&any, false).unwrap_err().to_string();
     assert!(err.contains("is txid-only"), "{err}");
-    let allow = |verify_scripts| VerifyOptions {
-        verify_scripts,
-        allow_txid_only: true,
-        ..VerifyOptions::default()
+    let allow = |verify_scripts| {
+        VerifyOptions::default()
+            .with_verify_scripts(verify_scripts)
+            .with_allow_txid_only(true)
     };
     parsed.verify_with(&any, &allow(false)).unwrap();
     let err = parsed
@@ -576,10 +576,7 @@ fn a_parent_is_checked_in_the_era_of_its_block() {
     assert!(beef_at(genesis - 1).verify(&any, true).is_err());
     beef_at(genesis - 1).verify(&any, false).unwrap();
     // The era follows the network's heights
-    let testnet = VerifyOptions {
-        network: Network::BSV_Testnet,
-        ..VerifyOptions::default()
-    };
+    let testnet = VerifyOptions::default().with_network(Network::BSV_Testnet);
     assert!(beef_at(genesis).verify_with(&any, &testnet).is_err());
 }
 
@@ -677,10 +674,7 @@ fn verify_err(beef: &Beef, options: &VerifyOptions) -> String {
 }
 
 fn no_scripts() -> VerifyOptions {
-    VerifyOptions {
-        verify_scripts: false,
-        ..VerifyOptions::default()
-    }
+    VerifyOptions::default().with_verify_scripts(false)
 }
 
 /// At most one of two transactions spending the same output can be mined
@@ -769,10 +763,10 @@ fn an_unmined_transaction_must_be_final() {
     check(lock, FINAL, &no_scripts()).unwrap();
     check(2_000_000_000, FINAL, &no_scripts()).unwrap();
     // A tip moves the next block on
-    let tip = |tip_height, median_time_past| VerifyOptions {
-        tip_height,
-        median_time_past,
-        ..no_scripts()
+    let tip = |tip_height, median_time_past| {
+        no_scripts()
+            .with_tip_height(tip_height)
+            .with_median_time_past(median_time_past)
     };
     check(1_000_000, 0, &tip(Some(1_000_000), None)).unwrap();
     assert!(check(1_000_001, 0, &tip(Some(1_000_000), None)).is_err());
@@ -809,10 +803,7 @@ fn a_coinbase_must_mature_before_it_is_spent() {
     };
     let child = spend(&[(coinbase.hash(), 0)], 1, 0, FINAL);
     let beef = beef_of(&[(coinbase, 1_000_000)], &[child]);
-    let at = |tip_height| VerifyOptions {
-        tip_height: Some(tip_height),
-        ..no_scripts()
-    };
+    let at = |tip_height| no_scripts().with_tip_height(Some(tip_height));
     // Spent in block 1,000,001, then 1,000,099: too soon
     let err = verify_err(&beef, &no_scripts());
     assert!(err.contains("before it matures"), "{err}");
@@ -848,4 +839,441 @@ fn atomic_beef_may_carry_a_mined_parents_ancestors() {
     beef.atomic_txid = Some(subject.hash());
     let err = verify_err(&beef, &no_scripts());
     assert!(err.contains("is not an ancestor of"), "{err}");
+}
+
+fn coinbase_tx(n: u8) -> Tx {
+    Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: OutPoint {
+                hash: chain_gang::messages::COINBASE_OUTPOINT_HASH,
+                index: chain_gang::messages::COINBASE_OUTPOINT_INDEX,
+            },
+            unlock_script: Script(vec![3, n, 0, 0]),
+            sequence: FINAL,
+        }],
+        outputs: vec![TxOut {
+            satoshis: 100,
+            lock_script: Script(vec![]),
+        }],
+        lock_time: 0,
+    }
+}
+
+/// A one-leaf BUMP at `height` that no transaction in the BEEF uses
+fn stray_bump(height: u64) -> MerklePath {
+    MerklePath {
+        block_height: height,
+        path: vec![vec![MerklePathLeaf {
+            offset: 0,
+            hash: Some(Hash256([0x5a; 32])),
+            txid: true,
+        }]],
+    }
+}
+
+/// A BUMP no transaction uses is checked with the chain too, so its height
+/// cannot make a coinbase look mature or a lock time look final
+#[test]
+fn a_bump_no_transaction_uses_is_still_checked() {
+    let coinbase = coinbase_tx(1);
+    let child = spend(&[(coinbase.hash(), 0)], 1, 0, FINAL);
+    let mut beef = beef_of(&[(coinbase.clone(), 1_000_000)], &[child]);
+    let known_root = coinbase.hash();
+    // The chain knows the coinbase's block only
+    let chain = |r: &Hash256, h: u64| *r == known_root && h == 1_000_000;
+    let err = beef
+        .verify_with(&chain, &no_scripts())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("before it matures"), "{err}");
+    beef.bumps.push(stray_bump(2_000_000));
+    let err = beef
+        .verify_with(&chain, &no_scripts())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("BUMP 1 root"), "{err}");
+    // A chain that does know that block lets its height count
+    let both = |r: &Hash256, h: u64| {
+        (*r == known_root && h == 1_000_000) || (*r == Hash256([0x5a; 32]) && h == 2_000_000)
+    };
+    beef.verify_with(&both, &no_scripts()).unwrap();
+
+    // The same for a lock time
+    let parent = spend(&[(Hash256([3; 32]), 0)], 1, 0, FINAL);
+    let locked = spend(&[(parent.hash(), 0)], 1, 3_000_000, 0);
+    let parent_root = parent.hash();
+    let mut beef = beef_of(&[(parent, 1_000_000)], &[locked]);
+    let chain = |r: &Hash256, h: u64| *r == parent_root && h == 1_000_000;
+    let err = beef
+        .verify_with(&chain, &no_scripts())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is not final in block"), "{err}");
+    beef.bumps.push(stray_bump(3_500_000));
+    let err = beef
+        .verify_with(&chain, &no_scripts())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("BUMP 1 root"), "{err}");
+}
+
+/// A tip below the Chronicle height is the tip: a chain shorter than it,
+/// as regtest's often is, still has its coinbases checked
+#[test]
+fn a_tip_below_the_chronicle_height_is_used() {
+    let any = |_: &Hash256, _: u64| true;
+    let coinbase = coinbase_tx(1);
+    let child = spend(&[(coinbase.hash(), 0)], 1, 0, FINAL);
+    let beef = beef_of(&[(coinbase, 100)], &[child]);
+    let regtest = |tip| {
+        no_scripts()
+            .with_network(Network::BSV_Regtest)
+            .with_tip_height(tip)
+    };
+    let err = verify_err(&beef, &regtest(Some(100)));
+    assert!(err.contains("at height 101, before it matures"), "{err}");
+    let err = verify_err(&beef, &regtest(Some(198)));
+    assert!(err.contains("before it matures"), "{err}");
+    beef.verify_with(&any, &regtest(Some(199))).unwrap();
+    // With no tip, the next block is at least the Chronicle height
+    beef.verify_with(&any, &regtest(None)).unwrap();
+    // A height lock against the real tip
+    let parent = spend(&[(Hash256([3; 32]), 0)], 1, 0, FINAL);
+    let locked = spend(&[(parent.hash(), 0)], 1, 150, 0);
+    let beef = beef_of(&[(parent, 100)], &[locked]);
+    let err = verify_err(&beef, &regtest(Some(149)));
+    assert!(err.contains("is not final in block 150"), "{err}");
+    beef.verify_with(&any, &regtest(Some(150))).unwrap();
+    // A BUMP above the tip is an error in the caller's tip
+    let err = verify_err(&beef, &regtest(Some(99)));
+    assert!(err.contains("above the tip height 99"), "{err}");
+}
+
+/// Amounts are checked without the scripts too
+#[test]
+fn amounts_are_checked_without_the_scripts() {
+    let any = |_: &Hash256, _: u64| true;
+    let parent = spend(&[(Hash256([3; 32]), 0)], 2, 0, FINAL);
+    let p = parent.hash();
+    let mut child = spend(&[(p, 0), (p, 1)], 1, 0, FINAL);
+    // 200 in, 200 out
+    child.outputs[0].satoshis = 200;
+    beef_of(&[(parent.clone(), 100)], std::slice::from_ref(&child))
+        .verify_with(&any, &no_scripts())
+        .unwrap();
+    child.outputs[0].satoshis = 201;
+    let err = verify_err(&beef_of(&[(parent.clone(), 100)], &[child]), &no_scripts());
+    assert!(
+        err.contains("spends 200 satoshis into outputs of 201"),
+        "{err}"
+    );
+    // An output out of range
+    let mut child = spend(&[(p, 0)], 1, 0, FINAL);
+    child.outputs[0].satoshis = -1;
+    let err = verify_err(&beef_of(&[(parent.clone(), 100)], &[child]), &no_scripts());
+    assert!(err.contains("bad-txns-vout-negative"), "{err}");
+    // A parent output out of range
+    let mut big = parent.clone();
+    big.outputs[0].satoshis = chain_gang::messages::MAX_SATOSHIS + 1;
+    let child = spend(&[(big.hash(), 0)], 1, 0, FINAL);
+    let err = verify_err(&beef_of(&[(big, 100)], &[child]), &no_scripts());
+    assert!(
+        err.contains("out of range (bad-txns-inputvalues-outofrange)"),
+        "{err}"
+    );
+    // Parents whose outputs sum past the most satoshis there are
+    let mut rich = spend(&[(Hash256([3; 32]), 0)], 2, 0, FINAL);
+    rich.outputs[0].satoshis = chain_gang::messages::MAX_SATOSHIS;
+    rich.outputs[1].satoshis = 1;
+    let r = rich.hash();
+    let child = spend(&[(r, 0), (r, 1)], 1, 0, FINAL);
+    let err = verify_err(&beef_of(&[(rich, 100)], &[child]), &no_scripts());
+    assert!(err.contains("more than the most satoshis"), "{err}");
+}
+
+/// A BEEF must hold a transaction to be about
+#[test]
+fn an_empty_beef_does_not_verify() {
+    let asked = std::cell::Cell::new(false);
+    let chain = |_: &Hash256, _: u64| {
+        asked.set(true);
+        true
+    };
+    let beef = Beef {
+        version: chain_gang::spv::BEEF_V1,
+        bumps: vec![],
+        txs: vec![],
+        atomic_txid: None,
+    };
+    let err = beef.verify(&chain, false).unwrap_err().to_string();
+    assert!(err.contains("no transactions"), "{err}");
+    assert!(!asked.get());
+}
+
+// --- Mutation gaps the review found ---
+
+fn tsc_with_nodes(n: usize, index: u64) -> TscProof {
+    TscProof {
+        index,
+        tx_or_id: TxOrId::Id(Hash256([1; 32])),
+        target: TscTarget::Height(1),
+        nodes: (0..n)
+            .map(|i| TscNode::Hash(Hash256([i as u8 + 2; 32])))
+            .collect(),
+    }
+}
+
+/// A proof may have 64 nodes, one per level of the tallest tree, and no more
+#[test]
+fn a_tsc_proof_may_have_64_nodes_and_no_more() {
+    let proof = tsc_with_nodes(64, u64::MAX);
+    proof.compute_root().unwrap();
+    assert_eq!(TscProof::from_hex(&proof.to_hex()).unwrap(), proof);
+    let proof = tsc_with_nodes(65, 0);
+    assert!(proof.compute_root().is_err());
+    let err = TscProof::from_hex(&proof.to_hex()).unwrap_err().to_string();
+    assert!(err.contains("65 nodes"), "{err}");
+    // 63 nodes cover indexes below 2^63
+    tsc_with_nodes(63, (1 << 63) - 1).compute_root().unwrap();
+    let err = tsc_with_nodes(63, 1 << 63)
+        .compute_root()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("beyond a tree of 63 levels"), "{err}");
+}
+
+/// The binary flags for each target, as the standard's table gives them
+#[test]
+fn the_tsc_binary_flags_are_the_standards() {
+    let block = block_of(2);
+    let base = tsc_for(&block, 0);
+    let targets = [
+        (TscTarget::BlockHash(block.header.hash()), "00"),
+        (TscTarget::Header(block.header.clone()), "02"),
+        (TscTarget::MerkleRoot(block.header.merkle_root), "04"),
+        (TscTarget::Height(7), "06"),
+        (TscTarget::Height(1 << 40), "06"),
+    ];
+    for (target, flags) in targets {
+        let proof = TscProof {
+            target: target.clone(),
+            ..base.clone()
+        };
+        let hex = proof.to_hex();
+        assert_eq!(&hex[..2], flags, "{target:?}");
+        assert_eq!(TscProof::from_hex(&hex).unwrap(), proof);
+        // With the whole transaction, bit 0 is set as well
+        let with_tx = TscProof {
+            tx_or_id: TxOrId::Tx(block.txns[0].clone()),
+            ..proof
+        };
+        let hex = with_tx.to_hex();
+        assert_eq!(
+            hex[1..2],
+            *format!("{}", flags.as_bytes()[1] - b'0' + 1),
+            "{target:?}"
+        );
+        assert_eq!(TscProof::from_hex(&hex).unwrap(), with_tx);
+    }
+}
+
+/// verify_tx proves a given transaction; verify alone proves whichever
+/// transaction the proof is of
+#[test]
+fn verify_tx_ties_the_proof_to_a_transaction() {
+    let block = block_of(4);
+    let proof = tsc_for(&block, 1);
+    proof.verify(&block.header).unwrap();
+    proof
+        .verify_tx(&block.txns[1].hash(), &block.header)
+        .unwrap();
+    let err = proof
+        .verify_tx(&block.txns[2].hash(), &block.header)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("The TSC proof is of"), "{err}");
+}
+
+/// A transaction declared longer than the input is refused without
+/// allocating the length
+#[test]
+fn a_tsc_transaction_longer_than_the_input_is_refused() {
+    // Flags 01 (transaction), index 0, length 2^20, then nothing
+    let err = TscProof::from_hex("0100fe00001000")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("TSC transaction declares 1048576 bytes"),
+        "{err}"
+    );
+}
+
+/// A parent mined before Chronicle is checked as pre-Chronicle: an opcode
+/// Chronicle restored is disabled in its output
+#[test]
+fn a_parent_is_checked_before_chronicle_by_its_block() {
+    use chain_gang::script::op_codes::{OP_1, OP_2, OP_2MUL};
+    let parent = Tx {
+        version: 1,
+        inputs: vec![TxIn {
+            prev_output: OutPoint {
+                hash: Hash256([3; 32]),
+                index: 0,
+            },
+            unlock_script: Script(vec![]),
+            sequence: FINAL,
+        }],
+        outputs: vec![TxOut {
+            satoshis: 1_000,
+            lock_script: Script(vec![OP_2MUL, OP_2, OP_EQUAL]),
+        }],
+        lock_time: 0,
+    };
+    let mut child = spend(&[(parent.hash(), 0)], 1, 0, FINAL);
+    child.inputs[0].unlock_script = Script(vec![OP_1]);
+    let chronicle = chain_gang::chronicle::CHRONICLE_ACTIVATION_MAINNET;
+    let any = |_: &Hash256, _: u64| true;
+    beef_of(&[(parent.clone(), chronicle)], std::slice::from_ref(&child))
+        .verify(&any, true)
+        .unwrap();
+    let err = beef_of(
+        &[(parent.clone(), chronicle - 1)],
+        std::slice::from_ref(&child),
+    )
+    .verify(&any, true)
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("disabled pre-Chronicle opcode"), "{err}");
+    // An unmined parent's outputs are current, so Chronicle's
+    let mut grandchild = spend(&[(child.hash(), 0)], 1, 0, FINAL);
+    let mut middle = child.clone();
+    middle.outputs[0].lock_script = Script(vec![OP_2MUL, OP_2, OP_EQUAL]);
+    grandchild.inputs[0].prev_output.hash = middle.hash();
+    grandchild.inputs[0].unlock_script = Script(vec![OP_1]);
+    beef_of(&[(parent, chronicle)], &[middle, grandchild])
+        .verify(&any, true)
+        .unwrap();
+}
+
+/// Scripts run in policy mode, as for a transaction sent to the mempool
+#[test]
+fn scripts_are_checked_by_policy() {
+    let parent = spend(&[(Hash256([3; 32]), 0)], 1, 0, FINAL);
+    let any = |_: &Hash256, _: u64| true;
+    let mut child = spend(&[(parent.hash(), 0)], 1, 0, FINAL);
+    // 5 pushed as one byte, where OP_5 is the minimal push
+    child.inputs[0].unlock_script = Script(vec![1, 5]);
+    let err = beef_of(&[(parent.clone(), 100)], &[child.clone()])
+        .verify(&any, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Non-minimal push"), "{err}");
+    child.inputs[0].unlock_script = Script(vec![chain_gang::script::op_codes::OP_5]);
+    beef_of(&[(parent, 100)], &[child])
+        .verify(&any, true)
+        .unwrap();
+}
+
+/// Signatures must use SIGHASH_FORKID
+#[test]
+fn signatures_must_use_forkid() {
+    use chain_gang::script::op_codes::{OP_CHECKSIG, OP_NOT};
+    let mut parent = spend(&[(Hash256([3; 32]), 0)], 1, 0, FINAL);
+    parent.outputs[0].lock_script = Script(vec![OP_CHECKSIG, OP_NOT]);
+    let mut child = spend(&[(parent.hash(), 0)], 1, 0, FINAL);
+    // A strict DER signature (r = s = 1) with SIGHASH_ALL and no FORKID,
+    // and the generator as the key
+    let mut unlock = vec![9, 0x30, 6, 2, 1, 1, 2, 1, 1, 0x01, 33];
+    unlock.extend(
+        hex::decode("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").unwrap(),
+    );
+    child.inputs[0].unlock_script = Script(unlock);
+    let any = |_: &Hash256, _: u64| true;
+    let err = beef_of(&[(parent, 100)], &[child])
+        .verify(&any, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("SIGHASH_FORKID not present"), "{err}");
+}
+
+/// The output a transaction spends is the one its outpoint names
+#[test]
+fn the_output_spent_is_the_one_named() {
+    let mut parent = spend(&[(Hash256([3; 32]), 0)], 2, 0, FINAL);
+    // Output 0 fails, output 1 passes
+    parent.outputs[0].lock_script = Script(vec![OP_0]);
+    let mut child = spend(&[(parent.hash(), 1)], 1, 0, FINAL);
+    child.inputs[0].unlock_script = Script(vec![chain_gang::script::op_codes::OP_1]);
+    let any = |_: &Hash256, _: u64| true;
+    beef_of(&[(parent.clone(), 100)], std::slice::from_ref(&child))
+        .verify(&any, true)
+        .unwrap();
+    child.inputs[0].prev_output.index = 0;
+    assert!(beef_of(&[(parent, 100)], &[child])
+        .verify(&any, true)
+        .is_err());
+}
+
+/// Reading checks the BEEF as Beef::check does
+#[test]
+fn reading_a_beef_checks_it() {
+    let mut beef = Beef::from_hex(BRC62_EXAMPLE.trim()).unwrap();
+    beef.txs.push(beef.txs[1].clone());
+    let hex = beef.to_hex().unwrap();
+    let err = Beef::from_hex(&hex).unwrap_err().to_string();
+    assert!(err.contains("in the BEEF twice"), "{err}");
+}
+
+/// With no tip given, the next block is the one after the highest BUMP
+#[test]
+fn the_next_block_is_after_the_highest_bump() {
+    let any = |_: &Hash256, _: u64| true;
+    let coinbase = coinbase_tx(1);
+    let child = spend(&[(coinbase.hash(), 0)], 1, 0, FINAL);
+    let other = spend(&[(Hash256([4; 32]), 0)], 1, 0, FINAL);
+    let at = |height| {
+        beef_of(
+            &[(coinbase.clone(), 1_000_000), (other.clone(), height)],
+            std::slice::from_ref(&child),
+        )
+    };
+    // Block 1,000,099 is the highest, so the child is in 1,000,100
+    at(1_000_099).verify_with(&any, &no_scripts()).unwrap();
+    let err = verify_err(&at(1_000_098), &no_scripts());
+    assert!(
+        err.contains("at height 1000099, before it matures"),
+        "{err}"
+    );
+}
+
+/// Scripts run under Chronicle rules even when the tip is below its height:
+/// a version 2 transaction may push 5 in one byte, which Chronicle's
+/// relaxed rules allow
+#[test]
+fn scripts_run_under_chronicle_below_its_height() {
+    let any = |_: &Hash256, _: u64| true;
+    let parent = spend(&[(Hash256([3; 32]), 0)], 1, 0, FINAL);
+    let mut child = spend(&[(parent.hash(), 0)], 1, 0, FINAL);
+    child.version = 2;
+    child.inputs[0].unlock_script = Script(vec![1, 5]);
+    let regtest = VerifyOptions::default()
+        .with_network(Network::BSV_Regtest)
+        .with_tip_height(Some(20_000));
+    let beef = beef_of(&[(parent, 19_000)], &[child]);
+    beef.verify_with(&any, &regtest).unwrap();
+    beef.verify_with(&any, &regtest.clone().with_tip_height(Some(100_000)))
+        .unwrap();
+    // The same tip below the Chronicle height
+    let low = |beef: &Beef| {
+        beef.verify_with(
+            &any,
+            &VerifyOptions::default()
+                .with_network(Network::BSV_Regtest)
+                .with_tip_height(Some(14_000)),
+        )
+    };
+    let mut early = beef.clone();
+    early.bumps[0].block_height = 13_000;
+    low(&early).unwrap();
 }
