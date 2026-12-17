@@ -266,5 +266,30 @@ mod tests {
         r.sig1 = vec![0; 256];
         assert!(r.validate().is_err());
         assert!(r.write(&mut Vec::new()).is_err());
+        let mut r = sample();
+        r.sig2 = vec![0; 256];
+        assert!(r.validate().is_err());
+        assert!(r.write(&mut Vec::new()).is_err());
+    }
+
+    /// The node's largest field: two 255-byte signatures and their length
+    /// bytes, 512 bytes (`revokemid.h`)
+    #[test]
+    fn two_255_byte_signatures_round_trip() {
+        let mut r = sample();
+        r.sig1 = vec![0x30; 255];
+        r.sig2 = vec![0x31; 255];
+        r.validate().unwrap();
+        let v = bytes(&r);
+        // The field's length, 512, as a compact size
+        assert_eq!(&v[4 + 99..4 + 102], &[0xfd, 0x00, 0x02]);
+        assert_eq!(v.len(), 4 + 99 + 3 + 512);
+        assert_eq!(Revokemid::read(&mut Cursor::new(&v)).unwrap(), r);
+        // A 256-byte signature cannot be encoded with its one-byte length;
+        // a field one byte longer than the largest is refused
+        let mut long = v[..4 + 99].to_vec();
+        long.extend([0xfd, 0x01, 0x02]);
+        long.extend([0u8; 513]);
+        assert!(Revokemid::read(&mut Cursor::new(&long)).is_err());
     }
 }

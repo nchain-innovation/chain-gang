@@ -164,6 +164,14 @@ mod tests {
     use hex;
     use std::io::Cursor;
 
+    /// The node's `PROTOCOL_VERSION` and `EXTENDED_PAYLOAD_VERSION`
+    /// (`version.h`), as literals
+    #[test]
+    fn protocol_versions_are_the_nodes() {
+        assert_eq!(PROTOCOL_VERSION, 70016);
+        assert_eq!(EXTENDED_PAYLOAD_VERSION, 70016);
+    }
+
     #[test]
     fn read_bytes() {
         let b = hex::decode("7f1101002500000000000000f2d2d25a00000000000000000000000000000000000000000000ffff2d32bffbdd1725000000000000000000000000000000000000000000000000008d501d3bb5369deb242f426974636f696e204142433a302e31362e30284542382e303b20626974636f7265292f6606080001".as_bytes()).unwrap();

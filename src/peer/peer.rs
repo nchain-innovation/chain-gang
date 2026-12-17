@@ -217,6 +217,12 @@ impl Peer {
 
     /// Sends a message to the peer, within [`Peer::send_limits`]
     ///
+    /// On a BSV network, a command without a limit of its own is limited to
+    /// 1 MiB until the peer's protoconf arrives, and for good with a peer
+    /// that never sends one; after it, to the limit the protoconf gives. On a
+    /// BTC or BCH network, whose nodes send no protoconf, the limit is
+    /// [`MAX_PAYLOAD_SIZE`] (32 MiB), as before protoconf support.
+    ///
     /// A message that [`Message::write_with_limits`] refuses before writing
     /// anything (for example a payload over the peer's limit) returns the
     /// error and leaves the peer connected. An error from the stream itself
@@ -327,18 +333,31 @@ impl Peer {
 
     /// What the peer accepts, as [`Peer::send`] applies it:
     /// - for commands without a limit of their own, the
-    ///   `max_recv_payload_length` of its protoconf; until it sends one, the
-    ///   legacy 1 MiB ([`MIN_MAX_RECV_PAYLOAD_LENGTH`]) every peer accepts,
-    ///   as the node assumes of a peer;
+    ///   `max_recv_payload_length` of its protoconf. Until a BSV peer sends
+    ///   one (and for good if it never does), the legacy 1 MiB
+    ///   ([`MIN_MAX_RECV_PAYLOAD_LENGTH`]) every BSV node accepts, as the
+    ///   node assumes of a peer. BTC and BCH nodes do not send a protoconf,
+    ///   so a peer on a BTC or BCH network is allowed [`MAX_PAYLOAD_SIZE`]
+    ///   until it sends one;
     /// - `extmsg`, for payloads over `u32::MAX` bytes, only if its version
     ///   is at least [`EXTENDED_PAYLOAD_VERSION`].
     pub fn send_limits(&self) -> SendLimits {
+        let default_max_payload_size = match self.network {
+            Network::BSV_Mainnet
+            | Network::BSV_Testnet
+            | Network::BSV_STN
+            | Network::BSV_Regtest => MIN_MAX_RECV_PAYLOAD_LENGTH,
+            Network::BTC_Mainnet
+            | Network::BTC_Testnet
+            | Network::BCH_Mainnet
+            | Network::BCH_Testnet => MAX_PAYLOAD_SIZE,
+        };
         let max_payload_size = self
             .protoconf
             .lock()
             .unwrap()
             .as_ref()
-            .map_or(MIN_MAX_RECV_PAYLOAD_LENGTH, |p| p.max_recv_payload_length);
+            .map_or(default_max_payload_size, |p| p.max_recv_payload_length);
         let extended = self
             .version
             .lock()
@@ -587,14 +606,14 @@ impl Drop for Peer {
     }
 }
 
-/// Reads the handshake message `expected`, named `what` in errors.
-///
 /// The protoconf chain-gang sends: what [`MessageHeader::validate`] accepts
 /// when given [`MAX_PAYLOAD_SIZE`], on the default stream policy
 fn our_protoconf() -> Protoconf {
     Protoconf::new(MAX_PAYLOAD_SIZE, DEFAULT_STREAM_POLICY)
 }
 
+/// Reads the handshake message `expected`, named `what` in errors.
+///
 /// The socket has a read timeout during the handshake. `Message::read` turns a
 /// timeout part-way through a payload into `Message::Partial`, which the
 /// handshake used to report as "Unexpected command"; this reports it as the
@@ -829,11 +848,19 @@ mod tests {
         node_protocol: u32,
         protoconfs: Vec<Protoconf>,
     ) -> (Arc<Peer>, std::sync::mpsc::Receiver<Message>) {
+        fake_node_on(Network::BSV_Regtest, node_protocol, protoconfs)
+    }
+
+    /// [`fake_node`] on `network`
+    fn fake_node_on(
+        network: Network,
+        node_protocol: u32,
+        protoconfs: Vec<Protoconf>,
+    ) -> (Arc<Peer>, std::sync::mpsc::Receiver<Message>) {
         use std::net::TcpListener;
         use std::sync::mpsc;
         use std::time::Instant;
 
-        let network = Network::BSV_Regtest;
         let magic = network.magic();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -946,6 +973,47 @@ mod tests {
             peer.send_limits().max_payload_size,
             crate::messages::MIN_MAX_RECV_PAYLOAD_LENGTH
         );
+    }
+
+    #[test]
+    fn a_btc_or_bch_peer_without_a_protoconf_is_sent_up_to_32_mib() {
+        use crate::messages::{Inv, InvVect, INV_VECT_TX};
+        use crate::util::Hash256;
+        for network in [
+            Network::BTC_Mainnet,
+            Network::BTC_Testnet,
+            Network::BCH_Mainnet,
+            Network::BCH_Testnet,
+        ] {
+            let (peer, rx) = fake_node_on(network, crate::messages::PROTOCOL_VERSION, vec![]);
+            wait_for("the handshake", || peer.connected());
+            assert_eq!(peer.protoconf(), None);
+            assert_eq!(peer.send_limits().max_payload_size, MAX_PAYLOAD_SIZE);
+            // 50,000 entries: 1,800,003 bytes, over the BSV default of 1 MiB
+            let getdata = Message::GetData(Inv {
+                objects: vec![
+                    InvVect {
+                        obj_type: INV_VECT_TX,
+                        hash: Hash256::default(),
+                    };
+                    50_000
+                ],
+            });
+            peer.send(&getdata).unwrap();
+            assert!(peer.connected());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match rx.recv_timeout(left) {
+                    Ok(Message::GetData(inv)) => {
+                        assert_eq!(inv.objects.len(), 50_000);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("{network}: the fake node did not get the getdata: {e:?}"),
+                }
+            }
+        }
     }
 
     #[test]
