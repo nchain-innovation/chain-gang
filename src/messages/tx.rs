@@ -1843,5 +1843,201 @@ mod tests {
             assert!(coinbase.coinbase());
             assert!(coinbase.eval_input(0, &prev_out, None).is_err());
         }
+
+        /// `<pk> OP_CHECKSIG` for `KEY`
+        fn checksig_lock() -> Script {
+            let mut lock = two_sig_lock();
+            // <pk> is 34 bytes; keep the second `<pk> OP_CHECKSIG`
+            lock.0.drain(..35);
+            lock
+        }
+
+        /// `tx` with input `input` spending `lock`, signed with `sighash_type`
+        fn sign_input(tx: &mut Tx, input: usize, lock: &Script, sighash_type: u8) {
+            let digest = sighash(
+                tx,
+                input,
+                &lock.0,
+                AMOUNT,
+                sighash_type,
+                &mut SigHashCache::new(),
+            )
+            .unwrap();
+            let sig = generate_signature(&KEY, &digest, sighash_type).unwrap();
+            let mut unlock = Script::new();
+            unlock.append_data(&sig);
+            tx.inputs[input].unlock_script = unlock;
+        }
+
+        fn passes(tx: &Tx, input: usize, prev_out: &TxOut) -> bool {
+            match tx.eval_input(input, prev_out, None) {
+                Ok(evaluation) => matches!(evaluation.final_stack, Some(Ok(()))),
+                Err(_) => false,
+            }
+        }
+
+        fn spends(lock: Script) -> TxOut {
+            TxOut {
+                satoshis: AMOUNT,
+                lock_script: lock,
+            }
+        }
+
+        /// The checker hashes the input being evaluated: a SINGLE signature
+        /// for input 1 commits to input 1's outpoint and output 1, so it
+        /// fails when checked as input 0's (#337 review).
+        #[test]
+        fn a_signature_on_input_1_is_checked_against_input_1() {
+            let (mut tx, _) = two_inputs();
+            let prev_out = spends(checksig_lock());
+            sign_input(&mut tx, 1, &prev_out.lock_script, SINGLE);
+            assert!(passes(&tx, 1, &prev_out));
+            // The same unlocking script on input 0 is not a signature for it
+            tx.inputs[0].unlock_script = tx.inputs[1].unlock_script.clone();
+            assert!(!passes(&tx, 0, &prev_out));
+        }
+
+        /// Policy requires SIGHASH_FORKID, as `Tx::validate` does: a valid
+        /// legacy signature fails (#337 review).
+        #[test]
+        fn a_signature_without_forkid_is_rejected() {
+            let mut tx = unsigned(1);
+            let prev_out = spends(checksig_lock());
+            sign_input(&mut tx, 0, &prev_out.lock_script, SIGHASH_ALL);
+            assert!(!passes(&tx, 0, &prev_out));
+            sign_input(&mut tx, 0, &prev_out.lock_script, ALL);
+            assert!(passes(&tx, 0, &prev_out));
+        }
+
+        /// A version 2 transaction may have a non-push unlocking script once
+        /// Chronicle is active; version 1 may not (#337 review).
+        #[test]
+        fn version_2_relaxes_the_push_only_rule() {
+            let prev_out = spends(Script(vec![op_codes::OP_5, op_codes::OP_EQUAL]));
+            let unlock = Script(vec![op_codes::OP_2, op_codes::OP_3, op_codes::OP_ADD]);
+            for (version, ok) in [(1, false), (2, true)] {
+                let mut tx = unsigned(version);
+                tx.inputs[0].unlock_script = unlock.clone();
+                assert_eq!(passes(&tx, 0, &prev_out), ok, "version {version}");
+            }
+        }
+
+        /// The output spent was made after Chronicle, so a restored opcode
+        /// runs (#337 review).
+        #[test]
+        fn a_restored_opcode_runs() {
+            let tx = unsigned(1);
+            let lock = Script(vec![
+                op_codes::OP_2,
+                op_codes::OP_2MUL,
+                op_codes::OP_4,
+                op_codes::OP_EQUAL,
+            ]);
+            assert!(passes(&tx, 0, &spends(lock)));
+        }
+
+        /// Policy rejects upgradable NOPs, as `Tx::validate` does (#337
+        /// review).
+        #[test]
+        fn an_upgradable_nop_is_rejected() {
+            let tx = unsigned(1);
+            assert!(passes(&tx, 0, &spends(Script(vec![op_codes::OP_1]))));
+            let lock = Script(vec![op_codes::OP_1, op_codes::OP_NOP1]);
+            assert!(tx.eval_input(0, &spends(lock), None).is_err());
+        }
+
+        /// Policy mode limits a script to the node's default 500,000 bytes,
+        /// as `Tx::validate` does (#327, #337 review).
+        #[test]
+        fn a_script_over_the_policy_size_limit_fails() {
+            let tx = unsigned(1);
+            // OP_1 <data> OP_DROP of `size` bytes: OP_PUSHDATA4 takes 5
+            let lock = |size: usize| {
+                let mut lock = Script(vec![op_codes::OP_1]);
+                lock.append_data(&vec![7; size - 7]);
+                lock.append(op_codes::OP_DROP);
+                assert_eq!(lock.0.len(), size);
+                spends(lock)
+            };
+            assert!(passes(&tx, 0, &lock(500_000)));
+            let over = tx.eval_input(0, &lock(500_001), None);
+            assert!(over.is_err(), "{over:?}");
+        }
+    }
+
+    /// Before Chronicle, a version 2 transaction is held to LOW_S as version
+    /// 1 is; after it, a high-S signature passes (#337 review).
+    ///
+    /// Two checks reject it, and either alone is enough: the interpreter's
+    /// LOW_S check, and the checker's own, as `validate_with_context` gives
+    /// it script version 1 before Chronicle, not the transaction's.
+    #[test]
+    fn a_high_s_signature_fails_before_chronicle_whatever_the_version() {
+        use crate::chronicle::CHRONICLE_ACTIVATION_MAINNET;
+        use crate::transaction::sighash::{sighash, SIGHASH_ALL, SIGHASH_FORKID};
+        use k256::ecdsa::signature::hazmat::PrehashSigner;
+        use k256::ecdsa::signature::SignatureEncoding;
+        use k256::ecdsa::{Signature, SigningKey};
+
+        let key = SigningKey::from_slice(&[41; 32]).unwrap();
+        let pubkey = key.verifying_key().to_sec1_bytes().to_vec();
+        let mut lock = Script::new();
+        lock.append_data(&pubkey);
+        lock.append(op_codes::OP_CHECKSIG);
+        let outpoint = OutPoint {
+            hash: Hash256([6; 32]),
+            index: 0,
+        };
+        let mut utxos = LinkedHashMap::new();
+        utxos.insert(
+            outpoint.clone(),
+            TxOut {
+                satoshis: 100,
+                lock_script: lock.clone(),
+            },
+        );
+        let sighash_type = SIGHASH_ALL | SIGHASH_FORKID;
+        let mut tx = Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                prev_output: outpoint,
+                unlock_script: Script::new(),
+                sequence: 0xffffffff,
+            }],
+            outputs: vec![TxOut {
+                satoshis: 90,
+                lock_script: Script(vec![op_codes::OP_1]),
+            }],
+            lock_time: 0,
+        };
+        let digest = sighash(&tx, 0, &lock.0, 100, sighash_type, &mut SigHashCache::new()).unwrap();
+        let low: Signature = key.sign_prehash(&digest.0).unwrap();
+        let high = crate::test_util::flip_to_high_s(&low);
+
+        let encode = |sig: Signature| {
+            let mut der = sig.to_der().to_vec();
+            der.push(sighash_type);
+            der
+        };
+        let at = |tx: &Tx, height| {
+            tx.validate_at_height(
+                true,
+                true,
+                &utxos,
+                &HashSet::new(),
+                height,
+                Network::BSV_Mainnet,
+            )
+        };
+        let mut unlock = Script::new();
+        unlock.append_data(&encode(high));
+        tx.inputs[0].unlock_script = unlock;
+        assert!(at(&tx, CHRONICLE_ACTIVATION_MAINNET).is_ok());
+        assert!(at(&tx, CHRONICLE_ACTIVATION_MAINNET - 1).is_err());
+
+        let mut unlock = Script::new();
+        unlock.append_data(&encode(low));
+        tx.inputs[0].unlock_script = unlock;
+        assert!(at(&tx, CHRONICLE_ACTIVATION_MAINNET - 1).is_ok());
     }
 }

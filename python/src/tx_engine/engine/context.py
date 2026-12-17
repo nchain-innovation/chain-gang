@@ -217,18 +217,10 @@ class Context:
         if self.tx_version == 1 and self.stack.size() != 1:
             return False
 
-        if self.stack.size() == 0:
-            return False
-
-        # if the size is 1, then check the top element for either empty or zero
-        if self.stack.size() == 1:
-            # no entry or 0 => false.
-            if self.get_stack() == Stack([[]]) or self.get_stack() == Stack([[0]]):
-                return False
-
-        if self.get_stack()[0] == [0] or self.get_stack()[0] == []:
-            return False
-        return True
+        # The top of the stack must be true, as the interpreter reads it. This
+        # used to compare the bottom item, which is bytes, with the lists [0]
+        # and [], which never matched, so any non-empty stack passed.
+        return self._stack_top_is_true()
 
     def get_stack(self) -> Stack:
         """ Return the data stack as human readable
