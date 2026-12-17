@@ -691,7 +691,6 @@ fn forkid_is_required_from_the_block_after_the_fork_height() {
     for (net, uahf) in [
         (Network::BSV_Mainnet, 478_558),
         (Network::BSV_Testnet, 1_155_875),
-        (Network::BCH_Mainnet, 478_558),
         (Network::BSV_STN, 15),
     ] {
         assert_eq!(net.uahf_height(), Some(uahf));
@@ -717,11 +716,23 @@ fn forkid_is_required_from_the_block_after_the_fork_height() {
     let b = blk(
         1,
         MTP + 1,
-        vec![coinbase_with(vec![OP_2, OP_3]), spend],
+        vec![coinbase_with(vec![OP_2, OP_3]), spend.clone()],
         REGTEST,
     );
     assert!(check_unmined(&b, 1, REGTEST, &utxos).is_err());
-    // BTC never forked.
+    // BCH forked at the same height as BSV mainnet, but block validation
+    // follows BSV's rules only, so it refuses BCH (#318). BTC never forked.
+    assert_eq!(Network::BCH_Mainnet.uahf_height(), Some(478_558));
+    let b = blk(
+        4,
+        MTP + 1,
+        vec![coinbase_at(478_558), spend.clone()],
+        Network::BCH_Mainnet,
+    );
+    assert_err(
+        check_unmined(&b, 478_558, Network::BCH_Mainnet, &utxos),
+        "not a BSV network",
+    );
     assert_eq!(Network::BTC_Mainnet.uahf_height(), None);
 }
 

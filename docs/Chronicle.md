@@ -2,6 +2,8 @@
 
 BSV Node v1.2.3 selects rules from three different facts. Transaction version alone is insufficient.
 
+Chronicle is a BSV upgrade only. `activation_height` returns `None` for the BTC and BCH networks, so `chronicle_rules_active` never turns Chronicle on there. The validators that take a network (`Tx::validate_at_height`, `Tx::validate_at_height_consensus` and `Block`'s `validate` functions) refuse a BTC or BCH network with `BadArgument`, because their rules are BSV's.
+
 | Rule | Selection |
 |---|---|
 | SIGHASH_CHRONICLE availability | Spending block has activated Chronicle |

@@ -183,6 +183,9 @@ impl Block {
     /// and BIP68 relative lock times. Those last two need the height each
     /// spent output was created at: [`Block::validate_with_coins`] checks
     /// them.
+    ///
+    /// The rules are BSV's, so a BTC or BCH `network` is refused with
+    /// `BadArgument`, here and in the other `validate` functions (#318).
     pub fn validate(
         &self,
         height: i32,
@@ -217,6 +220,8 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: &crate::chronicle::ChronicleValidationContext<'_>,
     ) -> Result<(), ChainGangError> {
+        // Before the context's height, so a BTC or BCH call gets the refusal
+        network.require_bsv_rules("Block validation")?;
         check_context_height(height, context)?;
         self.validate_contextual(
             height,
@@ -264,6 +269,8 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: &crate::chronicle::ChronicleValidationContext<'_>,
     ) -> Result<(), ChainGangError> {
+        // Before the context's height, so a BTC or BCH call gets the refusal
+        network.require_bsv_rules("Block validation")?;
         check_context_height(height, context)?;
         self.validate_body(
             height,
@@ -312,6 +319,8 @@ impl Block {
         coins: &HashMap<OutPoint, Coin>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
     ) -> Result<(), ChainGangError> {
+        // Before the proof of work, so the refusal does not depend on the block
+        network.require_bsv_rules("Block validation")?;
         self.header.check_proof_of_work(network)?;
         self.validate_unmined_with_coins(
             height,
@@ -337,6 +346,7 @@ impl Block {
         coins: &HashMap<OutPoint, Coin>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
     ) -> Result<(), ChainGangError> {
+        network.require_bsv_rules("Block validation")?;
         if let Some(context) = context {
             check_context_height(height, context)?;
         }
@@ -360,6 +370,8 @@ impl Block {
         pregenesis_outputs: &HashSet<OutPoint>,
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
     ) -> Result<(), ChainGangError> {
+        // Before the proof of work, so the refusal does not depend on the block
+        network.require_bsv_rules("Block validation")?;
         self.header.check_proof_of_work(network)?;
         self.validate_body(
             height,
@@ -385,6 +397,7 @@ impl Block {
         context: Option<&crate::chronicle::ChronicleValidationContext<'_>>,
         coins: Option<&HashMap<OutPoint, Coin>>,
     ) -> Result<(), ChainGangError> {
+        network.require_bsv_rules("Block validation")?;
         // The median time past needs the 11 headers before the block, or all
         // of them nearer the start of the chain.
         let needed = usize::try_from(height).unwrap_or(0).min(11);

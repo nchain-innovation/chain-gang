@@ -646,7 +646,9 @@ impl PyTx {
 
     /// Validate with BSV Chronicle activation enforced at ``block_height`` on ``network``.
     ///
-    /// ``network`` is one of ``BSV_Mainnet``, ``BSV_Testnet``, or ``BSV_STN``.
+    /// ``network`` is one of ``BSV_Mainnet``, ``BSV_Testnet``, ``BSV_STN`` or
+    /// ``BSV_Regtest``. The rules are BSV's, so a BTC or BCH network raises
+    /// ``ValueError``.
     /// Before activation, Chronicle signature types and relaxed rules are disabled;
     /// version > 1 by itself is not rejected. UTXO eras are assumed from spending
     /// height; use validate_with_chronicle_context for complete metadata.

@@ -49,7 +49,12 @@ impl HdWallet {
     }
 
     /// Creates an HD wallet from a BIP-32 seed.
+    ///
+    /// The wallet's addresses are BSV's, so a BTC or BCH `network` is refused
+    /// with `BadArgument` (#318). For a BIP-32 key on any network, use
+    /// [`master_extended_key_from_seed`].
     pub fn from_seed(network: Network, seed: &[u8]) -> Result<Self, ChainGangError> {
+        network.require_bsv_rules("An HD wallet")?;
         let master = master_extended_key_from_seed(network, seed)?;
         Ok(HdWallet { master })
     }

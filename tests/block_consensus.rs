@@ -13,7 +13,7 @@ use chain_gang::messages::{
 use chain_gang::network::Network;
 use chain_gang::script::op_codes::{OP_1, OP_2, OP_3};
 use chain_gang::script::Script;
-use chain_gang::util::Hash256;
+use chain_gang::util::{ChainGangError, Hash256};
 use linked_hash_map::LinkedHashMap;
 
 const NET: Network = Network::BSV_Regtest;
@@ -136,9 +136,26 @@ fn every_genesis_block_is_valid() {
         Network::BCH_Mainnet,
         Network::BCH_Testnet,
     ] {
-        net.genesis_block()
-            .validate(0, net, &[], &none, &HashSet::new())
+        let block = net.genesis_block();
+        assert_eq!(block.header.hash(), net.genesis_hash(), "{net:?}");
+        assert_eq!(block.merkle_root(), block.header.merkle_root, "{net:?}");
+        block
+            .header
+            .validate(net, &[])
             .unwrap_or_else(|e| panic!("{net:?}: {e}"));
+        // Block validation follows BSV's rules only, so it refuses BTC and
+        // BCH (#318)
+        let result = block.validate(0, net, &[], &none, &HashSet::new());
+        if net.is_bsv() {
+            result.unwrap_or_else(|e| panic!("{net:?}: {e}"));
+        } else {
+            match result {
+                Err(ChainGangError::BadArgument(m)) => {
+                    assert!(m.contains("not a BSV network"), "{net:?}: {m}")
+                }
+                other => panic!("{net:?}: expected a BadArgument, got {other:?}"),
+            }
+        }
     }
 }
 
