@@ -128,10 +128,19 @@ pub struct ChronicleValidationContext<'a> {
     pub block_height: u64,
     /// Network activation height, or an explicit private-chain override.
     ///
-    /// An override below the network's Genesis height (10,000 on regtest)
-    /// gives pre-Genesis rules with Chronicle active for blocks between the
-    /// two, a combination no BSV network has run and that this library does
-    /// not model as the node would. Keep an override at or above it.
+    /// An override below the network's Genesis height (10,000 on regtest) is
+    /// accepted but not modelled as the node would. The node takes the
+    /// protocol era from the Genesis height first (`GetProtocolEra`): below
+    /// it a block is pre-Genesis whatever the Chronicle height, so Chronicle
+    /// is never active there. Here a block between the two gets pre-Genesis
+    /// rules with Chronicle active, a combination no BSV network has run.
+    /// Neither validation API checks for it:
+    /// [`Tx::validate_with_chronicle_context`](crate::messages::Tx::validate_with_chronicle_context)
+    /// cannot, as this context does not name the network and the caller
+    /// chooses the Genesis rules, and
+    /// [`Block::validate_with_chronicle_context`](crate::messages::Block::validate_with_chronicle_context),
+    /// which is given the network, does not. Keep an override at or above
+    /// the Genesis height.
     pub activation_height: u64,
     /// Creation heights of spent outputs (including same-block outputs).
     pub utxo_heights: &'a std::collections::HashMap<crate::messages::OutPoint, u64>,
