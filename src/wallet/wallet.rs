@@ -14,7 +14,9 @@ use crate::{
         sighash::{sighash, sighash_checksig_index, uses_constant_digest, SigHashCache},
     },
     util::{hash160, ChainGangError, Hash256},
-    wallet::base58_checksum::{decode_base58_checksum_zeroizing, encode_base58_checksum},
+    wallet::base58_checksum::{
+        decode_base58_checksum_zeroizing, encode_base58_checksum, encode_base58_checksum_zeroizing,
+    },
 };
 
 /// WIF version byte prefix for mainnet private keys.
@@ -49,15 +51,14 @@ pub fn encode_wif(
     network: Network,
     compressed: bool,
 ) -> Result<String, ChainGangError> {
-    Ok(encode_wif_bytes(
-        &private_key.to_bytes(),
-        wif_prefix(network)?,
-        compressed,
-    ))
+    // The key's bytes are wiped when dropped, as is every copy made on the
+    // way to the string
+    let key = Zeroizing::new(private_key.to_bytes());
+    Ok(encode_wif_bytes(&key, wif_prefix(network)?, compressed))
 }
 
-/// Encodes 32 private-key bytes as WIF under `prefix`. The copy made on the
-/// way is wiped when dropped.
+/// Encodes 32 private-key bytes as WIF under `prefix`. The copies made on
+/// the way are wiped when dropped.
 pub(crate) fn encode_wif_bytes(key: &[u8], prefix: u8, compressed: bool) -> String {
     let mut bytes = Zeroizing::new(Vec::with_capacity(34));
     bytes.push(prefix);
@@ -65,7 +66,7 @@ pub(crate) fn encode_wif_bytes(key: &[u8], prefix: u8, compressed: bool) -> Stri
     if compressed {
         bytes.push(0x01);
     }
-    encode_base58_checksum(&bytes)
+    encode_base58_checksum_zeroizing(&bytes)
 }
 
 /// Decodes a WIF string into its network, signing key and whether the key's
@@ -261,6 +262,10 @@ pub struct Wallet {
 
 impl Wallet {
     /// Creates a wallet from a WIF-encoded private key.
+    ///
+    /// Testnet, STN and regtest share one WIF version byte (0xef), so a WIF
+    /// for any of them gives a [`Network::BSV_Testnet`] wallet. Set
+    /// [`Wallet::network`] afterwards for STN or regtest.
     pub fn from_wif(wif_key: &str) -> Result<Self, ChainGangError> {
         let (network, private_key, compressed) = decode_wif(wif_key)?;
         let public_key = *private_key.verifying_key();

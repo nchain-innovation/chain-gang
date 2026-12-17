@@ -1,5 +1,5 @@
 import unittest
-from tx_engine import Script, Tx, TxIn, TxOut
+from tx_engine import Script, Tx, TxIn, TxOut, hash160
 from tx_engine.interface.verify_script import activation_height, effective_chronicle_tx_version
 
 
@@ -63,6 +63,30 @@ class ChronicleContextTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     spend.validate_with_chronicle_context(
                         [parent], 200, 200, heights, consensus_only=True)
+
+    def test_p2sh_active(self):
+        # A P2SH output whose redeem script, OP_RETURN, fails when run
+        redeem = bytes([0x6a])
+        unlock = Script()
+        unlock.append_pushdata(redeem)
+        parent = Tx(1, [TxIn('66' * 32, 0, Script())],
+                    [TxOut(100, Script.parse_string('OP_HASH160 0x' + hash160(redeem).hex() + ' OP_EQUAL'))], 0)
+        spend = Tx(1, [TxIn(parent.id(), 0, unlock)],
+                   [TxOut(90, Script.parse_string('OP_1'))], 0)
+        args = ([parent], 200, 200, [(parent.id(), 0, 100)])
+        pregenesis = [(parent.id(), 0)]
+        for p2sh_active in (None, True):
+            with self.subTest(p2sh_active=p2sh_active), self.assertRaises(ValueError):
+                spend.validate_with_chronicle_context(
+                    *args, consensus_only=True, pregenesis_outpoints=pregenesis,
+                    p2sh_active=p2sh_active)
+        # Before BIP16 the output is an ordinary script, and the hash matches
+        spend.validate_with_chronicle_context(
+            *args, consensus_only=True, pregenesis_outpoints=pregenesis, p2sh_active=False)
+        # Policy mode applies BIP16 whatever the context says
+        with self.assertRaises(ValueError):
+            spend.validate_with_chronicle_context(
+                *args, consensus_only=False, pregenesis_outpoints=pregenesis, p2sh_active=False)
 
     def test_duplicate_creation_heights(self):
         parent = Tx(1, [TxIn('11' * 32, 0, Script())], [TxOut(100, Script.parse_string('OP_1'))], 0)

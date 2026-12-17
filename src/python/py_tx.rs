@@ -687,7 +687,11 @@ impl PyTx {
     /// ``script_size_policy_limit`` sets the largest script policy mode runs
     /// after Genesis, in bytes: ``None`` keeps the node's 500 kB, and 0 means
     /// the consensus limit.
-    #[pyo3(signature = (utxos, block_height, activation_height, utxo_heights, consensus_only=false, script_num_policy_limit=None, pregenesis_outpoints=None, discourage_upgradable_nops=None, stack_memory_policy_limit=None, stack_memory_consensus_limit=None, script_size_policy_limit=None))]
+    /// ``p2sh_active`` says whether BIP16 (P2SH) is active for the spending
+    /// block, as the node activates it from the block after the network's
+    /// P2SH height. ``None`` means active. Policy mode applies it either way,
+    /// as the node's mempool does.
+    #[pyo3(signature = (utxos, block_height, activation_height, utxo_heights, consensus_only=false, script_num_policy_limit=None, pregenesis_outpoints=None, discourage_upgradable_nops=None, stack_memory_policy_limit=None, stack_memory_consensus_limit=None, script_size_policy_limit=None, p2sh_active=None))]
     #[allow(clippy::too_many_arguments)]
     fn validate_with_chronicle_context(
         &self,
@@ -702,6 +706,7 @@ impl PyTx {
         stack_memory_policy_limit: Option<u64>,
         stack_memory_consensus_limit: Option<u64>,
         script_size_policy_limit: Option<u64>,
+        p2sh_active: Option<bool>,
     ) -> PyResult<()> {
         let tx = self.as_tx()?;
         let processed = build_processed_utxos(&tx, &utxos)?;
@@ -734,7 +739,8 @@ impl PyTx {
             script_num_policy_limit,
         )
         .with_stack_memory_limits(stack_memory_policy_limit, stack_memory_consensus_limit)
-        .with_script_size_policy_limit(script_size_policy_limit);
+        .with_script_size_policy_limit(script_size_policy_limit)
+        .with_p2sh_active(p2sh_active.unwrap_or(true));
         match discourage_upgradable_nops {
             Some(discourage) => tx.validate_with_chronicle_context_and_nop_policy(
                 true,
