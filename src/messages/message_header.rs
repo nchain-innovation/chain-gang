@@ -104,8 +104,9 @@ impl MessageHeader {
     }
 
     /// The largest payload accepted for this header's command, as
-    /// [`MessageHeader::max_payload_size`], with block-like commands limited
-    /// to [`MAX_BLOCK_PAYLOAD_SIZE`]
+    /// [`MessageHeader::max_payload_size`], with block-like commands
+    /// (`block`, `cmpctblock` and `blocktxn`) limited to
+    /// [`MAX_BLOCK_PAYLOAD_SIZE`]
     ///
     /// [`MAX_BLOCK_PAYLOAD_SIZE`]: messages::MAX_BLOCK_PAYLOAD_SIZE
     pub fn max_payload_len(&self, default_max: u32) -> u64 {
@@ -120,29 +121,32 @@ impl MessageHeader {
     ///
     /// As the node's `GetMaxMessageLength` (bitcoin-sv `src/protocol.cpp`),
     /// for the commands chain-gang parses:
-    /// - `tx`: [`MAX_TX_PAYLOAD_SIZE`], the consensus maximum transaction size
-    ///   after Genesis;
+    /// - `tx` and `datareftx`: [`MAX_TX_PAYLOAD_SIZE`], the consensus maximum
+    ///   transaction size after Genesis;
     /// - `getblocktxn`: [`MAX_GETBLOCKTXN_PAYLOAD_SIZE`];
     /// - `protoconf`: [`MAX_PROTOCONF_PAYLOAD_SIZE`], 1 MiB;
-    /// - `block`, `cmpctblock` and `blocktxn`: the node uses its maximum block
-    ///   size; chain-gang has none, so these are limited only by the `u32`
-    ///   size field;
-    /// - everything else: `default_max`.
+    /// - `block`, `cmpctblock` and `blocktxn`: the node uses its maximum
+    ///   block size; chain-gang has none, so these are limited only by the
+    ///   `u32` size field;
+    /// - everything else, `hdrsen` and `dsdetected` included: `default_max`.
     ///
-    /// The node also gives `datareftx` the `tx` limit and `hdrsen` the block
-    /// limit. chain-gang neither parses nor requests those messages, so it
-    /// keeps them at `default_max` rather than buffer up to
-    /// [`MAX_BLOCK_PAYLOAD_SIZE`] (`u32::MAX` bytes) of a payload it would
-    /// discard.
+    /// The node treats `hdrsen` as block-like too, but chain-gang keeps it
+    /// to `default_max`. chain-gang does not send `gethdrsen`, so any
+    /// `hdrsen` it receives is unasked for, and one parses into some nine
+    /// times its size. An honest node cuts an `hdrsen` at the receiver's
+    /// advertised protoconf limit (`net_processing.cpp`), which `Peer` sets
+    /// to `default_max`, so it never needs more.
     ///
     /// [`MAX_BLOCK_PAYLOAD_SIZE`]: messages::MAX_BLOCK_PAYLOAD_SIZE
     /// [`MAX_TX_PAYLOAD_SIZE`]: messages::MAX_TX_PAYLOAD_SIZE
     /// [`MAX_GETBLOCKTXN_PAYLOAD_SIZE`]: messages::MAX_GETBLOCKTXN_PAYLOAD_SIZE
     /// [`MAX_PROTOCONF_PAYLOAD_SIZE`]: messages::MAX_PROTOCONF_PAYLOAD_SIZE
     pub fn max_payload_size(&self, default_max: u32) -> u32 {
-        use messages::commands::{BLOCK, BLOCKTXN, CMPCTBLOCK, GETBLOCKTXN, PROTOCONF, TX};
+        use messages::commands::{
+            BLOCK, BLOCKTXN, CMPCTBLOCK, DATAREFTX, GETBLOCKTXN, PROTOCONF, TX,
+        };
         match self.message_command() {
-            TX => messages::MAX_TX_PAYLOAD_SIZE,
+            TX | DATAREFTX => messages::MAX_TX_PAYLOAD_SIZE,
             GETBLOCKTXN => messages::MAX_GETBLOCKTXN_PAYLOAD_SIZE,
             PROTOCONF => messages::MAX_PROTOCONF_PAYLOAD_SIZE,
             BLOCK | CMPCTBLOCK | BLOCKTXN => u32::MAX,

@@ -15,7 +15,7 @@ fn bad(msg: impl Into<String>) -> ChainGangError {
 const MAX_NODES: usize = 64;
 
 /// What a TSC proof's `target` identifies its block by
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TscTarget {
     /// The block's hash (`targetType` `hash`, the default)
@@ -29,7 +29,7 @@ pub enum TscTarget {
 }
 
 /// The proven transaction, or just its id
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TxOrId {
     /// The txid
@@ -49,7 +49,7 @@ impl TxOrId {
 }
 
 /// One node of a TSC proof
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TscNode {
     /// A sibling hash
@@ -61,7 +61,7 @@ pub enum TscNode {
 
 /// A TSC merkle proof of one transaction: a branch, not a tree, and not
 /// composite, which the standard leaves to extensions
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TscProof {
     /// The transaction's position in its block
     pub index: u64,
