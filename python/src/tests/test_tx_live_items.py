@@ -306,6 +306,32 @@ class LiveScriptsTest(unittest.TestCase):
         self.assertEqual(tx.tx_outs[0].script_pubkey, Script([0x51]))
         self.assertNotEqual(copy, tx)
 
+    def test_reading_a_script_while_it_is_changed_raises(self):
+        # append_big_integer holds its script while it calls str() on its
+        # argument, so an int subclass can read the Tx part-way through. That
+        # read must raise ValueError, not panic
+        tx = make_tx()
+        script = tx.tx_ins[0].script_sig
+        errors = []
+
+        class Reentrant(int):
+            def __str__(self):
+                for read in (tx.id, tx.serialize, lambda: repr(tx), tx.copy,
+                             lambda: repr(tx.tx_ins[0])):
+                    try:
+                        read()
+                    except ValueError as e:
+                        errors.append(str(e))
+                return int.__str__(self)
+
+        script.append_big_integer(Reentrant(1000))
+        self.assertEqual(len(errors), 5)
+        for e in errors:
+            self.assertIn("Script is in use", e)
+        # The outer call completed, and the Tx reads normally again
+        self.assertNotEqual(tx.tx_ins[0].script_sig, Script([0x51]))
+        tx.id()
+
 
 if __name__ == "__main__":
     unittest.main()

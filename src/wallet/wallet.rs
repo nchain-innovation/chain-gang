@@ -148,9 +148,10 @@ pub fn wif_to_network_and_private_key_bytes(
 }
 
 /// `key`'s scalar as bytes, in a buffer wiped on drop. The `FieldBytes` that
-/// `SigningKey::to_bytes` returns is wiped here before it goes out of scope,
-/// and the bytes are copied straight into the `Zeroizing` buffer rather than
-/// moved through an intermediate array.
+/// `SigningKey::to_bytes` returns is wiped before it goes out of scope. This
+/// wipes those two buffers only: copies the compiler makes on the stack when
+/// the key or the returned array is moved, and the `k256`/`ecdsa` crates'
+/// own temporaries, are not wiped (see `tests/key_material_wiped.rs`).
 fn private_key_bytes(key: &SigningKey) -> Zeroizing<[u8; 32]> {
     let mut field_bytes = key.to_bytes();
     let mut out = Zeroizing::new([0u8; 32]);

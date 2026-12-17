@@ -41,8 +41,8 @@ Context -left-> Script: Executes
 
 class Tx {
 version: int
-tx_ins: List[TxIn]
-tx_outs: List[TxIn]
+tx_ins: Tuple[TxIn, ...]
+tx_outs: Tuple[TxOut, ...]
 locktime: int
 
 __init__(version: int, tx_ins: [TxIn], tx_outs: [TxOut], locktime: int) -> Tx
