@@ -1,7 +1,7 @@
 use std::io;
 use std::io::Read;
 
-use crate::messages::{Message, MessageHeader, MAX_PAYLOAD_SIZE};
+use crate::messages::{is_extmsg, Message, MessageHeader, MAX_PAYLOAD_SIZE};
 use crate::util::{ChainGangError, Serializable};
 
 /// Most bytes asked of the socket in one read.
@@ -61,13 +61,28 @@ impl<'a> AtomicReader<'a> {
             if let Err(e) = self.fill(MessageHeader::SIZE) {
                 return timeout_or_error(e);
             }
+            // An extmsg header has 20 more bytes: its command and 64-bit size
+            if is_extmsg(
+                self.buf[4..16]
+                    .try_into()
+                    .expect("a header has a 12-byte command"),
+            ) {
+                if let Err(e) = self.fill(MessageHeader::EXTENDED_SIZE) {
+                    return timeout_or_error(e);
+                }
+            }
             let header = MessageHeader::read(&mut &self.buf[..])?;
             header.validate(magic, MAX_PAYLOAD_SIZE)?;
             Message::check_payload_size(&header)?;
             self.buf.clear();
             self.header = Some(header);
         }
-        let size = self.header.as_ref().map_or(0, |h| h.payload_size as usize);
+        let size = match &self.header {
+            Some(h) => usize::try_from(h.payload_len()).map_err(|_| {
+                ChainGangError::BadData(format!("Payload of {} bytes", h.payload_len()))
+            })?,
+            None => 0,
+        };
         if let Err(e) = self.fill(size) {
             return timeout_or_error(e);
         }
@@ -244,6 +259,45 @@ mod test {
         }
     }
 
+    /// An extmsg header is 44 bytes: the reader must wait for all of them,
+    /// wherever the bytes stop, and stay in step after the payload.
+    #[test]
+    fn an_extmsg_split_across_reads_is_read_whole() {
+        use crate::messages::{ExtendedMessageHeader, MessageHeader};
+        let tx = tx_with_script(3_000);
+        let mut payload = Vec::new();
+        tx.write(&mut payload).unwrap();
+        let header = MessageHeader {
+            magic: MAGIC,
+            command: crate::messages::commands::EXTMSG,
+            payload_size: u32::MAX,
+            checksum: [0; 4],
+            extended: Some(ExtendedMessageHeader {
+                command: crate::messages::commands::TX,
+                payload_size: payload.len() as u64,
+            }),
+        };
+        let mut wire = Vec::new();
+        header.write(&mut wire).unwrap();
+        wire.extend(&payload);
+        Message::Ping(Ping { nonce: 7 })
+            .write(&mut wire, MAGIC)
+            .unwrap();
+        let total = wire.len();
+        for split in [10, 24, 30, 43, 44, 45, 1_000, total - 33] {
+            for max_read in [usize::MAX, 7] {
+                let got = read_all(wire.clone(), vec![split, total], max_read);
+                let what = format!("split at {split}, reads of {max_read}");
+                assert_eq!(got.len(), 2, "{what}");
+                assert!(matches!(&got[0], Message::Tx(t) if *t == tx), "{what}");
+                assert!(
+                    matches!(&got[1], Message::Ping(p) if p.nonce == 7),
+                    "{what}"
+                );
+            }
+        }
+    }
+
     /// Over a real socket set up as the peer loop's is (blocking, no read
     /// timeout), a large message sent in pieces arrives in short reads. The
     /// old reader turned each short read into a timeout and lost the payload.
@@ -331,6 +385,7 @@ mod test {
             command: crate::messages::commands::BLOCK,
             payload_size: u32::MAX,
             checksum: [0; 4],
+            extended: None,
         };
         let mut wire = Vec::new();
         header.write(&mut wire).unwrap();
@@ -367,6 +422,7 @@ mod test {
             command,
             payload_size,
             checksum: [0; 4],
+            extended: None,
         };
         let mut wire = Vec::new();
         header.write(&mut wire).unwrap();

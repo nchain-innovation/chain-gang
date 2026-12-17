@@ -51,6 +51,27 @@ pub fn read_exact_vec(
     Ok(buf)
 }
 
+/// A string the node reads as raw bytes, as a `String` of the same length
+///
+/// The node keeps such a field (a protoconf's stream policies, a version's
+/// user agent) as bytes and accepts any. Each byte that is not part of valid
+/// UTF-8 becomes `?`, so the string has exactly as many bytes as were read
+/// and a length limit applies to it as it did to the bytes.
+pub(crate) fn string_from_raw_bytes(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            let bytes = e.into_bytes();
+            let mut s = String::with_capacity(bytes.len());
+            for chunk in bytes.utf8_chunks() {
+                s.push_str(chunk.valid());
+                s.extend(std::iter::repeat_n('?', chunk.invalid().len()));
+            }
+            s
+        }
+    }
+}
+
 /// Capacity to reserve for a declared element count, bounded by
 /// [`MAX_PREALLOC_ELEMENTS`].
 pub fn bounded_capacity(declared: u64) -> usize {
@@ -71,6 +92,17 @@ mod tests {
         let mut reader = Cursor::new(vec![1u8, 2, 3]);
         let result = read_exact_vec(&mut reader, 1 << 48, "locking script");
         assert!(matches!(result, Err(ChainGangError::BadData(_))));
+    }
+
+    #[test]
+    fn invalid_utf8_becomes_one_question_mark_per_byte() {
+        assert_eq!(string_from_raw_bytes(b"Default".to_vec()), "Default");
+        assert_eq!(string_from_raw_bytes(vec![0xff]), "?");
+        // A truncated two-byte sequence, a lone continuation byte, a valid
+        // two-byte character and an overlong encoding
+        let s = string_from_raw_bytes(vec![b'a', 0xc3, b'b', 0x80, 0xc3, 0xa9, 0xc0, 0xaf]);
+        assert_eq!(s, "a?b?\u{e9}??");
+        assert_eq!(s.len(), 8);
     }
 
     #[test]

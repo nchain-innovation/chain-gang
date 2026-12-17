@@ -38,6 +38,7 @@ fn header(command: [u8; 12], payload_size: u32) -> MessageHeader {
         command,
         payload_size,
         checksum: [0; 4],
+        extended: None,
     }
 }
 

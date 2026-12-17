@@ -14,26 +14,76 @@ use sha2::{Digest, Sha256};
  ** This states that the size of the buffer can not be greater than INT_MAX (+2147483647)
  */
 
+/// The extended fields of an `extmsg` header (protocol 70016): the real
+/// command and a 64-bit payload size
+///
+/// As the node's `CExtendedMessageHeader`. The node sends a message this way
+/// when its payload is over `u32::MAX` bytes, and only to a peer whose
+/// version is at least [`EXTENDED_PAYLOAD_VERSION`]. Its payload has no
+/// checksum.
+///
+/// [`EXTENDED_PAYLOAD_VERSION`]: messages::EXTENDED_PAYLOAD_VERSION
+#[derive(Debug, Default, PartialEq, Eq, Hash, Clone)]
+pub struct ExtendedMessageHeader {
+    /// The command of the message carried
+    pub command: [u8; 12],
+    /// Its payload size
+    pub payload_size: u64,
+}
+
 /// Header that begins all messages
 #[derive(Default, PartialEq, Eq, Hash, Clone)]
 pub struct MessageHeader {
     /// Magic bytes indicating the network type
     pub magic: [u8; 4],
-    /// Command name
+    /// Command name: `extmsg` for an extended message
     pub command: [u8; 12],
-    /// Payload size
+    /// Payload size, which an extended message does not use
     pub payload_size: u32,
-    /// First 4 bytes of SHA256(SHA256(payload))
+    /// First 4 bytes of SHA256(SHA256(payload)), which an extended message
+    /// does not use
     pub checksum: [u8; 4],
+    /// For an `extmsg`, its real command and payload size
+    pub extended: Option<ExtendedMessageHeader>,
+}
+
+/// Whether a header's command makes it an extended header: as the node's
+/// `CMessageHeader::IsExtended` (`protocol.cpp`), any command starting with
+/// `extmsg`
+pub fn is_extmsg(command: &[u8; 12]) -> bool {
+    command.starts_with(b"extmsg")
 }
 
 impl MessageHeader {
     /// Size of the message header in bytes
     pub const SIZE: usize = 24;
 
+    /// Size of an extended (`extmsg`) message header in bytes
+    pub const EXTENDED_SIZE: usize = 44;
+
     /// Returns the size of the header in bytes
     pub fn size(&self) -> usize {
-        MessageHeader::SIZE
+        if self.extended.is_some() {
+            MessageHeader::EXTENDED_SIZE
+        } else {
+            MessageHeader::SIZE
+        }
+    }
+
+    /// The command of the message: for an `extmsg`, the command it carries
+    pub fn message_command(&self) -> [u8; 12] {
+        match &self.extended {
+            Some(ext) => ext.command,
+            None => self.command,
+        }
+    }
+
+    /// The payload size: for an `extmsg`, its 64-bit size
+    pub fn payload_len(&self) -> u64 {
+        match &self.extended {
+            Some(ext) => ext.payload_size,
+            None => u64::from(self.payload_size),
+        }
     }
 
     /// Checks if the header is valid
@@ -46,11 +96,24 @@ impl MessageHeader {
             let msg = format!("Bad magic: {:?}", self.magic);
             return Err(ChainGangError::BadData(msg));
         }
-        if self.payload_size > self.max_payload_size(max_size) {
-            let msg = format!("Bad size: {:?}", self.payload_size);
+        if self.payload_len() > self.max_payload_len(max_size) {
+            let msg = format!("Bad size: {:?}", self.payload_len());
             return Err(ChainGangError::BadData(msg));
         }
         Ok(())
+    }
+
+    /// The largest payload accepted for this header's command, as
+    /// [`MessageHeader::max_payload_size`], with block-like commands limited
+    /// to [`MAX_BLOCK_PAYLOAD_SIZE`]
+    ///
+    /// [`MAX_BLOCK_PAYLOAD_SIZE`]: messages::MAX_BLOCK_PAYLOAD_SIZE
+    pub fn max_payload_len(&self, default_max: u32) -> u64 {
+        use messages::commands::{BLOCK, BLOCKTXN, CMPCTBLOCK};
+        match self.message_command() {
+            BLOCK | CMPCTBLOCK | BLOCKTXN => messages::MAX_BLOCK_PAYLOAD_SIZE,
+            _ => u64::from(self.max_payload_size(default_max)),
+        }
     }
 
     /// The largest payload accepted for this header's command
@@ -60,6 +123,7 @@ impl MessageHeader {
     /// - `tx`: [`MAX_TX_PAYLOAD_SIZE`], the consensus maximum transaction size
     ///   after Genesis;
     /// - `getblocktxn`: [`MAX_GETBLOCKTXN_PAYLOAD_SIZE`];
+    /// - `protoconf`: [`MAX_PROTOCONF_PAYLOAD_SIZE`], 1 MiB;
     /// - `block`, `cmpctblock` and `blocktxn`: the node uses its maximum block
     ///   size; chain-gang has none, so these are limited only by the `u32`
     ///   size field;
@@ -67,16 +131,20 @@ impl MessageHeader {
     ///
     /// The node also gives `datareftx` the `tx` limit and `hdrsen` the block
     /// limit. chain-gang neither parses nor requests those messages, so it
-    /// keeps them at `default_max` rather than buffer up to 4 GiB of a
-    /// payload it would discard.
+    /// keeps them at `default_max` rather than buffer up to
+    /// [`MAX_BLOCK_PAYLOAD_SIZE`] (`u32::MAX` bytes) of a payload it would
+    /// discard.
     ///
+    /// [`MAX_BLOCK_PAYLOAD_SIZE`]: messages::MAX_BLOCK_PAYLOAD_SIZE
     /// [`MAX_TX_PAYLOAD_SIZE`]: messages::MAX_TX_PAYLOAD_SIZE
     /// [`MAX_GETBLOCKTXN_PAYLOAD_SIZE`]: messages::MAX_GETBLOCKTXN_PAYLOAD_SIZE
+    /// [`MAX_PROTOCONF_PAYLOAD_SIZE`]: messages::MAX_PROTOCONF_PAYLOAD_SIZE
     pub fn max_payload_size(&self, default_max: u32) -> u32 {
-        use messages::commands::{BLOCK, BLOCKTXN, CMPCTBLOCK, GETBLOCKTXN, TX};
-        match self.command {
+        use messages::commands::{BLOCK, BLOCKTXN, CMPCTBLOCK, GETBLOCKTXN, PROTOCONF, TX};
+        match self.message_command() {
             TX => messages::MAX_TX_PAYLOAD_SIZE,
             GETBLOCKTXN => messages::MAX_GETBLOCKTXN_PAYLOAD_SIZE,
+            PROTOCONF => messages::MAX_PROTOCONF_PAYLOAD_SIZE,
             BLOCK | CMPCTBLOCK | BLOCKTXN => u32::MAX,
             _ => default_max,
         }
@@ -87,14 +155,18 @@ impl MessageHeader {
         // payload_size may be up to u32::MAX for block-like commands and
         // 1 GB for tx (see max_payload_size), so this must not be trusted to
         // size an allocation before the bytes arrive.
-        let p = read_exact_vec(reader, u64::from(self.payload_size), "message payload")?;
+        let p = read_exact_vec(reader, self.payload_len(), "message payload")?;
         self.verify_checksum(&p)?;
         Ok(p)
     }
 
     /// Checks `payload` against the header's checksum: the first 4 bytes of
-    /// SHA256(SHA256(payload)).
+    /// SHA256(SHA256(payload)). An extended message has no checksum, as in
+    /// the node.
     pub fn verify_checksum(&self, payload: &[u8]) -> Result<(), ChainGangError> {
+        if self.extended.is_some() {
+            return Ok(());
+        }
         let h = Sha256::digest(Sha256::digest(payload));
         if h[..4] != self.checksum {
             let msg = format!("Bad checksum: {:?} != {:?}", &h[..4], self.checksum);
@@ -120,14 +192,38 @@ impl Serializable<MessageHeader> for MessageHeader {
         ret.payload_size = c.read_u32::<LittleEndian>()?;
         c.read_exact(&mut ret.checksum)?;
 
+        if is_extmsg(&ret.command) {
+            let mut p = [0u8; MessageHeader::EXTENDED_SIZE - MessageHeader::SIZE];
+            reader.read_exact(&mut p)?;
+            let mut c = Cursor::new(p);
+            let mut ext = ExtendedMessageHeader::default();
+            c.read_exact(&mut ext.command)?;
+            ext.payload_size = c.read_u64::<LittleEndian>()?;
+            ret.extended = Some(ext);
+        }
+
         Ok(ret)
     }
 
+    /// Refuses a header whose `extended` fields disagree with its command,
+    /// since [`MessageHeader::read`] reads the extended fields exactly when
+    /// the command starts with `extmsg`. Nothing is written when it is
+    /// refused.
     fn write(&self, writer: &mut dyn Write) -> io::Result<()> {
+        if is_extmsg(&self.command) != self.extended.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an extmsg header needs its extended fields, and only an extmsg header has them",
+            ));
+        }
         writer.write_all(&self.magic)?;
         writer.write_all(&self.command)?;
         writer.write_u32::<LittleEndian>(self.payload_size)?;
         writer.write_all(&self.checksum)?;
+        if let Some(ext) = &self.extended {
+            writer.write_all(&ext.command)?;
+            writer.write_u64::<LittleEndian>(ext.payload_size)?;
+        }
         Ok(())
     }
 }
@@ -141,9 +237,18 @@ impl fmt::Debug for MessageHeader {
         };
         write!(
             f,
-            "Header {{ magic: {:?}, command: {:?}, payload_size: {}, checksum: {:?} }}",
+            "Header {{ magic: {:?}, command: {:?}, payload_size: {}, checksum: {:?}",
             self.magic, command, self.payload_size, self.checksum
-        )
+        )?;
+        if let Some(ext) = &self.extended {
+            write!(
+                f,
+                ", extended: {{ command: {:?}, payload_size: {} }}",
+                String::from_utf8_lossy(&ext.command).trim_end_matches('\0'),
+                ext.payload_size
+            )?;
+        }
+        write!(f, " }}")
     }
 }
 
@@ -152,6 +257,77 @@ mod tests {
     use super::*;
     use hex;
     use std::io::Cursor;
+
+    /// The extended fields are written exactly when the command is extmsg,
+    /// as read expects; a header where they disagree is not written
+    #[test]
+    fn extended_fields_must_agree_with_the_command() {
+        let ext = Some(ExtendedMessageHeader {
+            command: messages::commands::PING,
+            payload_size: 8,
+        });
+        for (command, extended) in [
+            (messages::commands::EXTMSG, None),
+            (messages::commands::PING, ext.clone()),
+        ] {
+            let h = MessageHeader {
+                command,
+                extended,
+                ..Default::default()
+            };
+            let mut v = Vec::new();
+            let err = h.write(&mut v).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(v.is_empty(), "nothing may be written");
+        }
+        for (command, extended, len) in [
+            (
+                messages::commands::EXTMSG,
+                ext,
+                MessageHeader::EXTENDED_SIZE,
+            ),
+            (messages::commands::PING, None, MessageHeader::SIZE),
+        ] {
+            let h = MessageHeader {
+                command,
+                extended,
+                ..Default::default()
+            };
+            let mut v = Vec::new();
+            h.write(&mut v).unwrap();
+            assert_eq!(v.len(), len);
+            assert_eq!(MessageHeader::read(&mut Cursor::new(&v)).unwrap(), h);
+        }
+    }
+
+    /// Only a command that starts with all six bytes of `extmsg` is
+    /// extended: one that starts `extms` and goes on otherwise is a plain
+    /// 24-byte header
+    #[test]
+    fn a_command_starting_extms_but_not_extmsg_is_not_extended() {
+        for command in [
+            *b"extms\0\0\0\0\0\0\0",
+            *b"extmsa\0\0\0\0\0\0",
+            *b"extmsG\0\0\0\0\0\0",
+        ] {
+            assert!(!is_extmsg(&command), "{command:?}");
+            let h = MessageHeader {
+                command,
+                payload_size: 3,
+                ..Default::default()
+            };
+            let mut v = Vec::new();
+            h.write(&mut v).unwrap();
+            assert_eq!(v.len(), MessageHeader::SIZE);
+            // Followed by bytes that would be an extended header's fields:
+            // the header ends after 24 bytes and does not read them
+            v.extend([0xff; MessageHeader::EXTENDED_SIZE - MessageHeader::SIZE]);
+            let mut c = Cursor::new(&v);
+            assert_eq!(MessageHeader::read(&mut c).unwrap(), h);
+            assert_eq!(c.position(), MessageHeader::SIZE as u64);
+        }
+        assert!(is_extmsg(b"extmsg\0\0\0\0\0\0"));
+    }
 
     #[test]
     fn read_bytes() {
@@ -171,6 +347,7 @@ mod tests {
             command: *b"command\0\0\0\0\0",
             payload_size: 42,
             checksum: [0xa0, 0xa1, 0xa2, 0xa3],
+            extended: None,
         };
         h.write(&mut v).unwrap();
         assert!(v.len() == h.size());
@@ -185,6 +362,7 @@ mod tests {
             command: *b"verack\0\0\0\0\0\0",
             payload_size: 88,
             checksum: [0x12, 0x34, 0x56, 0x78],
+            extended: None,
         };
         // Valid
         assert!(h.validate(magic, 100).is_ok());
@@ -199,6 +377,7 @@ mod tests {
             command: *b"block\0\0\0\0\0\0\0",
             payload_size: 0x80000000,
             checksum: [0x12, 0x34, 0x56, 0x78],
+            extended: None,
         };
         assert!(h.validate(magic, 50).is_ok());
     }
@@ -216,6 +395,7 @@ mod tests {
             command: *b"version\0\0\0\0\0",
             payload_size: p.len() as u32,
             checksum,
+            extended: None,
         };
         // Valid
         let v = header.payload(&mut Cursor::new(&p)).unwrap();

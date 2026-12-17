@@ -1,5 +1,6 @@
 use crate::messages::{
-    commands, Message, MessageHeader, Ping, Version, MAX_PAYLOAD_SIZE, NODE_BITCOIN_CASH,
+    commands, Message, MessageHeader, Ping, Protoconf, SendLimits, Version, DEFAULT_STREAM_POLICY,
+    EXTENDED_PAYLOAD_VERSION, MAX_PAYLOAD_SIZE, MIN_MAX_RECV_PAYLOAD_LENGTH, NODE_BITCOIN_CASH,
     NODE_NETWORK,
 };
 use crate::network::Network;
@@ -172,6 +173,7 @@ pub struct Peer {
     sendheaders: AtomicBool,
     sendcmpct: AtomicBool,
     version: Mutex<Option<Version>>,
+    protoconf: Mutex<Option<Protoconf>>,
 
     /// Weak reference to self so we can pass ourselves in emitted events. This is a
     /// bit ugly, but we hopefully can able to remove it once arbitrary self types goes in.
@@ -202,6 +204,7 @@ impl Peer {
             sendheaders: AtomicBool::new(false),
             sendcmpct: AtomicBool::new(false),
             version: Mutex::new(None),
+            protoconf: Mutex::new(None),
             weak_self: Mutex::new(None),
         });
 
@@ -212,11 +215,17 @@ impl Peer {
         peer
     }
 
-    /// Sends a message to the peer
+    /// Sends a message to the peer, within [`Peer::send_limits`]
     ///
-    /// A message that [`Message::write`] refuses before writing anything (for
-    /// example a payload over its command's limit) returns the error and
-    /// leaves the peer connected. An error from the stream itself
+    /// On a BSV network, a command without a limit of its own is limited to
+    /// 1 MiB until the peer's protoconf arrives, and for good with a peer
+    /// that never sends one; after it, to the limit the protoconf gives. On a
+    /// BTC or BCH network, whose nodes send no protoconf, the limit is
+    /// [`MAX_PAYLOAD_SIZE`] (32 MiB), as before protoconf support.
+    ///
+    /// A message that [`Message::write_with_limits`] refuses before writing
+    /// anything (for example a payload over the peer's limit) returns the
+    /// error and leaves the peer connected. An error from the stream itself
     /// disconnects the peer.
     pub fn send(&self, message: &Message) -> Result<(), ChainGangError> {
         if !self.connected.load(Ordering::Relaxed) {
@@ -237,7 +246,8 @@ impl Peer {
                 inner: &mut tcp_writer,
                 touched: false,
             };
-            if let Err(e) = message.write(&mut stream, self.network.magic()) {
+            let limits = self.send_limits();
+            if let Err(e) = message.write_with_limits(&mut stream, self.network.magic(), &limits) {
                 if !stream.touched {
                     // Refused before any byte reached the stream: the
                     // connection is unaffected.
@@ -314,6 +324,50 @@ impl Peer {
     /// Returns whether compact blocks are supported
     pub fn sendcmpct(&self) -> bool {
         self.sendcmpct.load(Ordering::Relaxed)
+    }
+
+    /// The peer's protoconf, once it has sent one
+    pub fn protoconf(&self) -> Option<Protoconf> {
+        self.protoconf.lock().unwrap().clone()
+    }
+
+    /// What the peer accepts, as [`Peer::send`] applies it:
+    /// - for commands without a limit of their own, the
+    ///   `max_recv_payload_length` of its protoconf. Until a BSV peer sends
+    ///   one (and for good if it never does), the legacy 1 MiB
+    ///   ([`MIN_MAX_RECV_PAYLOAD_LENGTH`]) every BSV node accepts, as the
+    ///   node assumes of a peer. BTC and BCH nodes do not send a protoconf,
+    ///   so a peer on a BTC or BCH network is allowed [`MAX_PAYLOAD_SIZE`]
+    ///   until it sends one;
+    /// - `extmsg`, for payloads over `u32::MAX` bytes, only if its version
+    ///   is at least [`EXTENDED_PAYLOAD_VERSION`].
+    pub fn send_limits(&self) -> SendLimits {
+        let default_max_payload_size = match self.network {
+            Network::BSV_Mainnet
+            | Network::BSV_Testnet
+            | Network::BSV_STN
+            | Network::BSV_Regtest => MIN_MAX_RECV_PAYLOAD_LENGTH,
+            Network::BTC_Mainnet
+            | Network::BTC_Testnet
+            | Network::BCH_Mainnet
+            | Network::BCH_Testnet => MAX_PAYLOAD_SIZE,
+        };
+        let max_payload_size = self
+            .protoconf
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(default_max_payload_size, |p| p.max_recv_payload_length);
+        let extended = self
+            .version
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|v| v.version >= EXTENDED_PAYLOAD_VERSION);
+        SendLimits {
+            max_payload_size,
+            extended,
+        }
     }
 
     /// Gets the version message received during the handshake
@@ -443,6 +497,13 @@ impl Peer {
         debug!("{:?} Write {:#?}", self, Message::Verack);
         Message::Verack.write(&mut tcp_stream, magic)?;
 
+        // Then our protoconf, as the node sends its own right after its
+        // verack: we accept up to MAX_PAYLOAD_SIZE for commands without a
+        // limit of their own, on the default stream
+        let protoconf = Message::Protoconf(our_protoconf());
+        debug!("{self:?} Write {protoconf:#?}");
+        protoconf.write(&mut tcp_stream, magic)?;
+
         // Write a ping message because this seems to help with connection weirdness
         // https://bitcoin.stackexchange.com/questions/49487/getaddr-not-returning-connected-node-addresses
         let ping = Message::Ping(Ping {
@@ -477,6 +538,16 @@ impl Peer {
             Message::SendCmpct(sendcmpct) => {
                 let enable = sendcmpct.use_cmpctblock();
                 self.sendcmpct.store(enable, Ordering::Relaxed);
+            }
+            Message::Protoconf(protoconf) => {
+                // The node disconnects a peer that sends a second one
+                let mut ours = self.protoconf.lock().unwrap();
+                if ours.is_some() {
+                    return Err(ChainGangError::BadData(
+                        "Peer sent a second protoconf".to_string(),
+                    ));
+                }
+                *ours = Some(protoconf.clone());
             }
             _ => {}
         }
@@ -533,6 +604,12 @@ impl Drop for Peer {
     fn drop(&mut self) {
         self.disconnect();
     }
+}
+
+/// The protoconf chain-gang sends: what [`MessageHeader::validate`] accepts
+/// when given [`MAX_PAYLOAD_SIZE`], on the default stream policy
+fn our_protoconf() -> Protoconf {
+    Protoconf::new(MAX_PAYLOAD_SIZE, DEFAULT_STREAM_POLICY)
 }
 
 /// Reads the handshake message `expected`, named `what` in errors.
@@ -762,6 +839,190 @@ mod tests {
                 Err(e) => panic!("the fake node did not receive the verack: {e:?}"),
             }
         }
+    }
+
+    /// Connects to a fake node that answers the handshake as the node does,
+    /// with its version, verack and then `protoconfs`, and reports each
+    /// message it reads
+    fn fake_node(
+        node_protocol: u32,
+        protoconfs: Vec<Protoconf>,
+    ) -> (Arc<Peer>, std::sync::mpsc::Receiver<Message>) {
+        fake_node_on(Network::BSV_Regtest, node_protocol, protoconfs)
+    }
+
+    /// [`fake_node`] on `network`
+    fn fake_node_on(
+        network: Network,
+        node_protocol: u32,
+        protoconfs: Vec<Protoconf>,
+    ) -> (Arc<Peer>, std::sync::mpsc::Receiver<Message>) {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let magic = network.magic();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let node_version = Version {
+            version: node_protocol,
+            user_agent: "fake node".to_string(),
+            ..Default::default()
+        };
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _their_version = Message::read(&mut s, magic).unwrap();
+            Message::Version(node_version).write(&mut s, magic).unwrap();
+            Message::Verack.write(&mut s, magic).unwrap();
+            for p in protoconfs {
+                Message::Protoconf(p).write(&mut s, magic).unwrap();
+            }
+            while let Ok(m) = Message::read(&mut s, magic) {
+                let _ = tx.send(m);
+            }
+        });
+        let peer = Peer::connect(
+            "127.0.0.1".parse().unwrap(),
+            port,
+            network,
+            Version {
+                version: crate::messages::PROTOCOL_VERSION,
+                ..Default::default()
+            },
+            Arc::new(PeerNodeFilter::default()),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !peer.connected() && peer.protoconf().is_none() {
+            assert!(Instant::now() < deadline, "handshake did not complete");
+            thread::sleep(Duration::from_millis(10));
+        }
+        (peer, rx)
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_handshake_sends_a_protoconf_and_applies_the_peers() {
+        use crate::messages::FilterAdd;
+        let advertised = 3_000_000;
+        let (peer, rx) = fake_node(
+            crate::messages::PROTOCOL_VERSION,
+            vec![Protoconf::new(advertised, "BlockPriority,Default")],
+        );
+        // Our verack, then our protoconf as the node sends its own, then the ping
+        let first: Vec<Message> = (0..3)
+            .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        assert_eq!(first[0], Message::Verack);
+        assert_eq!(
+            first[1],
+            Message::Protoconf(Protoconf::new(MAX_PAYLOAD_SIZE, "Default"))
+        );
+        assert!(matches!(first[2], Message::Ping(_)));
+
+        wait_for("the peer's protoconf", || peer.protoconf().is_some());
+        assert_eq!(
+            peer.protoconf(),
+            Some(Protoconf::new(advertised, "BlockPriority,Default"))
+        );
+        assert_eq!(
+            peer.send_limits(),
+            SendLimits {
+                max_payload_size: advertised,
+                extended: true,
+            }
+        );
+        // Over the peer's limit is refused, and the peer stays connected; at
+        // it, over the legacy 1 MiB assumed before a protoconf, is sent
+        let filter = |payload: usize| {
+            // A varint of 5 bytes, then the data
+            Message::FilterAdd(FilterAdd {
+                data: vec![0; payload - 5],
+            })
+        };
+        match peer.send(&filter(advertised as usize + 1)) {
+            Err(ChainGangError::IoError(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+            other => panic!("expected the payload to be refused, got {other:?}"),
+        }
+        assert!(peer.connected());
+        peer.send(&filter(advertised as usize)).unwrap();
+    }
+
+    #[test]
+    fn a_peer_before_70016_is_not_sent_extmsg() {
+        let (peer, _rx) = fake_node(70015, vec![Protoconf::new(2_097_152, "Default")]);
+        wait_for("the peer's protoconf", || peer.protoconf().is_some());
+        assert!(!peer.send_limits().extended);
+    }
+
+    #[test]
+    fn before_its_protoconf_a_peer_is_sent_at_most_1_mib() {
+        let (peer, _rx) = fake_node(crate::messages::PROTOCOL_VERSION, vec![]);
+        assert_eq!(peer.protoconf(), None);
+        assert_eq!(
+            peer.send_limits().max_payload_size,
+            crate::messages::MIN_MAX_RECV_PAYLOAD_LENGTH
+        );
+    }
+
+    #[test]
+    fn a_btc_or_bch_peer_without_a_protoconf_is_sent_up_to_32_mib() {
+        use crate::messages::{Inv, InvVect, INV_VECT_TX};
+        use crate::util::Hash256;
+        for network in [
+            Network::BTC_Mainnet,
+            Network::BTC_Testnet,
+            Network::BCH_Mainnet,
+            Network::BCH_Testnet,
+        ] {
+            let (peer, rx) = fake_node_on(network, crate::messages::PROTOCOL_VERSION, vec![]);
+            wait_for("the handshake", || peer.connected());
+            assert_eq!(peer.protoconf(), None);
+            assert_eq!(peer.send_limits().max_payload_size, MAX_PAYLOAD_SIZE);
+            // 50,000 entries: 1,800,003 bytes, over the BSV default of 1 MiB
+            let getdata = Message::GetData(Inv {
+                objects: vec![
+                    InvVect {
+                        obj_type: INV_VECT_TX,
+                        hash: Hash256::default(),
+                    };
+                    50_000
+                ],
+            });
+            peer.send(&getdata).unwrap();
+            assert!(peer.connected());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match rx.recv_timeout(left) {
+                    Ok(Message::GetData(inv)) => {
+                        assert_eq!(inv.objects.len(), 50_000);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("{network}: the fake node did not get the getdata: {e:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_protoconf_disconnects() {
+        let p = Protoconf::new(2_097_152, "Default");
+        let (peer, _rx) = fake_node(crate::messages::PROTOCOL_VERSION, vec![p.clone(), p]);
+        wait_for("the disconnect", || {
+            peer.protoconf().is_some() && !peer.connected()
+        });
     }
 
     #[test]

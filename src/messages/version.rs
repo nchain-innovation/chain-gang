@@ -10,8 +10,18 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io;
 use std::io::{Read, Write};
 
-/// Protocol version supported by this library
-pub const PROTOCOL_VERSION: u32 = 70015;
+/// Protocol version supported by this library: the node's (bitcoin-sv
+/// v1.2.3 `version.h`)
+pub const PROTOCOL_VERSION: u32 = 70016;
+
+/// The first protocol version that reads `extmsg`, the extended message
+/// header for payloads over `u32::MAX` bytes (the node's
+/// `EXTENDED_PAYLOAD_VERSION`)
+///
+/// chain-gang reads an `extmsg`, but refuses a block-like one over
+/// [`MAX_BLOCK_PAYLOAD_SIZE`](crate::messages::MAX_BLOCK_PAYLOAD_SIZE),
+/// which every block-like `extmsg` from a node is.
+pub const EXTENDED_PAYLOAD_VERSION: u32 = 70016;
 
 /// Minimum protocol version supported by this library
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 70001;
@@ -153,6 +163,14 @@ mod tests {
     use super::*;
     use hex;
     use std::io::Cursor;
+
+    /// The node's `PROTOCOL_VERSION` and `EXTENDED_PAYLOAD_VERSION`
+    /// (`version.h`), as literals
+    #[test]
+    fn protocol_versions_are_the_nodes() {
+        assert_eq!(PROTOCOL_VERSION, 70016);
+        assert_eq!(EXTENDED_PAYLOAD_VERSION, 70016);
+    }
 
     #[test]
     fn read_bytes() {
