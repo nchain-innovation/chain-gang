@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chain_gang::chronicle::ChronicleValidationContext;
-use chain_gang::messages::{OutPoint, Tx, TxIn, TxOut};
+use chain_gang::messages::{Coin, OutPoint, Tx, TxIn, TxOut};
 use chain_gang::network::Network;
 use chain_gang::script::Script;
 use chain_gang::util::{ChainGangError, Hash256};
@@ -49,13 +49,14 @@ fn only_the_bsv_networks_are_bsv() {
     }
 }
 
-/// Each of the four block validators refuses BTC and BCH, and checks BSV
+/// Each of the six block validators refuses BTC and BCH, and checks BSV
 #[test]
 fn block_validation_refuses_btc_and_bch() {
     let utxos = LinkedHashMap::new();
     let pregenesis = HashSet::new();
     let heights = HashMap::new();
     let context = ChronicleValidationContext::new(0, 0, &heights, None);
+    let coins: HashMap<OutPoint, Coin> = HashMap::new();
     for network in BSV.into_iter().chain(OTHERS) {
         let block = network.genesis_block();
         let results = [
@@ -70,6 +71,8 @@ fn block_validation_refuses_btc_and_bch() {
                 &pregenesis,
                 &context,
             ),
+            block.validate_with_coins(0, network, &[], &utxos, &pregenesis, &coins, None),
+            block.validate_unmined_with_coins(0, network, &[], &utxos, &pregenesis, &coins, None),
         ];
         for result in results {
             if network.is_bsv() {
@@ -133,6 +136,7 @@ fn a_block_is_refused_before_its_proof_of_work() {
     let pregenesis = HashSet::new();
     let heights = HashMap::new();
     let context = ChronicleValidationContext::new(0, 0, &heights, None);
+    let coins: HashMap<OutPoint, Coin> = HashMap::new();
     for network in OTHERS {
         let mut block = network.genesis_block();
         block.header.nonce = block.header.nonce.wrapping_add(1);
@@ -143,6 +147,10 @@ fn a_block_is_refused_before_its_proof_of_work() {
         );
         assert_refused(
             block.validate_with_chronicle_context(0, network, &[], &utxos, &pregenesis, &context),
+            network,
+        );
+        assert_refused(
+            block.validate_with_coins(0, network, &[], &utxos, &pregenesis, &coins, None),
             network,
         );
     }

@@ -102,6 +102,15 @@ impl Tx {
     /// check before broadcast, since the node rejects a policy failure there
     /// anyway. A transaction in a block is held to consensus only; use
     /// [`Tx::validate_consensus`] for that.
+    ///
+    /// Policy mode also limits each post-Genesis script it runs to the
+    /// node's default `-maxscriptsizepolicy`, 500 kB, as the node's mempool
+    /// does; a larger script fails here though a block may contain it. Use
+    /// [`Tx::validate_with_chronicle_context`] with
+    /// [`ChronicleValidationContext::with_script_size_policy_limit`] for
+    /// another limit.
+    ///
+    /// [`ChronicleValidationContext::with_script_size_policy_limit`]: crate::chronicle::ChronicleValidationContext::with_script_size_policy_limit
     pub fn validate(
         &self,
         require_sighash_forkid: bool,
@@ -445,6 +454,8 @@ impl Tx {
                     .and_then(|ctx| ctx.stack_memory_policy_limit),
                 stack_memory_consensus_limit: explicit_context
                     .and_then(|ctx| ctx.stack_memory_consensus_limit),
+                script_size_policy_limit: explicit_context
+                    .and_then(|ctx| ctx.script_size_policy_limit),
             };
 
             let era_flags = if pregenesis_utxo {
@@ -645,6 +656,37 @@ mod tests {
     use crate::script::Script;
     use crate::util::Hash256;
     use std::io::Cursor;
+
+    /// A transaction whose input count is written `fd 01 00` instead of `01`
+    /// is malformed to the node, and would hash to a different txid than its
+    /// re-serialisation (#316).
+    #[test]
+    fn a_non_canonical_count_is_rejected() {
+        let tx = Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_output: OutPoint::default(),
+                unlock_script: Script::new(),
+                sequence: 0,
+            }],
+            outputs: vec![TxOut {
+                satoshis: 0,
+                lock_script: Script::new(),
+            }],
+            lock_time: 0,
+        };
+        let mut canonical = Vec::new();
+        tx.write(&mut canonical).unwrap();
+        assert_eq!(Tx::read(&mut Cursor::new(&canonical)).unwrap(), tx);
+        let mut stretched = canonical.clone();
+        stretched.splice(4..5, [0xfd, 0x01, 0x00]);
+        match Tx::read(&mut Cursor::new(&stretched)) {
+            Err(ChainGangError::IoError(e)) => {
+                assert!(e.to_string().contains("non-canonical"), "{e}")
+            }
+            other => panic!("expected a non-canonical error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn write_read() {
