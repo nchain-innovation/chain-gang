@@ -106,7 +106,19 @@ impl Serializable<Dsdetected> for Dsdetected {
         Ok(Dsdetected { version, blocks })
     }
 
+    /// Writes the message. An `InvalidData` error, with nothing written,
+    /// for one that fails [`Dsdetected::validate`], which the node would
+    /// refuse and score as misbehaviour.
     fn write(&self, writer: &mut dyn Write) -> io::Result<()> {
+        self.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        self.write_unchecked(writer)
+    }
+}
+
+impl Dsdetected {
+    /// Writes the message as it is, valid or not: for tests of the reader
+    pub(crate) fn write_unchecked(&self, writer: &mut dyn Write) -> io::Result<()> {
         writer.write_u16::<LittleEndian>(self.version)?;
         var_int::write(self.blocks.len() as u64, writer)?;
         for block in self.blocks.iter() {
@@ -170,7 +182,7 @@ pub(crate) mod tests {
 
     fn bytes(m: &Dsdetected) -> Vec<u8> {
         let mut v = Vec::new();
-        m.write(&mut v).unwrap();
+        m.write_unchecked(&mut v).unwrap();
         v
     }
 
@@ -193,6 +205,25 @@ pub(crate) mod tests {
         assert_eq!(v[84], 5);
         assert_eq!(read(&v).unwrap(), m);
         assert!(m.validate().is_ok());
+    }
+
+    /// A message the node would refuse, and score, is not written
+    #[test]
+    fn an_invalid_message_is_not_written() {
+        let mut version = dsdetected();
+        version.version = 2;
+        let mut one_block = dsdetected();
+        one_block.blocks.pop();
+        let mut no_headers = dsdetected();
+        no_headers.blocks[0].headers.clear();
+        let mut index_0 = dsdetected();
+        index_0.blocks[1].proof.index = 0;
+        for m in [version, one_block, no_headers, index_0] {
+            let mut v = Vec::new();
+            let err = m.write(&mut v).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(v.is_empty());
+        }
     }
 
     #[test]

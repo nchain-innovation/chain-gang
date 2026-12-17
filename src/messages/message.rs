@@ -192,16 +192,16 @@ pub mod commands {
     /// Requests that new blocks be announced with enriched headers
     pub const SENDHDRSEN: [u8; 12] = *b"sendhdrsen\0\0";
 
-    /// Enriched headers. chain-gang does not parse it: it is read as
-    /// [`Message::Other`](super::Message::Other).
+    /// Enriched headers, read as
+    /// [`Message::HdrsEn`](super::Message::HdrsEn)
     pub const HDRSEN: [u8; 12] = *b"hdrsen\0\0\0\0\0\0";
 
-    /// A double-spend detected notice. chain-gang does not parse it: it is
-    /// read as [`Message::Other`](super::Message::Other).
+    /// A double-spend detected notice, read as
+    /// [`Message::Dsdetected`](super::Message::Dsdetected)
     pub const DSDETECTED: [u8; 12] = *b"dsdetected\0\0";
 
-    /// A miner ID data reference transaction. chain-gang does not parse it:
-    /// it is read as [`Message::Other`](super::Message::Other).
+    /// A miner ID data reference transaction, read as
+    /// [`Message::Datareftx`](super::Message::Datareftx)
     pub const DATAREFTX: [u8; 12] = *b"datareftx\0\0\0";
 }
 
@@ -793,10 +793,10 @@ fn write_with_payload<T: Serializable<T>>(
     // header declares more than the command's limit (`CNetMessage::Read`).
     // Check the declared size before serialising, so an oversized payload
     // is refused without first being built in memory. Nothing is written to
-    // `writer` when the payload is refused. Block-like commands are not
-    // limited to MAX_BLOCK_PAYLOAD_SIZE when sent: that limit guards what a
-    // peer can make chain-gang buffer, and the node's maximum block size is
-    // unlimited by default.
+    // `writer` when the payload is refused. Block-like commands, `hdrsen`
+    // included as the node counts it, are not limited when sent: the
+    // receive limits guard what a peer can make chain-gang buffer, and the
+    // node's maximum block size is unlimited by default.
     let mut max = match command {
         commands::BLOCK | commands::CMPCTBLOCK | commands::BLOCKTXN | commands::HDRSEN => u64::MAX,
         _ => MessageHeader {
@@ -1835,7 +1835,7 @@ mod tests_314 {
         let mut m = dsdetected();
         m.blocks.truncate(1);
         let mut payload = Vec::new();
-        m.write(&mut payload).unwrap();
+        m.write_unchecked(&mut payload).unwrap();
         let header = MessageHeader {
             magic: MAGIC,
             command: commands::DSDETECTED,
@@ -1847,7 +1847,7 @@ mod tests_314 {
     }
 
     #[test]
-    fn datareftx_has_the_tx_limit_and_hdrsen_the_block_limit() {
+    fn datareftx_has_the_tx_limit_and_hdrsen_the_default() {
         let header = |command| MessageHeader {
             magic: MAGIC,
             command,
@@ -1864,22 +1864,26 @@ mod tests_314 {
             header(commands::DATAREFTX).max_payload_len(default_max),
             u64::from(MAX_TX_PAYLOAD_SIZE)
         );
+        // hdrsen is block-like to the node, but chain-gang never asks for
+        // one, so it keeps the default (#339 review)
         assert_eq!(
             header(commands::HDRSEN).max_payload_size(default_max),
-            u32::MAX
+            default_max
         );
         assert_eq!(
             header(commands::HDRSEN).max_payload_len(default_max),
-            MAX_BLOCK_PAYLOAD_SIZE
+            u64::from(default_max)
         );
         assert_eq!(
             header(commands::DSDETECTED).max_payload_size(default_max),
             default_max
         );
-        // A received hdrsen may be larger than the default limit
+        // A received hdrsen may not be larger than the default limit
         let mut h = header(commands::HDRSEN);
-        h.payload_size = MAX_PAYLOAD_SIZE + 1;
+        h.payload_size = MAX_PAYLOAD_SIZE;
         assert!(h.validate(MAGIC, MAX_PAYLOAD_SIZE).is_ok());
+        h.payload_size = MAX_PAYLOAD_SIZE + 1;
+        assert!(h.validate(MAGIC, MAX_PAYLOAD_SIZE).is_err());
         let mut h = header(commands::DSDETECTED);
         h.payload_size = MAX_PAYLOAD_SIZE + 1;
         assert!(h.validate(MAGIC, MAX_PAYLOAD_SIZE).is_err());

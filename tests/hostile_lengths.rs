@@ -9,8 +9,8 @@
 use std::io::Cursor;
 
 use chain_gang::messages::{
-    Authch, Block, FilterAdd, FilterLoad, MerkleBlock, MessageHeader, Reject, Tx, TxIn, TxOut,
-    Version,
+    Authch, Block, Dsdetected, FilterAdd, FilterLoad, HdrsEn, MerkleBlock, MessageHeader, Reject,
+    Tx, TxIn, TxOut, Version, DSDETECTED_VERSION,
 };
 use chain_gang::util::Serializable;
 
@@ -142,6 +142,47 @@ fn message_header_payload_does_not_allocate_a_declared_payload_size() {
 }
 
 // The legitimate path must be untouched.
+/// A canonical var_int declaring `n` (the widest form is refused for a
+/// small value before anything could be allocated, so would prove nothing)
+fn canonical(n: u64) -> Vec<u8> {
+    let mut v = Vec::new();
+    if n > u64::from(u32::MAX) {
+        v.push(0xff);
+        v.extend_from_slice(&n.to_le_bytes());
+    } else {
+        assert!(n > 0xffff, "only large counts here");
+        v.push(0xfe);
+        v.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+    v
+}
+
+// hdrsen and dsdetected are read from unasked messages; an entry parses
+// into hundreds of bytes, so a count must not size an allocation
+#[test]
+fn hdrsen_does_not_allocate_a_declared_header_count() {
+    for n in [u64::from(u32::MAX), u64::MAX] {
+        assert!(
+            HdrsEn::read(&mut Cursor::new(&canonical(n))).is_err(),
+            "{n}"
+        );
+    }
+}
+
+#[test]
+fn dsdetected_does_not_allocate_declared_block_or_header_counts() {
+    for n in [u64::from(u32::MAX), u64::MAX] {
+        let mut bytes = DSDETECTED_VERSION.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&canonical(n));
+        assert!(Dsdetected::read(&mut Cursor::new(&bytes)).is_err(), "{n}");
+    }
+    // Two blocks, the first declaring u32::MAX headers
+    let mut bytes = DSDETECTED_VERSION.to_le_bytes().to_vec();
+    bytes.push(2);
+    bytes.extend_from_slice(&canonical(u64::from(u32::MAX)));
+    assert!(Dsdetected::read(&mut Cursor::new(&bytes)).is_err());
+}
+
 #[test]
 fn honest_messages_still_round_trip() {
     let tx = Tx {

@@ -5,11 +5,13 @@
 //! - `tx` and `datareftx`: the consensus maximum transaction size after
 //!   Genesis, 1 GB;
 //! - block-like commands (`block`, `cmpctblock`, `blocktxn`, `hdrsen`): the
-//!   maximum block size;
+//!   maximum block size, except `hdrsen` (below);
 //! - `getblocktxn`: an estimate from the maximum block size, plus a header;
 //! - everything else: the configured receive limit.
 //!
-//! chain-gang follows this, `datareftx` and `hdrsen` included.
+//! chain-gang follows this, `datareftx` included. It keeps `hdrsen` to the
+//! default: it never asks for one, an honest node cuts one at the limit we
+//! advertise, and one parses into some nine times its size.
 //!
 //! chain-gang used to exempt only `block` from its 32 MiB limit, so a valid
 //! `tx`, `cmpctblock` or `blocktxn` over 32 MiB made it drop the peer.
@@ -133,12 +135,7 @@ fn tx_and_datareftx_are_limited_to_the_consensus_tx_size() {
 
 #[test]
 fn block_like_commands_are_not_limited_by_the_default() {
-    for c in [
-        commands::BLOCK,
-        commands::CMPCTBLOCK,
-        commands::BLOCKTXN,
-        commands::HDRSEN,
-    ] {
+    for c in [commands::BLOCK, commands::CMPCTBLOCK, commands::BLOCKTXN] {
         assert!(
             header(c, u32::MAX)
                 .validate(MAGIC, MAX_PAYLOAD_SIZE)
@@ -169,6 +166,7 @@ fn other_commands_keep_the_default_limit() {
         commands::HEADERS,
         commands::ADDR,
         commands::DSDETECTED,
+        commands::HDRSEN,
         command("unknown"),
     ] {
         assert!(header(c, MAX_PAYLOAD_SIZE)

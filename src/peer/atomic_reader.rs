@@ -655,6 +655,12 @@ mod test {
         wire.extend(payload);
     }
 
+    /// The node adds 10 points for each bad dsdetected and bans at 100
+    #[test]
+    fn the_tenth_bad_dsdetected_is_the_limit() {
+        assert_eq!(MAX_BAD_DSDETECTED, 10);
+    }
+
     /// Nodes relay dsdetected unasked and only score a bad one, so one that
     /// does not parse is dropped and the connection kept, up to the tenth,
     /// at which the node bans the peer (#339 review)
