@@ -5,7 +5,7 @@ use crate::messages::createstrm::{
 };
 use crate::messages::message::Payload;
 use crate::messages::node_addr::NodeAddr;
-use crate::util::{read_exact_vec, var_int, ChainGangError, Serializable};
+use crate::util::{read_exact_vec, string_from_raw_bytes, var_int, ChainGangError, Serializable};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io;
 use std::io::{Read, Write};
@@ -75,6 +75,10 @@ pub struct Version {
     pub nonce: u64,
     /// User agent string, of at most [`MAX_USER_AGENT_LENGTH`] bytes.
     /// Read as empty when the message ends before it, as the node does.
+    ///
+    /// The node reads the user agent as raw bytes and accepts any, so one
+    /// that is not UTF-8 is read too: each byte that is not part of valid
+    /// UTF-8 becomes `?`, keeping its length. A longer one is not written.
     pub user_agent: String,
     /// Height of the transmiting node's best block chain, or in the case of SPV wallets, block header chain.
     /// Read as -1 when the message ends before it, as the node does.
@@ -157,7 +161,7 @@ impl Serializable<Version> for Version {
             )));
         }
         let user_agent_bytes = read_exact_vec(reader, user_agent_size, "version user agent")?;
-        ret.user_agent = String::from_utf8(user_agent_bytes)?;
+        ret.user_agent = string_from_raw_bytes(user_agent_bytes);
         let Some(first) = next_byte(reader)? else {
             return Ok(ret);
         };
@@ -174,7 +178,27 @@ impl Serializable<Version> for Version {
         Ok(ret)
     }
 
+    /// Refuses, with nothing written, a user agent over
+    /// [`MAX_USER_AGENT_LENGTH`], which [`Version::read`] and the node
+    /// refuse: the node would disconnect the peer that sent it.
     fn write(&self, writer: &mut dyn Write) -> io::Result<()> {
+        if self.user_agent.len() > MAX_USER_AGENT_LENGTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Version user agent of {} bytes, over {MAX_USER_AGENT_LENGTH}",
+                    self.user_agent.len()
+                ),
+            ));
+        }
+        self.write_unchecked(writer)
+    }
+}
+
+impl Version {
+    /// Writes the fields as they are, without the checks of `write`, so
+    /// tests can build what a peer might send
+    fn write_unchecked(&self, writer: &mut dyn Write) -> io::Result<()> {
         writer.write_u32::<LittleEndian>(self.version)?;
         writer.write_u64::<LittleEndian>(self.services)?;
         writer.write_i64::<LittleEndian>(self.timestamp)?;
@@ -319,8 +343,14 @@ mod tests {
 
         let too_long = version(MAX_USER_AGENT_LENGTH + 1);
         assert!(too_long.validate().is_err());
+        // Not written, so nothing is sent that the node would refuse
         let mut v = Vec::new();
-        too_long.write(&mut v).unwrap();
+        let err = too_long.write(&mut v).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("257 bytes, over 256"), "{err}");
+        assert!(v.is_empty(), "nothing may be written");
+        // A peer could still send one: refused when read
+        too_long.write_unchecked(&mut v).unwrap();
         let err = Version::read(&mut Cursor::new(&v)).unwrap_err().to_string();
         assert!(err.contains("257 bytes, over 256"), "{err}");
         // Refused on the declared length, before the bytes arrive
@@ -328,6 +358,40 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("257 bytes, over 256"), "{err}");
+    }
+
+    /// The node reads the user agent as raw bytes and accepts any (#333
+    /// review)
+    #[test]
+    fn a_user_agent_that_is_not_utf8_is_read() {
+        let base = Version {
+            version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            user_agent: "/ab/".to_string(),
+            start_height: 7,
+            ..Default::default()
+        };
+        let mut v = Vec::new();
+        base.write(&mut v).unwrap();
+        // The user agent's length byte is at offset 80, its bytes at 81
+        assert_eq!(v[80], 4);
+        v[83] = 0xff;
+        let read = Version::read(&mut Cursor::new(&v)).unwrap();
+        read.validate().unwrap();
+        assert_eq!(read.user_agent, "/a?/");
+        assert_eq!(read.start_height, 7);
+        // The longest, all invalid, is still within the limit once read
+        let longest = Version {
+            user_agent: "a".repeat(MAX_USER_AGENT_LENGTH),
+            ..base
+        };
+        let mut v = Vec::new();
+        longest.write(&mut v).unwrap();
+        // A 3-byte length (0xfd 0x00 0x01) at 80, then the bytes
+        assert_eq!(&v[80..83], &[0xfd, 0x00, 0x01]);
+        v[83..83 + MAX_USER_AGENT_LENGTH].fill(0xff);
+        let read = Version::read(&mut Cursor::new(&v)).unwrap();
+        read.validate().unwrap();
+        assert_eq!(read.user_agent, "?".repeat(MAX_USER_AGENT_LENGTH));
     }
 
     #[test]

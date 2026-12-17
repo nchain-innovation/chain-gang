@@ -587,6 +587,13 @@ mod test {
         }
     }
 
+    /// The node's `GetInvalidChecksumFreq()` default, as a literal so that a
+    /// change to the constant is not followed by the tests built from it
+    #[test]
+    fn max_bad_checksums_is_100() {
+        assert_eq!(MAX_BAD_CHECKSUMS, 100);
+    }
+
     /// A bad checksum's run ends the read past MAX_BAD_CHECKSUMS in a row,
     /// and a good message in between starts the count again.
     #[test]

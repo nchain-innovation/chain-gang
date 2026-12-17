@@ -624,8 +624,12 @@ fn our_protoconf() -> Protoconf {
 /// its command, as the node checks the checksum before it looks at the
 /// command (`ProcessMessages`), and as after the handshake (see
 /// [`read_message`]). Another command with a good checksum is rejected by
-/// name. Its payload is hashed as it is read rather than buffered, and an
-/// `extmsg`, which has no checksum, is rejected from its header alone.
+/// name. Its payload is hashed as it is read rather than buffered. An
+/// `extmsg`, which has no checksum, and a message whose payload is over
+/// [`MAX_PAYLOAD_SIZE`] (a block-like command or `tx` may declare more)
+/// are rejected from the header alone, whatever their checksum, so the
+/// handshake reads at most `MAX_PAYLOAD_SIZE` bytes of a message it will
+/// reject.
 fn read_handshake_message(
     reader: &mut dyn Read,
     magic: [u8; 4],
@@ -655,7 +659,7 @@ fn read_handshake_message(
                 Ok(()) => return Message::parse_payload(&header, payload),
                 Err(e) => e,
             }
-        } else if header.extended.is_some() {
+        } else if header.extended.is_some() || header.payload_len() > u64::from(MAX_PAYLOAD_SIZE) {
             return Err(unexpected());
         } else {
             match name_timeout(skip_and_checksum(reader, &header), timed_out)? {
@@ -882,6 +886,41 @@ mod tests {
         match read(v, n, commands::VERACK, "verack") {
             Err(ChainGangError::BadData(m)) => assert!(m.contains("got \"ping\""), "{m}"),
             other => panic!("expected the extmsg to be rejected, got {other:?}"),
+        }
+    }
+
+    /// An unexpected message whose payload is over MAX_PAYLOAD_SIZE is
+    /// rejected from its header, before any of the payload is read, so the
+    /// handshake reads no more of it than before checksums were checked
+    /// (#333 review)
+    #[test]
+    fn handshake_rejects_an_oversized_unexpected_message_from_its_header() {
+        for command in [commands::BLOCK, commands::TX] {
+            let header = |payload_size: u32| MessageHeader {
+                magic: MAGIC,
+                command,
+                payload_size,
+                checksum: [0; 4],
+                extended: None,
+            };
+            // Only the header arrives; reading any payload would time out
+            let mut v = Vec::new();
+            header(MAX_PAYLOAD_SIZE + 1).write(&mut v).unwrap();
+            let n = v.len();
+            match read(v, n, commands::VERACK, "verack") {
+                Err(ChainGangError::BadData(m)) => {
+                    assert!(m.contains("Expected verack during the handshake"), "{m}")
+                }
+                other => panic!("expected a rejection from the header, got {other:?}"),
+            }
+            // At MAX_PAYLOAD_SIZE the payload is read and its checksum checked
+            let mut v = Vec::new();
+            header(MAX_PAYLOAD_SIZE).write(&mut v).unwrap();
+            let n = v.len();
+            match read(v, n, commands::VERACK, "verack") {
+                Err(ChainGangError::IoError(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
+                other => panic!("expected the payload to be read, got {other:?}"),
+            }
         }
     }
 
