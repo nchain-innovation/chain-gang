@@ -49,9 +49,11 @@ const LOCKTIME_THRESHOLD: i64 = 500000000;
 /// Disables the relative lock time for the sequence field
 pub(crate) const SEQUENCE_LOCKTIME_DISABLE_FLAG: u32 = 1 << 31;
 /// When set, sequence uses time. When unset, it uses block height.
-const SEQUENCE_LOCKTIME_TYPE_FLAG: u32 = 1 << 22;
+pub(crate) const SEQUENCE_LOCKTIME_TYPE_FLAG: u32 = 1 << 22;
 /// The bits of a sequence that hold the relative lock time's value.
-const SEQUENCE_LOCKTIME_MASK: u32 = 0x0000ffff;
+pub(crate) const SEQUENCE_LOCKTIME_MASK: u32 = 0x0000ffff;
+/// A time-based relative lock counts units of 2^9 = 512 seconds.
+pub(crate) const SEQUENCE_LOCKTIME_GRANULARITY: u32 = 9;
 
 /// Whether a signature's sighash type is one the node understands, its
 /// `SigHashType::isDefined`: with the CHRONICLE, FORKID and ANYONECANPAY bits
@@ -126,6 +128,27 @@ pub trait Checker {
         None
     }
 
+    /// The largest script, in bytes, that policy mode runs after Genesis,
+    /// capped at [`MAX_SCRIPT_SIZE_AFTER_GENESIS`], the consensus limit.
+    /// Before Genesis every script is limited to 10,000 bytes whatever this
+    /// returns, and [`CONSENSUS_ONLY`] ignores it.
+    ///
+    /// The default is the consensus limit, so evaluating a script on its own
+    /// is not limited. Transaction validation ([`Tx::validate`] and its
+    /// variants) applies the node's mempool policy,
+    /// [`DEFAULT_MAX_SCRIPT_SIZE_POLICY`] (500 kB), unless
+    /// [`ChronicleValidationContext::with_script_size_policy_limit`] sets
+    /// another.
+    ///
+    /// [`Tx::validate`]: crate::messages::Tx::validate
+    /// [`DEFAULT_MAX_SCRIPT_SIZE_POLICY`]: crate::script::DEFAULT_MAX_SCRIPT_SIZE_POLICY
+    /// [`MAX_SCRIPT_SIZE_AFTER_GENESIS`]: crate::script::MAX_SCRIPT_SIZE_AFTER_GENESIS
+    /// [`CONSENSUS_ONLY`]: crate::script::CONSENSUS_ONLY
+    /// [`ChronicleValidationContext::with_script_size_policy_limit`]: crate::chronicle::ChronicleValidationContext::with_script_size_policy_limit
+    fn max_script_size_policy(&self) -> u64 {
+        crate::script::MAX_SCRIPT_SIZE_AFTER_GENESIS
+    }
+
     /// Most memory the main and alt stacks may use together after Genesis, in
     /// bytes, counted as the node's `LimitedStack` counts it: each item's
     /// length plus [`STACK_ELEMENT_OVERHEAD`]. `consensus` is true under
@@ -182,6 +205,12 @@ pub trait Checker {
     fn check_sequence(&self, sequence: i64) -> Result<bool, ChainGangError>;
 
     /// Returns the executing transaction version for Chronicle OP_VER opcodes
+    ///
+    /// The default returns an error, meaning the checker cannot give the
+    /// version. Such a checker is treated as a non-malleable transaction, as
+    /// the node treats a signature checker without one: NULLFAIL and LOW_S
+    /// apply to it, as for version 1. A custom checker for a Chronicle
+    /// transaction above version 1 must override this to relax them.
     fn tx_version(&self) -> Result<i32, ChainGangError> {
         Err(ChainGangError::IllegalState(
             "Illegal transaction version check".to_string(),
@@ -501,6 +530,7 @@ pub(crate) struct ContextualTransactionChecker<'a> {
     pub number_policy_limit: Option<usize>,
     pub stack_memory_policy_limit: Option<u64>,
     pub stack_memory_consensus_limit: Option<u64>,
+    pub script_size_policy_limit: Option<u64>,
 }
 impl Checker for ContextualTransactionChecker<'_> {
     fn chronicle_active(&self) -> bool {
@@ -523,6 +553,15 @@ impl Checker for ContextualTransactionChecker<'_> {
             Some(0) => u64::MAX,
             Some(limit) => limit,
             None => self.inner.max_stack_memory_usage(consensus),
+        }
+    }
+    fn max_script_size_policy(&self) -> u64 {
+        match self.script_size_policy_limit {
+            // As the node's `-maxscriptsizepolicy`: 0 is the consensus limit
+            Some(0) => crate::script::MAX_SCRIPT_SIZE_AFTER_GENESIS,
+            Some(limit) => limit,
+            // The node's mempool default
+            None => crate::script::DEFAULT_MAX_SCRIPT_SIZE_POLICY,
         }
     }
     fn tx_version(&self) -> Result<i32, ChainGangError> {
@@ -1018,6 +1057,34 @@ mod tests {
             tx_version: 1,
         };
         assert!(!zv.check_sig(&[], &pk, &[]).unwrap());
+    }
+
+    /// `ZChecker` has no transaction version, and the interpreter treats it as
+    /// a non-malleable transaction: a non-empty signature that fails breaks
+    /// NULLFAIL, and a high-S one breaks LOW_S, as in the node (#310).
+    #[test]
+    fn z_checker_applies_nullfail_and_low_s() {
+        let key = [42; 32];
+        let pk = verifying_key_as_bytes(SigningKey::from_slice(&key).unwrap().verifying_key());
+        let z = Hash256([9; 32]);
+        let sighash_type = SIGHASH_ALL | SIGHASH_FORKID;
+        let spend = |sig: &[u8]| {
+            let mut script = Script::new();
+            script.append_data(sig);
+            script.append_data(&pk);
+            script.append(OP_CHECKSIG);
+            script.append(OP_NOT);
+            script.eval(&mut ZChecker { z }, NO_FLAGS)
+        };
+
+        let wrong = generate_signature(&key, &Hash256([8; 32]), sighash_type).unwrap();
+        assert_fails_with(spend(&wrong), "NULLFAIL");
+
+        let right = generate_signature(&key, &z, sighash_type).unwrap();
+        let low = Signature::from_der(&right[..right.len() - 1]).unwrap();
+        let mut high = crate::test_util::flip_to_high_s(&low).to_der().to_vec();
+        high.push(sighash_type);
+        assert_fails_with(spend(&high), "S value is unnecessarily high");
     }
 
     /// Spends a P2PKH output with a signature made under `sighash_type`, and

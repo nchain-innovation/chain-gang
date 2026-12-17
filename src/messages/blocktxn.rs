@@ -44,7 +44,7 @@ impl Serializable<Blocktxn> for Blocktxn {
         ret.blockhash = Hash256::read(reader)?;
 
         // read transactions_length: var_int,
-        if let Ok(transactions_length) = var_int::read(reader) {
+        if let Some(transactions_length) = var_int::read_optional(reader)? {
             for _i in 0..transactions_length {
                 let tx = Tx::read(reader)?;
                 ret.transactions.push(tx);
@@ -78,6 +78,18 @@ impl Payload<Blocktxn> for Blocktxn {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A non-canonical count is an error, not an empty list (#316).
+    #[test]
+    fn a_non_canonical_count_is_an_error() {
+        let mut v = vec![0; 32];
+        assert!(Blocktxn::read(&mut Cursor::new(&v))
+            .unwrap()
+            .transactions
+            .is_empty());
+        v.extend([0xfd, 0, 0]);
+        assert!(Blocktxn::read(&mut Cursor::new(&v)).is_err());
+    }
 
     #[test]
     fn write_read() {

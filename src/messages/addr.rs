@@ -237,7 +237,7 @@ impl Serializable<NodeAddrExV2> for NodeAddrExV2 {
     fn read(reader: &mut dyn Read) -> Result<NodeAddrExV2, ChainGangError> {
         Ok(NodeAddrExV2 {
             last_connected_time: reader.read_u32::<LittleEndian>()?,
-            services: var_int::read(reader)?,
+            services: var_int::read_unbounded(reader)?,
             bip_address: Bip155::read(reader)?,
             port: reader.read_u16::<BigEndian>()?,
         })
@@ -393,9 +393,10 @@ mod tests {
             bip_address: Bip155::IPV6(Ipv6Addr::from([2; 16])),
             port: 3000,
         };
+        // BIP155 services are a 64-bit field: above u32 is not "too large".
         let addr3 = NodeAddrExV2 {
             last_connected_time: 700,
-            services: 900,
+            services: 1 << 40,
             bip_address: Bip155::IPV6(Ipv6Addr::from([3; 16])),
             port: 4000,
         };
