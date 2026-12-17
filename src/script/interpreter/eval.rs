@@ -112,6 +112,23 @@ pub(crate) fn core_eval_with_memory_baseline<T: Checker>(
             script.len()
         )));
     }
+    // After Genesis, the node's policy limit (-maxscriptsizepolicy), capped
+    // at its consensus limit, which applies in consensus mode
+    if !pregenesis {
+        let limit = if flags & super::CONSENSUS_ONLY != 0 {
+            super::MAX_SCRIPT_SIZE_AFTER_GENESIS
+        } else {
+            checker
+                .max_script_size_policy()
+                .min(super::MAX_SCRIPT_SIZE_AFTER_GENESIS)
+        };
+        if script.len() as u64 > limit {
+            return Err(ChainGangError::ScriptError(format!(
+                "Script of {} bytes exceeds the limit of {limit} (SCRIPT_ERR_SCRIPT_SIZE)",
+                script.len()
+            )));
+        }
+    }
 
     'outer: while i < script.len() {
         if let Some(val) = break_at {
@@ -129,7 +146,10 @@ pub(crate) fn core_eval_with_memory_baseline<T: Checker>(
         let opcode = script[i];
         let exec = conditions.active() && (!returned_in_branch || opcode == OP_RETURN);
         // Opcode activation follows the spent output, not spending tx.version.
-        if checker.utxo_after_chronicle() == Some(false) {
+        // Pre-Genesis rules mean a pre-Genesis output, so a pre-Chronicle one,
+        // whether or not the checker knows its era (#310). A checker without
+        // an era otherwise takes a post-Genesis output to be post-Chronicle.
+        if pregenesis || checker.utxo_after_chronicle() == Some(false) {
             match opcode {
                 OP_2MUL | OP_2DIV if pregenesis || exec => {
                     return Err(ChainGangError::ScriptError(
@@ -997,14 +1017,6 @@ pub(crate) fn core_eval_with_memory_baseline<T: Checker>(
                     ));
                 }
             }
-            // Before Chronicle these are the NOP7 and NOP8 slots, and the node
-            // runs them as no-ops; pre-Genesis rules imply a pre-Chronicle
-            // output. The era gate above handles a checker that knows the
-            // output's era; this covers one that does not. Doing the shift
-            // here would be wrong, and unbounded too: pre-Genesis numeric
-            // results have no length limit, so a shift by up to 2^31 bits
-            // could build a number of about 268 MB (#265).
-            OP_LSHIFTNUM | OP_RSHIFTNUM if pregenesis => {}
             OP_LSHIFTNUM | OP_RSHIFTNUM => {
                 let n = pop_bigint_for_eval(&mut stack, max_num_len, policy)?;
                 let value = pop_bigint_for_eval(&mut stack, max_num_len, policy)?;

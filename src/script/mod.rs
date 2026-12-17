@@ -20,7 +20,10 @@ use crate::util::ChainGangError;
 use std::fmt;
 
 mod checker;
-pub(crate) use checker::ContextualTransactionChecker;
+pub(crate) use checker::{
+    ContextualTransactionChecker, SEQUENCE_LOCKTIME_DISABLE_FLAG, SEQUENCE_LOCKTIME_GRANULARITY,
+    SEQUENCE_LOCKTIME_MASK, SEQUENCE_LOCKTIME_TYPE_FLAG,
+};
 mod format;
 mod interpreter;
 #[allow(dead_code)]
@@ -36,9 +39,9 @@ pub(crate) use self::interpreter::{eval_p2sh, next_op, next_op_cursor};
 pub use self::interpreter::{
     eval_two_phase, eval_two_phase_with_stack, eval_unlock_then_lock, is_push_only,
     max_script_num_length, uses_relaxed_malleability, uses_two_phase_eval, CONSENSUS_ONLY,
-    DEFAULT_STACK_MEMORY_USAGE_CONSENSUS, DEFAULT_STACK_MEMORY_USAGE_POLICY,
-    DISCOURAGE_UPGRADABLE_NOPS, EXPLICIT_UPGRADABLE_NOPS_POLICY, NO_FLAGS, PREGENESIS_RULES,
-    STACK_ELEMENT_OVERHEAD,
+    DEFAULT_MAX_SCRIPT_SIZE_POLICY, DEFAULT_STACK_MEMORY_USAGE_CONSENSUS,
+    DEFAULT_STACK_MEMORY_USAGE_POLICY, DISCOURAGE_UPGRADABLE_NOPS, EXPLICIT_UPGRADABLE_NOPS_POLICY,
+    MAX_SCRIPT_SIZE_AFTER_GENESIS, NO_FLAGS, PREGENESIS_RULES, STACK_ELEMENT_OVERHEAD,
 };
 pub use self::stack::Stack;
 pub use self::stack::{

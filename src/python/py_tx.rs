@@ -1,5 +1,5 @@
 use crate::{
-    messages::{OutPoint, Tx, TxIn, TxOut},
+    messages::{OutPoint, StandardPolicy, Tx, TxIn, TxOut},
     network::Network,
     python::py_script::PyScript,
     util::{ChainGangError, Hash256, Serializable},
@@ -390,11 +390,14 @@ impl PyTx {
     /// it. ``None`` keeps the node's defaults: 100 MB in policy mode, no limit
     /// with ``consensus_only``. 0 means no limit, as in the node, and the
     /// policy limit is capped at the consensus limit.
+    /// ``script_size_policy_limit`` sets the largest script policy mode runs
+    /// after Genesis, in bytes: ``None`` keeps the node's 500 kB, and 0 means
+    /// the consensus limit.
     /// ``p2sh_active`` says whether BIP16 (P2SH) is active for the spending
     /// block, as the node activates it from the block after the network's
     /// P2SH height. ``None`` means active. Policy mode applies it either way,
     /// as the node's mempool does.
-    #[pyo3(signature = (utxos, block_height, activation_height, utxo_heights, consensus_only=false, script_num_policy_limit=None, pregenesis_outpoints=None, discourage_upgradable_nops=None, stack_memory_policy_limit=None, stack_memory_consensus_limit=None, p2sh_active=None))]
+    #[pyo3(signature = (utxos, block_height, activation_height, utxo_heights, consensus_only=false, script_num_policy_limit=None, pregenesis_outpoints=None, discourage_upgradable_nops=None, stack_memory_policy_limit=None, stack_memory_consensus_limit=None, script_size_policy_limit=None, p2sh_active=None))]
     #[allow(clippy::too_many_arguments)]
     fn validate_with_chronicle_context(
         &self,
@@ -408,6 +411,7 @@ impl PyTx {
         discourage_upgradable_nops: Option<bool>,
         stack_memory_policy_limit: Option<u64>,
         stack_memory_consensus_limit: Option<u64>,
+        script_size_policy_limit: Option<u64>,
         p2sh_active: Option<bool>,
     ) -> PyResult<()> {
         let tx = self.as_tx()?;
@@ -441,6 +445,7 @@ impl PyTx {
             script_num_policy_limit,
         )
         .with_stack_memory_limits(stack_memory_policy_limit, stack_memory_consensus_limit)
+        .with_script_size_policy_limit(script_size_policy_limit)
         .with_p2sh_active(p2sh_active.unwrap_or(true));
         match discourage_upgradable_nops {
             Some(discourage) => tx.validate_with_chronicle_context_and_nop_policy(
@@ -462,6 +467,42 @@ impl PyTx {
             )?,
         }
         Ok(())
+    }
+
+    /// Checks the transaction against the node's standardness policy for the
+    /// next block, whose era ``use_genesis_rules`` and ``chronicle_active``
+    /// give. Raises with the node's reject reason in brackets if it is not
+    /// standard. The other arguments are the node's settings, defaulting to
+    /// its defaults: ``max_tx_size`` (after Genesis; 0 is the consensus
+    /// limit), ``data_carrier``, ``data_carrier_size``,
+    /// ``permit_bare_multisig`` and ``accept_non_standard_outputs``. A
+    /// mainnet node requires standard transactions; testnet, STN and regtest
+    /// nodes do not, by default.
+    #[pyo3(signature = (use_genesis_rules=true, chronicle_active=true, max_tx_size=None, data_carrier=true, data_carrier_size=None, permit_bare_multisig=true, accept_non_standard_outputs=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn check_standard(
+        &self,
+        use_genesis_rules: bool,
+        chronicle_active: bool,
+        max_tx_size: Option<u64>,
+        data_carrier: bool,
+        data_carrier_size: Option<u64>,
+        permit_bare_multisig: bool,
+        accept_non_standard_outputs: bool,
+    ) -> PyResult<()> {
+        let tx = self.as_tx()?;
+        let defaults = StandardPolicy::default();
+        let mut policy = StandardPolicy::default()
+            .with_data_carrier(
+                data_carrier,
+                data_carrier_size.unwrap_or(defaults.data_carrier_size),
+            )
+            .with_permit_bare_multisig(permit_bare_multisig)
+            .with_accept_non_standard_outputs(accept_non_standard_outputs);
+        if let Some(size) = max_tx_size {
+            policy = policy.with_max_tx_size(size);
+        }
+        Ok(tx.check_standard(use_genesis_rules, chronicle_active, &policy)?)
     }
 
     /// Parse Bytes to produce Tx

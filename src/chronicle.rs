@@ -148,6 +148,11 @@ pub struct ChronicleValidationContext<'a> {
     /// as much as it likes (`0 <i32::MAX> OP_NUM2BIN` takes 2 GiB), so set one
     /// when validating untrusted transactions or blocks in consensus mode.
     pub stack_memory_consensus_limit: Option<u64>,
+    /// The largest script policy mode runs after Genesis, in bytes; `None`
+    /// uses the node's default of 500 kB, and 0 means the consensus limit, as
+    /// the node reads `-maxscriptsizepolicy`. See
+    /// [`Checker::max_script_size_policy`](crate::script::Checker::max_script_size_policy).
+    pub script_size_policy_limit: Option<u64>,
     /// Whether BIP16 (P2SH) is active for the spending block: whether a
     /// pre-Genesis output of the P2SH form runs its redeem script and needs a
     /// push-only unlocking script. The node activates it from the block after
@@ -175,6 +180,7 @@ impl<'a> ChronicleValidationContext<'a> {
             script_num_policy_limit,
             stack_memory_policy_limit: None,
             stack_memory_consensus_limit: None,
+            script_size_policy_limit: None,
             p2sh_active: true,
         }
     }
@@ -194,6 +200,15 @@ impl<'a> ChronicleValidationContext<'a> {
     pub fn with_stack_memory_limits(mut self, policy: Option<u64>, consensus: Option<u64>) -> Self {
         self.stack_memory_policy_limit = policy;
         self.stack_memory_consensus_limit = consensus;
+        self
+    }
+
+    /// Sets the largest script policy mode runs after Genesis, in bytes.
+    /// `None` keeps the node's default of 500 kB, and 0 means the consensus
+    /// limit, as the node reads `-maxscriptsizepolicy`. Consensus mode is not
+    /// affected.
+    pub fn with_script_size_policy_limit(mut self, limit: Option<u64>) -> Self {
+        self.script_size_policy_limit = limit;
         self
     }
 }
