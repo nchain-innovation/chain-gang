@@ -92,6 +92,7 @@ mod tx_out;
 mod version;
 
 pub use self::addr::Addr;
+pub(crate) use self::block::is_final;
 pub use self::block::{
     Block, Coin, COINBASE_MATURITY, MAX_COINBASE_SCRIPTSIG_SIZE,
     MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS, MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS,
@@ -134,8 +135,7 @@ pub use self::standard::{
     DUST_THRESHOLD, MAX_SCRIPT_SIG_SIZE_POLICY_BEFORE_GENESIS, MAX_STANDARD_MULTISIG_KEYS,
     MAX_TX_SIZE_POLICY_BEFORE_GENESIS,
 };
-#[cfg(feature = "interface")]
-pub(crate) use self::tx::money_range;
+pub(crate) use self::tx::{money_range, total_output_value};
 pub use self::tx::{Tx, MAX_SATOSHIS};
 pub use self::tx_in::TxIn;
 pub use self::tx_out::TxOut;
