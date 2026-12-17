@@ -39,6 +39,15 @@ pub(crate) const MAX_STACK_ELEMENTS_PREGENESIS: usize = 1_000;
 /// (`MAX_SCRIPT_SIZE_BEFORE_GENESIS`).
 pub(crate) const MAX_SCRIPT_SIZE_PREGENESIS: usize = 10_000;
 
+/// The node's limit on a script after Genesis, in bytes
+/// (`MAX_SCRIPT_SIZE_AFTER_GENESIS`, 4 GB less one byte): its consensus
+/// limit, and the cap on its policy limit.
+pub const MAX_SCRIPT_SIZE_AFTER_GENESIS: u64 = u32::MAX as u64;
+
+/// The node's default limit on a script in policy mode after Genesis, in
+/// bytes (`DEFAULT_MAX_SCRIPT_SIZE_POLICY_AFTER_GENESIS`, `-maxscriptsizepolicy`)
+pub const DEFAULT_MAX_SCRIPT_SIZE_POLICY: u64 = 500_000;
+
 /// The node's limit on the keys of an `OP_CHECKMULTISIG` before Genesis
 /// (`MAX_PUBKEYS_PER_MULTISIG_BEFORE_GENESIS`).
 pub(crate) const MAX_PUBKEYS_PER_MULTISIG_PREGENESIS: i32 = 20;

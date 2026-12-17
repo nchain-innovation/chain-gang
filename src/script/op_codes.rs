@@ -359,3 +359,186 @@ opcode_lookup_tables! {
         OP_FALSE, OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4, OP_TRUE, OP_INVERT,
     ],
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every opcode in bitcoin-sv v1.2.3's `enum opcodetype`
+    /// (`src/script/opcodes.h`), with the node's value. The node also names
+    /// `OP_NOP2` to `OP_NOP8`, as aliases of CLTV, CSV and the five Chronicle
+    /// opcodes that took their slots, and four template-matching
+    /// pseudo-opcodes, which never appear in a script: `OP_SMALLINTEGER`
+    /// (0xfa), `OP_PUBKEYS` (0xfb), `OP_PUBKEYHASH` (0xfd) and `OP_PUBKEY`
+    /// (0xfe). chain-gang has the last two, pinned below, and none of the
+    /// other nine names.
+    ///
+    /// It also checks the script-string parser's tables against the node:
+    /// every name the parser accepts or prints must be the node's, with the
+    /// node's value.
+    #[test]
+    fn opcodes_are_the_nodes() {
+        macro_rules! row {
+            ($op:ident, $value:expr) => {
+                (stringify!($op), $op, $value)
+            };
+        }
+        let node: &[(&str, u8, u8)] = &[
+            row!(OP_0, 0x00),
+            row!(OP_FALSE, 0x00),
+            row!(OP_PUSHDATA1, 0x4c),
+            row!(OP_PUSHDATA2, 0x4d),
+            row!(OP_PUSHDATA4, 0x4e),
+            row!(OP_1NEGATE, 0x4f),
+            row!(OP_RESERVED, 0x50),
+            row!(OP_1, 0x51),
+            row!(OP_TRUE, 0x51),
+            row!(OP_2, 0x52),
+            row!(OP_3, 0x53),
+            row!(OP_4, 0x54),
+            row!(OP_5, 0x55),
+            row!(OP_6, 0x56),
+            row!(OP_7, 0x57),
+            row!(OP_8, 0x58),
+            row!(OP_9, 0x59),
+            row!(OP_10, 0x5a),
+            row!(OP_11, 0x5b),
+            row!(OP_12, 0x5c),
+            row!(OP_13, 0x5d),
+            row!(OP_14, 0x5e),
+            row!(OP_15, 0x5f),
+            row!(OP_16, 0x60),
+            row!(OP_NOP, 0x61),
+            row!(OP_VER, 0x62),
+            row!(OP_IF, 0x63),
+            row!(OP_NOTIF, 0x64),
+            row!(OP_VERIF, 0x65),
+            row!(OP_VERNOTIF, 0x66),
+            row!(OP_ELSE, 0x67),
+            row!(OP_ENDIF, 0x68),
+            row!(OP_VERIFY, 0x69),
+            row!(OP_RETURN, 0x6a),
+            row!(OP_TOALTSTACK, 0x6b),
+            row!(OP_FROMALTSTACK, 0x6c),
+            row!(OP_2DROP, 0x6d),
+            row!(OP_2DUP, 0x6e),
+            row!(OP_3DUP, 0x6f),
+            row!(OP_2OVER, 0x70),
+            row!(OP_2ROT, 0x71),
+            row!(OP_2SWAP, 0x72),
+            row!(OP_IFDUP, 0x73),
+            row!(OP_DEPTH, 0x74),
+            row!(OP_DROP, 0x75),
+            row!(OP_DUP, 0x76),
+            row!(OP_NIP, 0x77),
+            row!(OP_OVER, 0x78),
+            row!(OP_PICK, 0x79),
+            row!(OP_ROLL, 0x7a),
+            row!(OP_ROT, 0x7b),
+            row!(OP_SWAP, 0x7c),
+            row!(OP_TUCK, 0x7d),
+            row!(OP_CAT, 0x7e),
+            row!(OP_SPLIT, 0x7f),
+            row!(OP_NUM2BIN, 0x80),
+            row!(OP_BIN2NUM, 0x81),
+            row!(OP_SIZE, 0x82),
+            row!(OP_INVERT, 0x83),
+            row!(OP_AND, 0x84),
+            row!(OP_OR, 0x85),
+            row!(OP_XOR, 0x86),
+            row!(OP_EQUAL, 0x87),
+            row!(OP_EQUALVERIFY, 0x88),
+            row!(OP_RESERVED1, 0x89),
+            row!(OP_RESERVED2, 0x8a),
+            row!(OP_1ADD, 0x8b),
+            row!(OP_1SUB, 0x8c),
+            row!(OP_2MUL, 0x8d),
+            row!(OP_2DIV, 0x8e),
+            row!(OP_NEGATE, 0x8f),
+            row!(OP_ABS, 0x90),
+            row!(OP_NOT, 0x91),
+            row!(OP_0NOTEQUAL, 0x92),
+            row!(OP_ADD, 0x93),
+            row!(OP_SUB, 0x94),
+            row!(OP_MUL, 0x95),
+            row!(OP_DIV, 0x96),
+            row!(OP_MOD, 0x97),
+            row!(OP_LSHIFT, 0x98),
+            row!(OP_RSHIFT, 0x99),
+            row!(OP_BOOLAND, 0x9a),
+            row!(OP_BOOLOR, 0x9b),
+            row!(OP_NUMEQUAL, 0x9c),
+            row!(OP_NUMEQUALVERIFY, 0x9d),
+            row!(OP_NUMNOTEQUAL, 0x9e),
+            row!(OP_LESSTHAN, 0x9f),
+            row!(OP_GREATERTHAN, 0xa0),
+            row!(OP_LESSTHANOREQUAL, 0xa1),
+            row!(OP_GREATERTHANOREQUAL, 0xa2),
+            row!(OP_MIN, 0xa3),
+            row!(OP_MAX, 0xa4),
+            row!(OP_WITHIN, 0xa5),
+            row!(OP_RIPEMD160, 0xa6),
+            row!(OP_SHA1, 0xa7),
+            row!(OP_SHA256, 0xa8),
+            row!(OP_HASH160, 0xa9),
+            row!(OP_HASH256, 0xaa),
+            row!(OP_CODESEPARATOR, 0xab),
+            row!(OP_CHECKSIG, 0xac),
+            row!(OP_CHECKSIGVERIFY, 0xad),
+            row!(OP_CHECKMULTISIG, 0xae),
+            row!(OP_CHECKMULTISIGVERIFY, 0xaf),
+            row!(OP_NOP1, 0xb0),
+            row!(OP_CHECKLOCKTIMEVERIFY, 0xb1),
+            row!(OP_CHECKSEQUENCEVERIFY, 0xb2),
+            row!(OP_SUBSTR, 0xb3),
+            row!(OP_LEFT, 0xb4),
+            row!(OP_RIGHT, 0xb5),
+            row!(OP_LSHIFTNUM, 0xb6),
+            row!(OP_RSHIFTNUM, 0xb7),
+            row!(OP_NOP9, 0xb8),
+            row!(OP_NOP10, 0xb9),
+            row!(OP_PUBKEYHASH, 0xfd),
+            row!(OP_PUBKEY, 0xfe),
+            row!(OP_INVALIDOPCODE, 0xff),
+        ];
+        assert_eq!(node.len(), 116);
+        let value_of = |name: &str| node.iter().find(|r| r.0 == name).map(|r| r.2);
+        let mut unparsed = Vec::new();
+        for &(name, ours, value) in node {
+            assert_eq!(ours, value, "{name}");
+            match name_to_byte(name) {
+                Some(byte) => assert_eq!(byte, value, "{name} parses"),
+                None => unparsed.push(name),
+            }
+        }
+        // The node's names the script-string parser does not accept: the
+        // three reserved opcodes, OP_NOP1, OP_NOP9, OP_NOP10, the two
+        // pseudo-opcodes and OP_INVALIDOPCODE
+        assert_eq!(
+            unparsed,
+            [
+                "OP_RESERVED",
+                "OP_RESERVED1",
+                "OP_RESERVED2",
+                "OP_NOP1",
+                "OP_NOP9",
+                "OP_NOP10",
+                "OP_PUBKEYHASH",
+                "OP_PUBKEY",
+                "OP_INVALIDOPCODE",
+            ]
+        );
+        // Every name the parser accepts, and every name it prints, is the
+        // node's, for the node's value
+        for &(name, byte) in OPCODE_NAME_TO_BYTE {
+            assert_eq!(value_of(name), Some(byte), "{name}");
+        }
+        for byte in 0..=u8::MAX {
+            if let Some(name) = opcode_name(byte) {
+                assert_eq!(value_of(name), Some(byte), "{name}");
+            }
+        }
+        // The node's FIRST_UNDEFINED_OP_VALUE: the value after OP_NOP10.
+        assert_eq!(OP_INVALID_ABOVE, 0xba);
+    }
+}
