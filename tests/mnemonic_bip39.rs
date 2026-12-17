@@ -117,7 +117,7 @@ fn only_bip39_word_counts_are_accepted() {
         let entropy = vec![0x5au8; bytes];
         let words = mnemonic_encode(&entropy, &list).unwrap();
         assert_eq!(words.len(), bytes * 3 / 4);
-        assert_eq!(mnemonic_decode(&words, &list).unwrap(), entropy);
+        assert_eq!(*mnemonic_decode(&words, &list).unwrap(), entropy);
     }
 }
 
@@ -126,7 +126,7 @@ fn whitespace_does_not_change_the_validated_seed() {
     let list = load_wordlist(Wordlist::English);
     let single = mnemonic_to_seed_validated(ABANDON_12, "", &list).unwrap();
     // The BIP-39 reference seed for this mnemonic and an empty passphrase
-    assert_eq!(hex::encode(single), "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4");
+    assert_eq!(hex::encode(*single), "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4");
     for variant in [
         ABANDON_12.replace("abandon about", "abandon  about"),
         format!("  {ABANDON_12}\n"),
@@ -153,7 +153,7 @@ fn encode_rejects_entropy_that_would_not_decode_back() {
         let entropy = vec![7u8; bytes];
         let words = mnemonic_encode(&entropy, &list).unwrap();
         assert_eq!(words.len(), count);
-        assert_eq!(mnemonic_decode(&words, &list).unwrap(), entropy);
+        assert_eq!(*mnemonic_decode(&words, &list).unwrap(), entropy);
     }
 }
 
@@ -170,7 +170,7 @@ fn decode_rejects_a_word_list_that_is_not_2048_words() {
     // the length check a shorter or longer list would decode it.
     let list = load_wordlist(Wordlist::English);
     let words = mnemonic_parse(ABANDON_12);
-    assert_eq!(mnemonic_decode(&words, &list).unwrap(), vec![0u8; 16]);
+    assert_eq!(*mnemonic_decode(&words, &list).unwrap(), vec![0u8; 16]);
 
     let msg = bad_argument(mnemonic_decode(&words, &list[..1024]));
     assert!(msg.contains("2048"), "{msg}");

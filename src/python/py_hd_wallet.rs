@@ -1,6 +1,9 @@
 use crate::{
     network::Network,
-    python::py_wallet::{str_to_network, PyWallet},
+    python::{
+        py_wallet::{str_to_network, PyWallet},
+        secret_str,
+    },
     util::ChainGangError,
     wallet::{
         bip32_path, bip44_path, derive_extended_key, load_wordlist, mnemonic_to_seed,
@@ -10,7 +13,7 @@ use crate::{
 };
 
 use pyo3::prelude::*;
-use pyo3::types::PyType;
+use pyo3::types::{PyBytes, PyString, PyType};
 
 #[pyclass(name = "HdWallet")]
 pub struct PyHdWallet {
@@ -51,12 +54,17 @@ impl PyHdWallet {
         })
     }
 
-    fn master_xprv(&self) -> PyResult<String> {
-        Ok(self.inner.master().encode())
+    fn master_xprv<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        Ok(secret_str(py, &self.inner.master().encode()))
     }
 
     fn master_xpub(&self) -> PyResult<String> {
-        Ok(self.inner.master().extended_public_key()?.encode())
+        Ok(self
+            .inner
+            .master()
+            .extended_public_key()?
+            .encode()
+            .to_string())
     }
 
     fn address_at(&self, account: u32, external: bool, index: u32) -> PyResult<String> {
@@ -79,8 +87,8 @@ impl PyHdWallet {
         Ok(PyWallet::from_wallet(self.inner.wallet_at_path(path)?))
     }
 
-    fn derive_xprv(&self, path: &str) -> PyResult<String> {
-        Ok(self.inner.derive_path(path)?.encode())
+    fn derive_xprv<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyString>> {
+        Ok(secret_str(py, &self.inner.derive_path(path)?.encode()))
     }
 
     fn derive_xpub(&self, path: &str) -> PyResult<String> {
@@ -88,7 +96,8 @@ impl PyHdWallet {
             .inner
             .derive_path(path)?
             .extended_public_key()?
-            .encode())
+            .encode()
+            .to_string())
     }
 
     fn scan_external_addresses(
@@ -118,7 +127,7 @@ impl PyHdWatchWallet {
     }
 
     fn master_xpub(&self) -> PyResult<String> {
-        Ok(self.inner.master().encode())
+        Ok(self.inner.master().encode().to_string())
     }
 
     fn address_at(&self, external: bool, index: u32) -> PyResult<String> {
@@ -134,7 +143,7 @@ impl PyHdWatchWallet {
     }
 
     fn derive_xpub(&self, path: &str) -> PyResult<String> {
-        Ok(self.inner.derive_path(path)?.encode())
+        Ok(self.inner.derive_path(path)?.encode().to_string())
     }
 
     fn scan_addresses(
@@ -162,14 +171,26 @@ fn parse_network(network: &str) -> PyResult<Network> {
 }
 
 #[pyfunction(name = "mnemonic_to_seed")]
-pub fn py_mnemonic_to_seed(mnemonic: &str, passphrase: &str) -> Vec<u8> {
-    mnemonic_to_seed(mnemonic, passphrase).to_vec()
+pub fn py_mnemonic_to_seed<'py>(
+    py: Python<'py>,
+    mnemonic: &str,
+    passphrase: &str,
+) -> Bound<'py, PyBytes> {
+    // Python gets its own bytes; the Rust seed is wiped when dropped
+    PyBytes::new(py, &*mnemonic_to_seed(mnemonic, passphrase))
 }
 
 #[pyfunction(name = "derive_extended_key")]
-pub fn py_derive_extended_key(xprv: &str, path: &str) -> PyResult<String> {
+pub fn py_derive_extended_key<'py>(
+    py: Python<'py>,
+    xprv: &str,
+    path: &str,
+) -> PyResult<Bound<'py, PyString>> {
     let master = ExtendedKey::decode(xprv)?;
-    Ok(derive_extended_key(&master, path)?.encode())
+    Ok(secret_str(
+        py,
+        &derive_extended_key(&master, path)?.encode(),
+    ))
 }
 
 #[pyfunction(name = "bip32_path")]

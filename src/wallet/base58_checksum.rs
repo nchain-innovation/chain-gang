@@ -29,9 +29,10 @@ pub(crate) fn base58_decode_error(e: bs58::decode::Error) -> ChainGangError {
 /// Given the string return the checked base58 value
 ///
 /// Errors never quote `input`: it can be a WIF private key, and error text
-/// ends up in logs (#286).
-pub fn decode_base58_checksum(input: &str) -> Result<Vec<u8>, ChainGangError> {
-    decode_base58_checksum_zeroizing(input).map(|v| v.to_vec())
+/// ends up in logs (#286). For the same reason the value returned is wiped
+/// when dropped.
+pub fn decode_base58_checksum(input: &str) -> Result<Zeroizing<Vec<u8>>, ChainGangError> {
+    decode_base58_checksum_zeroizing(input)
 }
 
 /// [`decode_base58_checksum`] for secret values such as a WIF: the decoded
@@ -64,14 +65,14 @@ pub(crate) fn decode_base58_checksum_zeroizing(
 }
 
 /// [`encode_base58_checksum`] for secret values such as a WIF: the copy
-/// with the checksum appended is wiped when dropped. The string returned is
-/// the caller's to protect.
-pub(crate) fn encode_base58_checksum_zeroizing(input: &[u8]) -> String {
+/// with the checksum appended, and the string returned, are wiped when
+/// dropped.
+pub(crate) fn encode_base58_checksum_zeroizing(input: &[u8]) -> Zeroizing<String> {
     let mut data: Zeroizing<Vec<u8>> =
         Zeroizing::new(Vec::with_capacity(input.len() + CHECKSUM_LEN));
     data.extend_from_slice(input);
     data.extend_from_slice(&sha256d(input).0[..CHECKSUM_LEN]);
-    bs58::encode(&data[..]).into_string()
+    Zeroizing::new(bs58::encode(&data[..]).into_string())
 }
 
 /// Return base58 with checksum
@@ -92,7 +93,7 @@ mod tests {
     fn the_zeroizing_encoder_gives_the_same_string() {
         for input in [&[][..], &[0x80; 33][..], &[1, 2, 3][..]] {
             assert_eq!(
-                encode_base58_checksum_zeroizing(input),
+                encode_base58_checksum_zeroizing(input).as_str(),
                 encode_base58_checksum(input)
             );
         }
@@ -109,7 +110,7 @@ mod tests {
     fn round_trip() {
         let payload = hex::decode("00ea2407829a5055466b27784cde8cf463167946bf").unwrap();
         let encoded = encode_base58_checksum(&payload);
-        assert_eq!(decode_base58_checksum(&encoded).unwrap(), payload);
+        assert_eq!(*decode_base58_checksum(&encoded).unwrap(), payload);
     }
 
     #[test]

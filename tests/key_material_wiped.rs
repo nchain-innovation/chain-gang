@@ -3,15 +3,18 @@
 //!
 //! A global allocator looks for a secret byte string in every block as it is
 //! freed, while a case runs. A block freed with the secret still in it is a
-//! copy that nothing wiped. Bytes the caller is handed back (an `encode()`
-//! string, `private_key()`) and copies the compiler makes on the stack are out
-//! of reach of this test; see "Not wiped" in docs/BIP-32.md.
+//! copy that nothing wiped. That covers the secrets the library hands back on
+//! the heap too (an `encode()` or `to_wif()` string, mnemonic words, decoded
+//! bytes), which are wiped when the caller drops them. Arrays returned by
+//! value (`private_key()`, the seed) and copies the compiler makes on the
+//! stack are out of reach of this test; see "Not wiped" in docs/BIP-32.md.
 
 use chain_gang::network::Network;
-use chain_gang::wallet::base58_checksum::encode_base58_checksum;
+use chain_gang::wallet::base58_checksum::{decode_base58_checksum, encode_base58_checksum};
 use chain_gang::wallet::{
-    derive_extended_key, load_wordlist, master_extended_key_from_seed, mnemonic_encode,
-    mnemonic_to_seed, mnemonic_to_seed_validated, ExtendedKey, HdWallet, Wallet, Wordlist,
+    derive_extended_key, load_wordlist, master_extended_key_from_seed, mnemonic_decode,
+    mnemonic_encode, mnemonic_parse, mnemonic_to_seed, mnemonic_to_seed_validated, ExtendedKey,
+    HdWallet, Wallet, Wordlist,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -151,4 +154,42 @@ fn key_material_is_wiped_before_it_is_freed() {
         drop(std::hint::black_box(master.encode()));
     });
     assert_eq!(hits, 0, "ExtendedKey decode, ==, derive, encode");
+
+    // Secrets handed back to the caller are wiped when the caller drops them.
+    // An xprv is 111 characters; its first 64 are enough to spot a copy.
+    let hits = freed_copies(&encoded.as_bytes()[..64], || {
+        drop(std::hint::black_box(master.encode()));
+    });
+    assert_eq!(hits, 0, "the xprv string encode() returns");
+    let wallet = Wallet::from_wif(&wif).unwrap();
+    let hits = freed_copies(wif.as_bytes(), || {
+        drop(std::hint::black_box(wallet.to_wif().unwrap()));
+    });
+    assert_eq!(hits, 0, "the WIF string to_wif() returns");
+    let hits = freed_copies(&key, || {
+        drop(std::hint::black_box(decode_base58_checksum(&wif).unwrap()));
+    });
+    assert_eq!(
+        hits, 0,
+        "the bytes decode_base58_checksum returns for a WIF"
+    );
+    let hits = freed_copies(&entropy, || {
+        let words = mnemonic_parse(&mnemonic);
+        drop(std::hint::black_box(
+            mnemonic_decode(&words, &word_list).unwrap(),
+        ));
+    });
+    assert_eq!(hits, 0, "the entropy mnemonic_decode returns");
+    for word in mnemonic.split(' ') {
+        let hits = freed_copies(word.as_bytes(), || {
+            drop(std::hint::black_box(
+                mnemonic_encode(&entropy, &word_list).unwrap(),
+            ));
+            drop(std::hint::black_box(mnemonic_parse(&mnemonic)));
+        });
+        assert_eq!(
+            hits, 0,
+            "the words mnemonic_encode and mnemonic_parse return: {word}"
+        );
+    }
 }
