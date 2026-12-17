@@ -344,11 +344,22 @@ impl Message {
     }
 
     /// Parses a message from its header and its whole payload, checking the
-    /// payload's length and, for commands that carry one, its checksum.
+    /// payload's length and its checksum.
+    ///
+    /// Every message's checksum is checked, an empty payload's included, as
+    /// the node does (`net_processing.cpp`, `ProcessMessages`). An `extmsg`
+    /// has no checksum.
     ///
     /// Takes the payload by value so a caller that has buffered it, such as
     /// the peer loop, hands it over without a copy (#272).
     pub fn from_payload(header: &MessageHeader, payload: Vec<u8>) -> Result<Self, ChainGangError> {
+        Self::check_payload_len(header, &payload)?;
+        header.verify_checksum(&payload)?;
+        Self::parse_payload(header, payload)
+    }
+
+    /// Checks a payload's length against its header
+    fn check_payload_len(header: &MessageHeader, payload: &[u8]) -> Result<(), ChainGangError> {
         // The one list of commands that carry no payload.
         Self::check_payload_size(header)?;
         if payload.len() as u64 != header.payload_len() {
@@ -358,39 +369,42 @@ impl Message {
                 header.payload_len()
             )));
         }
+        Ok(())
+    }
+
+    /// Parses a payload whose length and checksum have been checked
+    pub(crate) fn parse_payload(
+        header: &MessageHeader,
+        payload: Vec<u8>,
+    ) -> Result<Self, ChainGangError> {
         // An extmsg is read as the message it carries
         let command = header.message_command();
         // Addr
         if command == commands::ADDR {
-            header.verify_checksum(&payload)?;
             let addr = Addr::read(&mut Cursor::new(payload))?;
             return Ok(Message::Addr(addr));
         }
 
         // AddrV2
         if command == commands::ADDRV2 {
-            header.verify_checksum(&payload)?;
             let addr = AddrV2::read(&mut Cursor::new(payload))?;
             return Ok(Message::AddrV2(addr));
         }
 
         // Block
         if command == commands::BLOCK {
-            header.verify_checksum(&payload)?;
             let block = Block::read(&mut Cursor::new(payload))?;
             return Ok(Message::Block(block));
         }
 
         // Feefilter
         if command == commands::FEEFILTER {
-            header.verify_checksum(&payload)?;
             let feefilter = FeeFilter::read(&mut Cursor::new(payload))?;
             return Ok(Message::FeeFilter(feefilter));
         }
 
         // FilterAdd
         if command == commands::FILTERADD {
-            header.verify_checksum(&payload)?;
             let filter_add = FilterAdd::read(&mut Cursor::new(payload))?;
             filter_add.validate()?;
             return Ok(Message::FilterAdd(filter_add));
@@ -403,7 +417,6 @@ impl Message {
 
         // FilterLoad
         if command == commands::FILTERLOAD {
-            header.verify_checksum(&payload)?;
             let filter_load = FilterLoad::read(&mut Cursor::new(payload))?;
             filter_load.validate()?;
             return Ok(Message::FilterLoad(filter_load));
@@ -416,35 +429,30 @@ impl Message {
 
         // Getblocks
         if command == commands::GETBLOCKS {
-            header.verify_checksum(&payload)?;
             let block_locator = BlockLocator::read(&mut Cursor::new(payload))?;
             return Ok(Message::GetBlocks(block_locator));
         }
 
         // Getdata
         if command == commands::GETDATA {
-            header.verify_checksum(&payload)?;
             let inv = Inv::read(&mut Cursor::new(payload))?;
             return Ok(Message::GetData(inv));
         }
 
         // Getheaders
         if command == commands::GETHEADERS {
-            header.verify_checksum(&payload)?;
             let block_locator = BlockLocator::read(&mut Cursor::new(payload))?;
             return Ok(Message::GetHeaders(block_locator));
         }
 
         // Headers
         if command == commands::HEADERS {
-            header.verify_checksum(&payload)?;
             let headers = Headers::read(&mut Cursor::new(payload))?;
             return Ok(Message::Headers(headers));
         }
 
         // Inv
         if command == commands::INV {
-            header.verify_checksum(&payload)?;
             let inv = Inv::read(&mut Cursor::new(payload))?;
             return Ok(Message::Inv(inv));
         }
@@ -456,42 +464,36 @@ impl Message {
 
         // MerkleBlock
         if command == commands::MERKLEBLOCK {
-            header.verify_checksum(&payload)?;
             let merkle_block = MerkleBlock::read(&mut Cursor::new(payload))?;
             return Ok(Message::MerkleBlock(merkle_block));
         }
 
         // Notfound
         if command == commands::NOTFOUND {
-            header.verify_checksum(&payload)?;
             let inv = Inv::read(&mut Cursor::new(payload))?;
             return Ok(Message::NotFound(inv));
         }
 
         // Ping
         if command == commands::PING {
-            header.verify_checksum(&payload)?;
             let ping = Ping::read(&mut Cursor::new(payload))?;
             return Ok(Message::Ping(ping));
         }
 
         // Pong
         if command == commands::PONG {
-            header.verify_checksum(&payload)?;
             let pong = Ping::read(&mut Cursor::new(payload))?;
             return Ok(Message::Pong(pong));
         }
 
         // Reject
         if command == commands::REJECT {
-            header.verify_checksum(&payload)?;
             let reject = Reject::read(&mut Cursor::new(payload))?;
             return Ok(Message::Reject(reject));
         }
 
         // Sendcmpct
         if command == commands::SENDCMPCT {
-            header.verify_checksum(&payload)?;
             let sendcmpct = SendCmpct::read(&mut Cursor::new(payload))?;
             return Ok(Message::SendCmpct(sendcmpct));
         }
@@ -503,14 +505,12 @@ impl Message {
 
         // Tx
         if command == commands::TX {
-            header.verify_checksum(&payload)?;
             let tx = Tx::read(&mut Cursor::new(payload))?;
             return Ok(Message::Tx(tx));
         }
 
         // Version
         if command == commands::VERSION {
-            header.verify_checksum(&payload)?;
             let version = Version::read(&mut Cursor::new(payload))?;
             version.validate()?;
             return Ok(Message::Version(version));
@@ -522,48 +522,41 @@ impl Message {
         }
         // New messages
         if command == commands::PROTOCONF {
-            header.verify_checksum(&payload)?;
             let protoconf = Protoconf::read(&mut Cursor::new(payload))?;
             protoconf.validate()?;
             return Ok(Message::Protoconf(protoconf));
         }
 
         if command == commands::AUTHCH {
-            header.verify_checksum(&payload)?;
             let authch = Authch::read(&mut Cursor::new(payload))?;
             authch.validate()?;
             return Ok(Message::Authch(authch));
         }
 
         if command == commands::CREATESTRM {
-            header.verify_checksum(&payload)?;
             let createstrm = Createstrm::read(&mut Cursor::new(payload))?;
             createstrm.validate()?;
             return Ok(Message::Createstrm(createstrm));
         }
 
         if command == commands::STREAMACK {
-            header.verify_checksum(&payload)?;
             let streamack = Streamack::read(&mut Cursor::new(payload))?;
             streamack.validate()?;
             return Ok(Message::Streamack(streamack));
         }
 
         if command == commands::CMPCTBLOCK {
-            header.verify_checksum(&payload)?;
             let cmpctblock = Cmpctblock::read(&mut Cursor::new(payload))?;
             cmpctblock.validate()?;
             return Ok(Message::Cmpctblock(cmpctblock));
         }
 
         if command == commands::GETBLOCKTXN {
-            header.verify_checksum(&payload)?;
             let getblocktxn = Getblocktxn::read(&mut Cursor::new(payload))?;
             return Ok(Message::Getblocktxn(getblocktxn));
         }
 
         if command == commands::BLOCKTXN {
-            header.verify_checksum(&payload)?;
             let blocktxn = Blocktxn::read(&mut Cursor::new(payload))?;
             return Ok(Message::Blocktxn(blocktxn));
         }
@@ -574,20 +567,17 @@ impl Message {
         }
 
         if command == commands::AUTHRESP {
-            header.verify_checksum(&payload)?;
             let authresp = Authresp::read(&mut Cursor::new(payload))?;
             authresp.validate()?;
             return Ok(Message::Authresp(authresp));
         }
 
         if command == commands::REVOKEMID {
-            header.verify_checksum(&payload)?;
             let revokemid = Revokemid::read(&mut Cursor::new(payload))?;
             return Ok(Message::Revokemid(revokemid));
         }
 
         if command == commands::GETHDRSEN {
-            header.verify_checksum(&payload)?;
             let block_locator = BlockLocator::read(&mut Cursor::new(payload))?;
             return Ok(Message::GetHdrsEn(block_locator));
         }
@@ -597,9 +587,6 @@ impl Message {
         }
 
         // Unknown message
-        if !payload.is_empty() {
-            header.verify_checksum(&payload)?;
-        }
         let command = String::from_utf8(command.to_vec()).unwrap_or_else(|_| "Unknown".to_string());
         Ok(Message::Other(command))
     }
@@ -881,6 +868,37 @@ mod tests {
     use std::io::Cursor;
     use std::net::Ipv6Addr;
     use std::time::UNIX_EPOCH;
+
+    /// Every message's checksum is checked, an empty payload's included, as
+    /// the node does (#316). Before, the commands with no payload, and
+    /// unknown commands with an empty one, were read whatever their checksum.
+    #[test]
+    fn an_empty_payload_has_its_checksum_checked() {
+        for command in [
+            commands::FILTERCLEAR,
+            commands::GETADDR,
+            commands::MEMPOOL,
+            commands::SENDHEADERS,
+            commands::VERACK,
+            commands::SENDADDRV2,
+            commands::SENDHDRSEN,
+            *b"unknowncmd\0\0",
+        ] {
+            let mut header = MessageHeader {
+                magic: [0; 4],
+                command,
+                payload_size: 0,
+                checksum: NO_CHECKSUM,
+                extended: None,
+            };
+            assert!(Message::from_payload(&header, vec![]).is_ok());
+            header.checksum = [0; 4];
+            match Message::from_payload(&header, vec![]) {
+                Err(ChainGangError::BadData(m)) => assert!(m.contains("checksum"), "{m}"),
+                other => panic!("expected a bad checksum, got {other:?}"),
+            }
+        }
+    }
 
     /// The node's values (`protocol.h`, `protocol.cpp`), as literals so that
     /// a change to a constant is not followed by the tests built from it

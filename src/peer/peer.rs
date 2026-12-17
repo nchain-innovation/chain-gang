@@ -4,9 +4,9 @@ use crate::messages::{
     NODE_NETWORK,
 };
 use crate::network::Network;
-use crate::peer::atomic_reader::{read_message, AtomicReader};
+use crate::peer::atomic_reader::{command_name, drop_bad_checksum, read_message, AtomicReader};
 use crate::util::rx::{Observable, Observer, Single, Subject};
-use crate::util::{secs_since, ChainGangError, Serializable};
+use crate::util::{read_exact_vec, secs_since, ChainGangError, Serializable};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -416,7 +416,8 @@ impl Peer {
                 }
 
                 match message {
-                    // Timed out part-way through; try again later.
+                    // Timed out part-way through, or a message was dropped
+                    // for a bad checksum; read on.
                     Ok(None) => continue,
                     Ok(Some(message)) => {
                         debug!("{tpeer:?} Read {message:#?}");
@@ -617,28 +618,87 @@ fn our_protoconf() -> Protoconf {
 /// The socket has a read timeout during the handshake. `Message::read` turns a
 /// timeout part-way through a payload into `Message::Partial`, which the
 /// handshake used to report as "Unexpected command"; this reports it as the
-/// timeout it is, whether it comes in the header or the payload. Another
-/// command is rejected by name, before its payload is read.
+/// timeout it is, whether it comes in the header or the payload.
+///
+/// A message with a bad checksum is dropped and the next one read, whatever
+/// its command, as the node checks the checksum before it looks at the
+/// command (`ProcessMessages`), and as after the handshake (see
+/// [`read_message`]). Another command with a good checksum is rejected by
+/// name. Its payload is hashed as it is read rather than buffered. An
+/// `extmsg`, which has no checksum, and a message whose payload is over
+/// [`MAX_PAYLOAD_SIZE`] (a block-like command or `tx` may declare more)
+/// are rejected from the header alone, whatever their checksum, so the
+/// handshake reads at most `MAX_PAYLOAD_SIZE` bytes of a message it will
+/// reject.
 fn read_handshake_message(
     reader: &mut dyn Read,
     magic: [u8; 4],
     expected: [u8; 12],
     what: &str,
 ) -> Result<Message, ChainGangError> {
-    let header = name_timeout(MessageHeader::read(reader), || {
-        format!("Timed out waiting for the peer's {what} message")
-    })?;
-    header.validate(magic, MAX_PAYLOAD_SIZE)?;
-    if header.command != expected {
-        let got = String::from_utf8_lossy(&header.command);
-        return Err(ChainGangError::BadData(format!(
-            "Expected {what} during the handshake, got {:?}",
-            got.trim_end_matches('\0')
-        )));
+    let mut bad_checksums = 0;
+    loop {
+        let header = name_timeout(MessageHeader::read(reader), || {
+            format!("Timed out waiting for the peer's {what} message")
+        })?;
+        header.validate(magic, MAX_PAYLOAD_SIZE)?;
+        Message::check_payload_size(&header)?;
+        let timed_out = || format!("Timed out part-way through the peer's {what} message");
+        let unexpected = || {
+            ChainGangError::BadData(format!(
+                "Expected {what} during the handshake, got {:?}",
+                command_name(&header)
+            ))
+        };
+        let checked = if header.command == expected {
+            let payload = name_timeout(
+                read_exact_vec(reader, header.payload_len(), "message payload"),
+                timed_out,
+            )?;
+            match header.verify_checksum(&payload) {
+                Ok(()) => return Message::parse_payload(&header, payload),
+                Err(e) => e,
+            }
+        } else if header.extended.is_some() || header.payload_len() > u64::from(MAX_PAYLOAD_SIZE) {
+            return Err(unexpected());
+        } else {
+            match name_timeout(skip_and_checksum(reader, &header), timed_out)? {
+                Ok(()) => return Err(unexpected()),
+                Err(e) => e,
+            }
+        };
+        bad_checksums += 1;
+        drop_bad_checksum(&header, &checked, bad_checksums, u64::from(bad_checksums))?;
     }
-    name_timeout(Message::read_partial(reader, &header), || {
-        format!("Timed out part-way through the peer's {what} message")
-    })
+}
+
+/// Reads and discards a basic header's payload, hashing it as it arrives,
+/// and returns whether the payload matches the header's checksum: `Ok(Err)`
+/// for a bad checksum, and `Err` for a read error
+fn skip_and_checksum(
+    reader: &mut dyn Read,
+    header: &MessageHeader,
+) -> Result<Result<(), ChainGangError>, ChainGangError> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut left = header.payload_len();
+    let mut chunk = vec![0u8; 64 * 1024];
+    while left > 0 {
+        let n = left.min(chunk.len() as u64) as usize;
+        reader.read_exact(&mut chunk[..n])?;
+        hasher.update(&chunk[..n]);
+        left -= n as u64;
+    }
+    let hash = Sha256::digest(hasher.finalize());
+    if hash[..4] == header.checksum {
+        Ok(Ok(()))
+    } else {
+        Ok(Err(ChainGangError::BadData(format!(
+            "Bad checksum: {:?} != {:?}",
+            &hash[..4],
+            header.checksum
+        ))))
+    }
 }
 
 /// Replaces a socket timeout (TimedOut or WouldBlock, depending on the
@@ -746,6 +806,121 @@ mod tests {
                 assert!(e.to_string().contains("version"), "{e}");
             }
             other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    /// A handshake message with a bad checksum is dropped and the next one
+    /// read, as the node does, up to MAX_BAD_CHECKSUMS in a row (#316)
+    #[test]
+    fn handshake_drops_a_bad_checksum() {
+        use crate::peer::atomic_reader::MAX_BAD_CHECKSUMS;
+        let bad_verack = || {
+            let mut v = wire(Message::Verack);
+            v[MessageHeader::SIZE - 1] ^= 1;
+            v
+        };
+        for bad in [1, MAX_BAD_CHECKSUMS, MAX_BAD_CHECKSUMS + 1] {
+            let mut v = Vec::new();
+            for _ in 0..bad {
+                v.extend(bad_verack());
+            }
+            v.extend(wire(Message::Verack));
+            let n = v.len();
+            match read(v, n, commands::VERACK, "verack") {
+                Ok(Message::Verack) => assert!(bad <= MAX_BAD_CHECKSUMS),
+                Err(ChainGangError::BadData(m)) => {
+                    assert!(bad > MAX_BAD_CHECKSUMS, "{m}");
+                    assert!(m.contains("in a row"), "{m}");
+                }
+                other => panic!("{bad} bad: got {other:?}"),
+            }
+        }
+    }
+
+    /// The checksum is checked before the command, as the node checks it: a
+    /// message with a bad checksum is dropped whatever its command, while
+    /// another command with a good checksum is still rejected (#333 review)
+    #[test]
+    fn handshake_checks_the_checksum_before_the_command() {
+        let corrupt = |m: Message| {
+            let mut v = wire(m);
+            v[MessageHeader::SIZE - 1] ^= 1;
+            v
+        };
+        // A bad-checksum ping, with a payload, and sendheaders, without
+        let mut v = corrupt(Message::Ping(Ping { nonce: 9 }));
+        v.extend(corrupt(Message::SendHeaders));
+        v.extend(wire(Message::Verack));
+        let n = v.len();
+        assert!(matches!(
+            read(v, n, commands::VERACK, "verack"),
+            Ok(Message::Verack)
+        ));
+        // A good ping is still the wrong command
+        let mut v = wire(Message::Ping(Ping { nonce: 9 }));
+        v.extend(wire(Message::Verack));
+        let n = v.len();
+        match read(v, n, commands::VERACK, "verack") {
+            Err(ChainGangError::BadData(m)) => {
+                assert!(
+                    m.contains("Expected verack during the handshake, got \"ping\""),
+                    "{m}"
+                )
+            }
+            other => panic!("expected the ping to be rejected, got {other:?}"),
+        }
+        // As is an extmsg, which has no checksum, from its header alone
+        let ext = MessageHeader {
+            magic: MAGIC,
+            command: commands::EXTMSG,
+            payload_size: u32::MAX,
+            checksum: [0; 4],
+            extended: Some(crate::messages::ExtendedMessageHeader {
+                command: commands::PING,
+                payload_size: 8,
+            }),
+        };
+        let mut v = Vec::new();
+        ext.write(&mut v).unwrap();
+        let n = v.len();
+        match read(v, n, commands::VERACK, "verack") {
+            Err(ChainGangError::BadData(m)) => assert!(m.contains("got \"ping\""), "{m}"),
+            other => panic!("expected the extmsg to be rejected, got {other:?}"),
+        }
+    }
+
+    /// An unexpected message whose payload is over MAX_PAYLOAD_SIZE is
+    /// rejected from its header, before any of the payload is read, so the
+    /// handshake reads no more of it than before checksums were checked
+    /// (#333 review)
+    #[test]
+    fn handshake_rejects_an_oversized_unexpected_message_from_its_header() {
+        for command in [commands::BLOCK, commands::TX] {
+            let header = |payload_size: u32| MessageHeader {
+                magic: MAGIC,
+                command,
+                payload_size,
+                checksum: [0; 4],
+                extended: None,
+            };
+            // Only the header arrives; reading any payload would time out
+            let mut v = Vec::new();
+            header(MAX_PAYLOAD_SIZE + 1).write(&mut v).unwrap();
+            let n = v.len();
+            match read(v, n, commands::VERACK, "verack") {
+                Err(ChainGangError::BadData(m)) => {
+                    assert!(m.contains("Expected verack during the handshake"), "{m}")
+                }
+                other => panic!("expected a rejection from the header, got {other:?}"),
+            }
+            // At MAX_PAYLOAD_SIZE the payload is read and its checksum checked
+            let mut v = Vec::new();
+            header(MAX_PAYLOAD_SIZE).write(&mut v).unwrap();
+            let n = v.len();
+            match read(v, n, commands::VERACK, "verack") {
+                Err(ChainGangError::IoError(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
+                other => panic!("expected the payload to be read, got {other:?}"),
+            }
         }
     }
 
