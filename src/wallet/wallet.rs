@@ -1,5 +1,5 @@
 use k256::ecdsa::{SigningKey, VerifyingKey};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     messages::Tx,
@@ -144,7 +144,19 @@ pub fn wif_to_network_and_private_key_bytes(
     wif: &str,
 ) -> Result<(Network, Zeroizing<[u8; 32]>), ChainGangError> {
     let (network, private_key) = wif_to_network_and_private_key(wif)?;
-    Ok((network, Zeroizing::new(private_key.to_bytes().into())))
+    Ok((network, private_key_bytes(&private_key)))
+}
+
+/// `key`'s scalar as bytes, in a buffer wiped on drop. The `FieldBytes` that
+/// `SigningKey::to_bytes` returns is wiped here before it goes out of scope,
+/// and the bytes are copied straight into the `Zeroizing` buffer rather than
+/// moved through an intermediate array.
+fn private_key_bytes(key: &SigningKey) -> Zeroizing<[u8; 32]> {
+    let mut field_bytes = key.to_bytes();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&field_bytes);
+    field_bytes.as_mut_slice().zeroize();
+    out
 }
 
 /// Converts a compressed or uncompressed public key into a P2PKH address for `network`.
@@ -350,8 +362,7 @@ impl Wallet {
         sighash_flags: u8,
     ) -> Result<Vec<u8>, ChainGangError> {
         // Get private key
-        let private_key_as_bytes: zeroize::Zeroizing<[u8; 32]> =
-            zeroize::Zeroizing::new(self.private_key.to_bytes().into());
+        let private_key_as_bytes = private_key_bytes(&self.private_key);
         let signature = generate_signature(&private_key_as_bytes, &sighash, sighash_flags)?;
         Ok(signature)
     }

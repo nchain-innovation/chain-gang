@@ -182,7 +182,7 @@ impl PyWallet {
         let sighash_type = SIGHASH_ALL | SIGHASH_FORKID;
         self.wallet
             .sign_tx_input(&input_tx, &mut tx, index, sighash_type)?;
-        let updated_txpy = tx_as_pytx(&tx);
+        let updated_txpy = tx_as_pytx(&tx)?;
         Ok(updated_txpy)
     }
 
@@ -199,7 +199,7 @@ impl PyWallet {
         let mut tx = pytx.as_tx()?;
         self.wallet
             .sign_tx_input(&input_tx, &mut tx, index, sighash_type)?;
-        let updated_txpy = tx_as_pytx(&tx);
+        let updated_txpy = tx_as_pytx(&tx)?;
         Ok(updated_txpy)
     }
 
@@ -221,7 +221,7 @@ impl PyWallet {
             sighash_type,
             checksig_index,
         )?;
-        let updated_txpy = tx_as_pytx(&tx);
+        let updated_txpy = tx_as_pytx(&tx)?;
         Ok(updated_txpy)
     }
 

@@ -26,9 +26,9 @@ Reference: bitcoin-sv commit
   changing the transaction. Their forwarding APIs inherit this policy.
 - `create_sighash` remains a consensus digest helper. `generate_signature` and
   `Wallet::sign_sighash` reject the exact raw sentinel with `BadArgument`,
-  regardless of the supplied sighash-type byte. They sign through
-  `util::ecdsa::sign_digest`, which takes no sighash-type byte and refuses the
-  sentinel itself, so `sign_buffer` would too. This protects the documented
+  regardless of the supplied sighash-type byte. They sign through the
+  crate-private `util::ecdsa::sign_prehash`, which refuses the sentinel; the
+  public `sign_digest` and `sign_buffer` sign through it too. This protects the documented
   digest-then-sign pattern: a sentinel signature commits to no transaction
   fields and can be reused wherever the same sentinel applies. This is a
   signing safety policy, not a consensus rejection rule. Tests that need such

@@ -60,8 +60,14 @@ pub(crate) fn sign_prehash(
             "refusing to sign an OTDA constant digest".to_string(),
         ));
     }
-    let signing_key = SigningKey::from_slice(private_key)?;
-    Ok(signing_key.sign_prehash(digest)?)
+    Ok(signing_key(private_key)?.sign_prehash(digest)?)
+}
+
+/// The signing key for `private_key`, or `BadArgument` when it is zero or not
+/// below the curve order. The message names no key material.
+fn signing_key(private_key: &[u8; 32]) -> Result<SigningKey, ChainGangError> {
+    SigningKey::from_slice(private_key)
+        .map_err(|_| ChainGangError::BadArgument("invalid private key".to_string()))
 }
 
 /// Signs a 32-byte digest, returning a low-S DER signature with no sighash byte.
@@ -72,8 +78,8 @@ pub(crate) fn sign_prehash(
 /// # Errors
 ///
 /// [`ChainGangError::BadArgument`] for the OTDA `uint256(1)` constant digest,
-/// which no caller has a reason to sign, and a `k256` error for a private key
-/// that is zero or not below the curve order.
+/// which no caller has a reason to sign, and `BadArgument("invalid private
+/// key")` for a private key that is zero or not below the curve order.
 pub fn sign_digest(private_key: &[u8; 32], digest: &[u8; 32]) -> Result<Vec<u8>, ChainGangError> {
     let signature = sign_prehash(private_key, digest)?;
     Ok(signature.normalize_s().to_der().to_vec())
@@ -90,9 +96,19 @@ pub fn sign_buffer(private_key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, Chain
 
 /// Whether `der` is a valid low-S signature of `digest` by `public_key`.
 ///
-/// `public_key` is SEC1, compressed (33 bytes) or uncompressed (65). A key,
-/// signature or digest that does not parse is `false`, not an error.
+/// `public_key` is SEC1, compressed (33 bytes, `02` or `03`) or uncompressed
+/// (65 bytes, `04`), the node's `IsCompressedOrUncompressedPubKey` rule; any
+/// other prefix, such as SEC1's compact `05` or a hybrid `06`/`07` key, is
+/// `false`. A key or signature that does not parse is `false`, not an error.
 pub fn verify_digest(public_key: &[u8], digest: &[u8; 32], der: &[u8]) -> bool {
+    // `from_sec1_bytes` also takes the compact tag `05`, which would make
+    // `05 || x` an alias of `02 || x`. Same check as `script::checker`.
+    if !matches!(
+        (public_key.len(), public_key.first()),
+        (33, Some(2 | 3)) | (65, Some(4))
+    ) {
+        return false;
+    }
     let Ok(verifying_key) = VerifyingKey::from_sec1_bytes(public_key) else {
         return false;
     };
@@ -113,10 +129,12 @@ pub fn verify_buffer(public_key: &[u8], data: &[u8], der: &[u8]) -> bool {
 ///
 /// # Errors
 ///
-/// A `k256` error for a private key that is zero or not below the curve order.
+/// `BadArgument("invalid private key")` for a private key that is zero or not
+/// below the curve order.
 pub fn public_key(private_key: &[u8; 32]) -> Result<[u8; 33], ChainGangError> {
-    let signing_key = SigningKey::from_slice(private_key)?;
-    let point = signing_key.verifying_key().to_sec1_point(true);
+    let point = signing_key(private_key)?
+        .verifying_key()
+        .to_sec1_point(true);
     let mut out = [0u8; 33];
     out.copy_from_slice(point.as_bytes());
     Ok(out)
@@ -281,10 +299,49 @@ mod tests {
     fn invalid_private_keys_are_errors() {
         // Zero, and the curve order n.
         let order = bytes32("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+        let is_invalid_key = |e: ChainGangError| matches!(e, ChainGangError::BadArgument(ref m) if m == "invalid private key");
         for bad in [[0u8; 32], order] {
-            assert!(sign_digest(&bad, &[3u8; 32]).is_err());
-            assert!(sign_buffer(&bad, b"x").is_err());
-            assert!(public_key(&bad).is_err());
+            assert!(is_invalid_key(sign_digest(&bad, &[3u8; 32]).unwrap_err()));
+            assert!(is_invalid_key(sign_buffer(&bad, b"x").unwrap_err()));
+            assert!(is_invalid_key(public_key(&bad).unwrap_err()));
+        }
+    }
+
+    #[test]
+    fn only_02_03_and_04_public_keys_verify() {
+        // An even-Y key, so `05 || x` would alias `02 || x` under plain SEC1.
+        let mut private_key = key();
+        let compressed = loop {
+            let k = public_key(&private_key).unwrap();
+            if k[0] == 2 {
+                break k;
+            }
+            private_key[31] = private_key[31].wrapping_add(1);
+        };
+        let digest = [9u8; 32];
+        let sig = sign_digest(&private_key, &digest).unwrap();
+        let uncompressed = SigningKey::from_slice(&private_key)
+            .unwrap()
+            .verifying_key()
+            .to_sec1_point(false);
+        let uncompressed = uncompressed.as_bytes();
+        assert!(verify_digest(&compressed, &digest, &sig));
+        assert!(verify_digest(uncompressed, &digest, &sig));
+
+        // Every other prefix on the 33-byte form, including compact `05`.
+        for prefix in (0..=255u8).filter(|p| *p != 2) {
+            let mut alias = compressed;
+            alias[0] = prefix;
+            assert!(!verify_digest(&alias, &digest, &sig), "prefix {prefix:02x}");
+        }
+        // Hybrid keys: `06`/`07` with the full point.
+        for prefix in [6u8, 7] {
+            let mut hybrid = uncompressed.to_vec();
+            hybrid[0] = prefix;
+            assert!(
+                !verify_digest(&hybrid, &digest, &sig),
+                "prefix {prefix:02x}"
+            );
         }
     }
 }
