@@ -283,21 +283,30 @@ fn valid() {
     s.append_data(&hex::decode("0123456789abcdef").unwrap());
     s.append_slice(&[OP_HASH256, OP_EQUAL]);
     pass(&s.0);
-    pass(&[OP_1, OP_1, OP_CHECKSIG]);
-    pass(&[OP_1, OP_1, OP_CHECKSIGVERIFY, OP_1]);
+    // The mock accepts any signature, but LOW_S still needs one in DER form.
+    let sig = [&[NULLFAIL_SIGNATURE.len() as u8][..], NULLFAIL_SIGNATURE].concat();
+    pass(&[&sig[..], &[OP_1, OP_CHECKSIG]].concat());
+    pass(&[&sig[..], &[OP_1, OP_CHECKSIGVERIFY, OP_1]].concat());
     pass(&[OP_0, OP_0, OP_0, OP_CHECKMULTISIG]);
     pass(&[OP_0, OP_0, OP_9, OP_9, OP_9, OP_3, OP_CHECKMULTISIG]);
-    pass(&[OP_0, OP_9, OP_1, OP_9, OP_1, OP_CHECKMULTISIG]);
-    pass(&[OP_0, OP_9, OP_1, OP_9, OP_9, OP_9, OP_3, OP_CHECKMULTISIG]);
+    pass(&[&[OP_0][..], &sig, &[OP_1, OP_9, OP_1, OP_CHECKMULTISIG]].concat());
+    pass(
+        &[
+            &[OP_0][..],
+            &sig,
+            &[OP_1, OP_9, OP_9, OP_9, OP_3, OP_CHECKMULTISIG],
+        ]
+        .concat(),
+    );
     let mut c = MockChecker::sig_checks(vec![true]);
     assert!(eval(
-        &[OP_0, OP_9, OP_1, OP_9, OP_1, OP_CHECKMULTISIG],
+        &[&[OP_0][..], &sig, &[OP_1, OP_9, OP_1, OP_CHECKMULTISIG]].concat(),
         &mut c,
         NO_FLAGS
     )
     .is_ok());
     let mut c = MockChecker::sig_checks(vec![false, true, true]);
-    let mut s = vec![OP_0, OP_9, OP_9, OP_2, OP_9, OP_9, OP_9, OP_3];
+    let mut s = [&[OP_0][..], &sig, &sig, &[OP_2, OP_9, OP_9, OP_9, OP_3]].concat();
     s.push(OP_CHECKMULTISIG);
     assert!(eval(&s, &mut c, NO_FLAGS).is_ok());
     pass_pregenesis(&[OP_0, OP_CHECKLOCKTIMEVERIFY, OP_1]);
@@ -841,6 +850,20 @@ impl Checker for MockChecker {
     }
 }
 
+/// A script evaluated on its own is not held to the node's 500 kB mempool
+/// policy, which transaction validation applies (tests/script_size_policy.rs)
+#[test]
+fn bare_evaluation_has_no_script_size_policy() {
+    let mut script = vec![OP_1, OP_RETURN];
+    script.resize(500_001, 0);
+    eval(
+        &script,
+        &mut crate::script::TransactionlessChecker {},
+        NO_FLAGS,
+    )
+    .unwrap();
+}
+
 fn pass_with_version(script: &[u8], version: i32) {
     let mut c = MockChecker::with_tx_version(version);
     assert!(eval(script, &mut c, NO_FLAGS).is_ok());
@@ -973,7 +996,14 @@ fn chronicle_op_lshiftnum_rshiftnum() {
 /// also unbounded: `1 << 0x7fffffff` built a number of about 268 MB (#265).
 #[test]
 fn pregenesis_shifts_are_nops() {
-    let pregenesis = |script: &[u8]| eval(script, &mut MockChecker::new(), PREGENESIS_RULES);
+    // Under consensus rules: policy discourages them as upgradable NOPs (#310).
+    let pregenesis = |script: &[u8]| {
+        eval(
+            script,
+            &mut MockChecker::new(),
+            PREGENESIS_RULES | CONSENSUS_ONLY,
+        )
+    };
     let max_shift = [OP_PUSH + 4, 0xff, 0xff, 0xff, 0x7f];
     for shift in [OP_LSHIFTNUM, OP_RSHIFTNUM] {
         // Both operands are left on the stack untouched.
@@ -1049,6 +1079,12 @@ impl Checker for ScriptRecordingChecker {
 
     fn check_sequence(&self, _sequence: i64) -> Result<bool, ChainGangError> {
         Ok(true)
+    }
+
+    /// A Chronicle transaction, exempt from LOW_S, so the placeholder
+    /// signatures below are not read as DER.
+    fn tx_version(&self) -> Result<i32, ChainGangError> {
+        Ok(2)
     }
 }
 
@@ -1161,6 +1197,110 @@ fn strict_nullfail_rejects_failed_checksig_with_nonempty_sig() {
     match eval(&script.0, &mut c, NO_FLAGS) {
         Err(ChainGangError::ScriptError(e)) => assert!(e.contains("NULLFAIL"), "{e}"),
         r => panic!("expected NULLFAIL, got {r:?}"),
+    }
+}
+
+/// A checker that cannot give the transaction version is treated as a
+/// non-malleable transaction, so NULLFAIL applies to it as to version 1 (#310).
+#[test]
+fn nullfail_applies_without_a_transaction_version() {
+    let mut script = Script::new();
+    script.append_data(NULLFAIL_SIGNATURE);
+    script.append_data(&[0xcc, 0xdd]);
+    script.append(OP_CHECKSIG);
+    script.append(OP_NOT);
+    for flags in [NO_FLAGS, CONSENSUS_ONLY] {
+        let mut c = MockChecker::sig_checks(vec![false]);
+        match eval(&script.0, &mut c, flags) {
+            Err(ChainGangError::ScriptError(e)) => assert!(e.contains("NULLFAIL"), "{e}"),
+            r => panic!("expected NULLFAIL with flags {flags:#x}, got {r:?}"),
+        }
+        let mut c = MockChecker::sig_checks(vec![false, false]);
+        match eval(
+            &one_of_two_multisig_not(NULLFAIL_SIGNATURE).0,
+            &mut c,
+            flags,
+        ) {
+            Err(ChainGangError::ScriptError(e)) => assert!(e.contains("NULLFAIL"), "{e}"),
+            r => panic!("expected multisig NULLFAIL with flags {flags:#x}, got {r:?}"),
+        }
+    }
+}
+
+/// `<sig with S = 0x7fff...ff> <key> CHECKSIG NOT`. That S is above half the
+/// curve order, so LOW_S rejects it before the signature is checked.
+fn high_s_checksig_not() -> Script {
+    let mut sig = vec![0x30, 0x25, 0x02, 0x01, 0x01, 0x02, 0x20, 0x7f];
+    sig.extend_from_slice(&[0xff; 31]);
+    sig.push(0x41);
+    let mut script = Script::new();
+    script.append_data(&sig);
+    script.append_data(&[0xcc, 0xdd]);
+    script.append(OP_CHECKSIG);
+    script.append(OP_NOT);
+    script
+}
+
+/// LOW_S applies to a checker without a transaction version too (#310).
+#[test]
+fn low_s_applies_without_a_transaction_version() {
+    for flags in [NO_FLAGS, CONSENSUS_ONLY] {
+        let mut c = MockChecker::sig_checks(vec![false]);
+        match eval(&high_s_checksig_not().0, &mut c, flags) {
+            Err(ChainGangError::ScriptError(e)) => {
+                assert!(e.contains("S value is unnecessarily high"), "{e}")
+            }
+            r => panic!("expected LOW_S with flags {flags:#x}, got {r:?}"),
+        }
+    }
+    // A version 2 transaction after Chronicle is exempt, as in the node.
+    let mut c = MockChecker {
+        sig_checks: RefCell::new(vec![false]),
+        locktime_checks: RefCell::new(vec![true; 32]),
+        sequence_checks: RefCell::new(vec![true; 32]),
+        tx_version: Some(2),
+    };
+    assert!(eval(&high_s_checksig_not().0, &mut c, NO_FLAGS).is_ok());
+}
+
+/// Pre-Genesis rules imply a pre-Chronicle output, so the Chronicle opcode
+/// gate applies whether or not the checker knows the output's era, and
+/// whatever the transaction version (#310).
+#[test]
+fn pregenesis_rules_gate_chronicle_opcodes_without_an_era() {
+    let checkers = || {
+        [
+            MockChecker::new(),
+            MockChecker::with_tx_version(1),
+            MockChecker::with_tx_version(2),
+        ]
+    };
+    let consensus = PREGENESIS_RULES | CONSENSUS_ONLY;
+    for mut c in checkers() {
+        let mut run = |script: &[u8], flags| eval(script, &mut c, flags);
+        for flags in [PREGENESIS_RULES, consensus] {
+            // Disabled, even in a branch that does not run
+            for op in [OP_2MUL, OP_2DIV] {
+                assert!(run(&[OP_1, op, OP_2, OP_EQUAL], flags).is_err(), "{op:#x}");
+                assert!(
+                    run(&[OP_0, OP_IF, op, OP_ENDIF, OP_1], flags).is_err(),
+                    "{op:#x}"
+                );
+            }
+            // Reserved
+            assert!(run(&[OP_VER, OP_DROP, OP_1], flags).is_err());
+            assert!(run(&[OP_0, OP_IF, OP_VERIF, OP_ENDIF, OP_ENDIF, OP_1], flags).is_err());
+        }
+        // Upgradable NOPs: no-ops under consensus, discouraged by policy
+        for op in [OP_SUBSTR, OP_LEFT, OP_RIGHT, OP_LSHIFTNUM, OP_RSHIFTNUM] {
+            assert!(run(&[OP_1, op], consensus).is_ok(), "{op:#x}");
+            assert!(run(&[OP_1, op], PREGENESIS_RULES).is_err(), "{op:#x}");
+        }
+    }
+    // After Genesis, a checker without an era still takes the output to be
+    // post-Chronicle, as docs/Chronicle.md describes.
+    for mut c in checkers() {
+        assert!(eval(&[OP_1, OP_2MUL, OP_2, OP_EQUAL], &mut c, NO_FLAGS).is_ok());
     }
 }
 

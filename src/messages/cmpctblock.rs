@@ -202,7 +202,7 @@ impl Serializable<Cmpctblock> for Cmpctblock {
         ret.nonce = reader.read_u64::<LittleEndian>()?;
 
         // read shortids_length: var_int,
-        if let Ok(shortids_length) = var_int::read(reader) {
+        if let Some(shortids_length) = var_int::read_optional(reader)? {
             for _i in 0..shortids_length {
                 let mut shortid = vec![0u8; SHORT_TX_ID_LEN];
                 reader.read_exact(&mut shortid)?;
@@ -210,7 +210,7 @@ impl Serializable<Cmpctblock> for Cmpctblock {
             }
         }
         // Read prefilledtxn_length: var_int
-        if let Ok(prefilledtxn_length) = var_int::read(reader) {
+        if let Some(prefilledtxn_length) = var_int::read_optional(reader)? {
             for _i in 0..prefilledtxn_length {
                 let prefilledtx: PrefilledTransaction = PrefilledTransaction::read(reader)?;
                 ret.prefilledtxn.push(prefilledtx);
@@ -282,6 +282,24 @@ mod tests {
             }
             other => panic!("expected BadData, got {other:?}"),
         }
+    }
+
+    /// A non-canonical length is an error, not an empty list (#316). A
+    /// message that ends before a length still reads as before.
+    #[test]
+    fn a_non_canonical_length_is_an_error() {
+        let mut v = Vec::new();
+        Cmpctblock::default().write(&mut v).unwrap();
+        let lengths = v.len() - 2;
+        assert_eq!(&v[lengths..], [0, 0]);
+        let mut shortids = v[..lengths].to_vec();
+        shortids.extend([0xfd, 0, 0, 0]);
+        assert!(Cmpctblock::read(&mut Cursor::new(&shortids)).is_err());
+        let mut prefilled = v[..lengths].to_vec();
+        prefilled.extend([0, 0xfd, 0, 0]);
+        assert!(Cmpctblock::read(&mut Cursor::new(&prefilled)).is_err());
+        let short = Cmpctblock::read(&mut Cursor::new(&v[..lengths])).unwrap();
+        assert_eq!(short, Cmpctblock::default());
     }
 
     #[test]

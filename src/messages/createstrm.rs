@@ -98,7 +98,7 @@ impl Serializable<Createstrm> for Createstrm {
         // Read stream_type
         ret.stream_type = reader.read_u8()?;
         // Read stream_policy
-        if let Ok(stream_policy_size) = var_int::read(reader) {
+        if let Some(stream_policy_size) = var_int::read_optional(reader)? {
             let stream_policy_bytes =
                 read_exact_vec(reader, stream_policy_size, "createstream stream policy")?;
             ret.stream_policy = String::from_utf8(stream_policy_bytes)?;
@@ -209,6 +209,20 @@ mod tests {
         assert_eq!(v.len(), m.size());
         assert_eq!(Createstrm::read(&mut Cursor::new(&v)).unwrap(), m);
     }
+    /// A non-canonical policy length is an error, not a missing policy (#316).
+    #[test]
+    fn a_non_canonical_policy_length_is_an_error() {
+        let mut v = vec![3, 0, 1, 2, 2];
+        assert_eq!(
+            Createstrm::read(&mut Cursor::new(&v))
+                .unwrap()
+                .stream_policy,
+            ""
+        );
+        v.extend([0xfd, 0, 0]);
+        assert!(Createstrm::read(&mut Cursor::new(&v)).is_err());
+    }
+
     fn valid() -> Createstrm {
         Createstrm {
             association_id: uuid_id(),

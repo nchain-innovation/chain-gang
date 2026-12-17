@@ -76,7 +76,7 @@ impl Serializable<Getblocktxn> for Getblocktxn {
         ret.blockhash = Hash256::read(reader)?;
 
         // read indexes_length: var_int,
-        if let Ok(indexes_length) = var_int::read(reader) {
+        if let Some(indexes_length) = var_int::read_optional(reader)? {
             for _i in 0..indexes_length {
                 let index = var_int::read(reader)?;
                 ret.indexes.push(index);
@@ -114,6 +114,18 @@ mod tests {
     use super::*;
     use crate::util::Serializable;
     use std::io::Cursor;
+
+    /// A non-canonical count is an error, not an empty list (#316).
+    #[test]
+    fn a_non_canonical_count_is_an_error() {
+        let mut v = vec![0; 32];
+        assert!(Getblocktxn::read(&mut Cursor::new(&v))
+            .unwrap()
+            .indexes
+            .is_empty());
+        v.extend([0xfd, 0, 0]);
+        assert!(Getblocktxn::read(&mut Cursor::new(&v)).is_err());
+    }
 
     #[test]
     fn write_read() {
