@@ -1,4 +1,4 @@
-use crate::script::interpreter::next_op;
+use crate::script::interpreter::{next_op, next_op_cursor};
 use crate::script::op_codes::*;
 use hex;
 
@@ -20,12 +20,8 @@ fn append_direct_push(
     i: usize,
     len: u8,
     style: ScriptFormatStyle,
-) -> bool {
+) {
     let data_end = i + 1 + len as usize;
-    if data_end > script.len() {
-        return false;
-    }
-
     match style {
         ScriptFormatStyle::StringRep {
             include_byte_offsets,
@@ -42,101 +38,52 @@ fn append_direct_push(
             out.push_str(&hex::encode(&script[i + 1..data_end]));
         }
     }
-    true
 }
 
-fn append_pushdata1(out: &mut String, script: &[u8], i: usize, style: ScriptFormatStyle) -> bool {
-    out.push_str("OP_PUSHDATA1 ");
-    if i + 2 > script.len() {
-        return false;
-    }
-    let len = script[i + 1] as usize;
-    match style {
-        ScriptFormatStyle::StringRep { .. } => out.push_str(&format!("{len:#04x} ")),
-        ScriptFormatStyle::Debug => out.push_str(&format!("{len} ")),
-    }
-    if i + 2 + len > script.len() {
-        return false;
-    }
-    match style {
-        ScriptFormatStyle::StringRep { .. } => out.push_str("0x"),
-        ScriptFormatStyle::Debug => {}
-    }
-    out.push_str(&hex::encode(&script[i + 2..i + 2 + len]));
-    true
-}
-
-fn append_pushdata2(out: &mut String, script: &[u8], i: usize, style: ScriptFormatStyle) -> bool {
-    out.push_str("OP_PUSHDATA2 ");
-    if i + 3 > script.len() {
-        return false;
-    }
-    let len = (script[i + 1] as usize) + ((script[i + 2] as usize) << 8);
+/// `OP_PUSHDATA1`, `2` or `4` at `i`, with a length field of `width` bytes
+/// and the data after it. The caller has checked the push is complete.
+fn append_pushdata(
+    out: &mut String,
+    script: &[u8],
+    i: usize,
+    name: &str,
+    width: usize,
+    style: ScriptFormatStyle,
+) {
+    out.push_str(name);
+    out.push(' ');
+    let field = &script[i + 1..i + 1 + width];
+    let len = field
+        .iter()
+        .rev()
+        .fold(0usize, |acc, &b| (acc << 8) | b as usize);
+    let data = &script[i + 1 + width..i + 1 + width + len];
     match style {
         ScriptFormatStyle::StringRep { .. } => {
-            out.push_str(&format!(
-                "{:#04x}{:02x} ",
-                script[i + 1] as usize,
-                script[i + 2] as usize
-            ));
+            out.push_str("0x");
+            out.push_str(&hex::encode(field));
+            out.push_str(" 0x");
         }
         ScriptFormatStyle::Debug => out.push_str(&format!("{len} ")),
     }
-    if i + 3 + len > script.len() {
-        return false;
-    }
-    match style {
-        ScriptFormatStyle::StringRep { .. } => out.push_str("0x"),
-        ScriptFormatStyle::Debug => {}
-    }
-    out.push_str(&hex::encode(&script[i + 3..i + 3 + len]));
-    true
+    out.push_str(&hex::encode(data));
 }
 
-fn append_pushdata4(out: &mut String, script: &[u8], i: usize, style: ScriptFormatStyle) -> bool {
-    out.push_str("OP_PUSHDATA4 ");
-    if i + 5 > script.len() {
-        return false;
-    }
-    let len = (script[i + 1] as usize)
-        + ((script[i + 2] as usize) << 8)
-        + ((script[i + 3] as usize) << 16)
-        + ((script[i + 4] as usize) << 24);
-    match style {
-        ScriptFormatStyle::StringRep { .. } => {
-            out.push_str(&format!(
-                "{:#04x}{:02x}{:02x}{:02x} ",
-                script[i + 1] as usize,
-                script[i + 2] as usize,
-                script[i + 3] as usize,
-                script[i + 4] as usize
-            ));
-        }
-        ScriptFormatStyle::Debug => out.push_str(&format!("{len} ")),
-    }
-    if i + 5 + len > script.len() {
-        return false;
-    }
-    match style {
-        ScriptFormatStyle::StringRep { .. } => out.push_str("0x"),
-        ScriptFormatStyle::Debug => {}
-    }
-    out.push_str(&hex::encode(&script[i + 5..i + 5 + len]));
-    true
-}
-
-fn append_script_op(out: &mut String, script: &[u8], i: usize, style: ScriptFormatStyle) -> bool {
+fn append_script_op(out: &mut String, script: &[u8], i: usize, style: ScriptFormatStyle) {
     match script[i] {
         len @ 1..=75 => append_direct_push(out, script, i, len, style),
-        OP_PUSHDATA1 => append_pushdata1(out, script, i, style),
-        OP_PUSHDATA2 => append_pushdata2(out, script, i, style),
-        OP_PUSHDATA4 => append_pushdata4(out, script, i, style),
-        byte => {
-            out.push_str(&opcode_text(byte));
-            true
-        }
+        OP_PUSHDATA1 => append_pushdata(out, script, i, "OP_PUSHDATA1", 1, style),
+        OP_PUSHDATA2 => append_pushdata(out, script, i, "OP_PUSHDATA2", 2, style),
+        OP_PUSHDATA4 => append_pushdata(out, script, i, "OP_PUSHDATA4", 4, style),
+        byte => out.push_str(&opcode_text(byte)),
     }
 }
+
+/// What a script that ends part-way through a push prints in place of that
+/// push: this, then the hex of every byte from the push opcode to the end,
+/// as one token. `Script.parse_string` refuses it, so the text never parses
+/// back as different bytes; decimal numbers, printed here before, did.
+pub(crate) const TRUNCATED_PUSH_PREFIX: &str = "TRUNCATED:0x";
 
 pub(crate) fn format_script(
     script: &[u8],
@@ -152,16 +99,15 @@ pub(crate) fn format_script(
         if i != 0 {
             ret.push(' ');
         }
-        if !append_script_op(&mut ret, script, i, style) {
+        if next_op_cursor(i, script).is_err() {
+            // Nothing of the push is written by name, so its header is not
+            // printed twice
+            ret.push_str(TRUNCATED_PUSH_PREFIX);
+            ret.push_str(&hex::encode(&script[i..]));
             break;
         }
+        append_script_op(&mut ret, script, i, style);
         i = next_op(i, script);
-    }
-
-    if i < script.len() {
-        for item in script.iter().skip(i) {
-            ret.push_str(&format!(" {item}"));
-        }
     }
 
     ret.push_str(suffix);
@@ -194,6 +140,43 @@ mod tests {
                 "",
                 ""
             )
+        );
+    }
+
+    /// A script that ends part-way through a push prints its remaining
+    /// bytes, from the push opcode on, as one `TRUNCATED:0x...` token. They
+    /// used to print as decimal numbers, which parse back as different bytes
+    /// (`05 01 02` printed as `5 1 2`, which parses to `OP_5 OP_1 OP_2`), and
+    /// an `OP_PUSHDATA` header printed twice, once by name and once as numbers.
+    #[test]
+    fn truncated_push_prints_as_one_token() {
+        for (script, text) in [
+            (vec![0x05, 0x01, 0x02], "TRUNCATED:0x050102"),
+            (vec![0x02], "TRUNCATED:0x02"),
+            (vec![OP_ADD, 0x02, 0x01], "OP_ADD TRUNCATED:0x0201"),
+            (vec![OP_PUSHDATA1], "TRUNCATED:0x4c"),
+            (vec![OP_PUSHDATA1, 0x05, 0x01], "TRUNCATED:0x4c0501"),
+            (vec![OP_PUSHDATA2, 0x01], "TRUNCATED:0x4d01"),
+            (vec![OP_PUSHDATA2, 0x02, 0x00, 0xaa], "TRUNCATED:0x4d0200aa"),
+            (vec![OP_PUSHDATA4, 0x01, 0x00, 0x00], "TRUNCATED:0x4e010000"),
+        ] {
+            let script = Script(script);
+            assert_eq!(script.string_representation(false), text);
+            assert_eq!(format!("{script:?}"), format!("[{text}]"));
+        }
+        let script = Script(vec![0x01, 0xaa, OP_PUSHDATA4, 0x02, 0x00, 0x00, 0x00, 0xbb]);
+        assert_eq!(
+            script.string_representation(false),
+            "0xaa TRUNCATED:0x4e02000000bb"
+        );
+        assert_eq!(
+            format!("{script:?}"),
+            "[OP_PUSH+1 aa TRUNCATED:0x4e02000000bb]"
+        );
+        // With byte offsets the tail is the same token
+        assert_eq!(
+            Script(vec![OP_PUSHDATA1, 0x05, 0x01]).string_representation(true),
+            "TRUNCATED:0x4c0501"
         );
     }
 

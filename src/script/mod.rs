@@ -25,6 +25,8 @@ pub(crate) use checker::{
     SEQUENCE_LOCKTIME_MASK, SEQUENCE_LOCKTIME_TYPE_FLAG,
 };
 mod format;
+#[cfg(feature = "python")]
+pub(crate) use format::TRUNCATED_PUSH_PREFIX;
 mod interpreter;
 #[allow(dead_code)]
 pub mod op_codes;

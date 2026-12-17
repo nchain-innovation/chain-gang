@@ -267,6 +267,21 @@ class ScriptTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Script.parse_string("OP_UNKNOWN81")
 
+    def test_truncated_push_text_does_not_parse(self):
+        # A script that ends part-way through a push used to print its tail as
+        # decimal numbers: 05 01 02 printed as "5 1 2", which parsed as OP_5 OP_1 OP_2
+        for raw, text in [
+            ("050102", "TRUNCATED:0x050102"),
+            ("02", "TRUNCATED:0x02"),
+            ("4c0501", "TRUNCATED:0x4c0501"),
+            ("4d0200aa", "TRUNCATED:0x4d0200aa"),
+            ("4e010000", "TRUNCATED:0x4e010000"),
+            ("93024c", "OP_ADD TRUNCATED:0x024c"),
+        ]:
+            self.assertEqual(str(Script([bytes.fromhex(raw)])), text)
+            with self.assertRaises(ValueError):
+                Script.parse_string(text)
+
 
 if __name__ == "__main__":
     unittest.main()

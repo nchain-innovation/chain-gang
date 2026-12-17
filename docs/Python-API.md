@@ -73,7 +73,7 @@ The length is a decimal number, written in the opcode's 1, 2 or 4 bytes little-e
 
 Unlike bitcoin-sv's own script test format, where `0x...` is inserted into the script as it stands, here hex is always pushed data. To insert raw script bytes, build the script from them, `Script([bytes.fromhex("4c03010203")])`, or use `append_byte`.
 
-`Script.to_string()` writes scripts in this form, so its output parses back to the same bytes. The one exception is a script that ends part-way through a push: the bytes left over are written as decimal numbers. Opcode bytes without a name used to be written that way too, so `OP_NOP1` came out as `176`, which parses as a push of the number 176. bitcoin-sv prints those bytes as `OP_UNKNOWN`, with no value, and its parser refuses that.
+`Script.to_string()` writes scripts in this form, so its output parses back to the same bytes. The one exception is a script that ends part-way through a push: from that push's opcode on, its bytes are written as one token, `TRUNCATED:0x` and their hex (`05 01 02` is written `TRUNCATED:0x050102`), which `Script.parse_string` refuses, so the text never parses back as different bytes. Those bytes used to be written as decimal numbers, which could parse with no error: `5 1 2` is `OP_5 OP_1 OP_2`. Opcode bytes without a name used to be written that way too, so `OP_NOP1` came out as `176`, which parses as a push of the number 176. bitcoin-sv prints those bytes as `OP_UNKNOWN`, with no value, and its parser refuses that.
 
 ## Stack
 

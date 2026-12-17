@@ -319,7 +319,8 @@ pub(crate) fn opcode_text(byte: u8) -> std::borrow::Cow<'static, str> {
 pub(crate) fn unknown_opcode_byte(token: &str) -> Option<u8> {
     let byte: u8 = token.strip_prefix(UNKNOWN_OPCODE)?.parse().ok()?;
     // A named byte's text is its name, never OP_UNKNOWN<n>; the push
-    // opcodes have no name but are not OP_UNKNOWN either.
+    // opcodes have no name but are not OP_UNKNOWN either. The two checks
+    // overlap: the bound is needed only for the push opcodes, below 0xba.
     (byte >= OP_INVALID_ABOVE && opcode_text(byte) == token).then_some(byte)
 }
 
