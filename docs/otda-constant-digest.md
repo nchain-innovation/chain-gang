@@ -24,8 +24,9 @@ Reference: bitcoin-sv commit
   bytes as a preimage would cause callers to hash the wrong value.
 - `Wallet::sign_tx_input` and its indexed variant reject these cases before
   changing the transaction. Their forwarding APIs inherit this policy.
-- `create_sighash` remains a consensus digest helper. `generate_signature` and
-  `Wallet::sign_sighash` reject the exact raw sentinel with `BadArgument`,
+- `create_sighash` remains a consensus digest helper. `generate_signature`,
+  `Wallet::sign_sighash` and `util::ecdsa::sign_digest` (so also `sign_buffer`,
+  were SHA-256 ever to give it) reject the exact raw sentinel with `BadArgument`,
   regardless of the supplied sighash-type byte. This protects the documented
   digest-then-sign pattern: a sentinel signature commits to no transaction
   fields and can be reused wherever the same sentinel applies. This is a

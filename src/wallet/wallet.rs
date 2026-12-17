@@ -116,6 +116,20 @@ pub fn wif_to_network_and_private_key(wif: &str) -> Result<(Network, SigningKey)
     Ok((network, private_key))
 }
 
+/// Decodes a WIF string into its network and private key bytes, which are
+/// wiped when dropped.
+///
+/// For callers that sign with [`crate::util::ecdsa`] and so hold no `k256`
+/// key. Like [`wif_to_network_and_private_key`], it drops whether the key is
+/// compressed; [`crate::util::ecdsa::public_key`] gives the compressed public
+/// key.
+pub fn wif_to_network_and_private_key_bytes(
+    wif: &str,
+) -> Result<(Network, Zeroizing<[u8; 32]>), ChainGangError> {
+    let (network, private_key) = wif_to_network_and_private_key(wif)?;
+    Ok((network, Zeroizing::new(private_key.to_bytes().into())))
+}
+
 /// Converts a compressed or uncompressed public key into a P2PKH address for `network`.
 pub fn public_key_to_address(
     public_key: &[u8],
@@ -464,6 +478,30 @@ mod tests {
             encode_wif(&key, Network::BSV_Mainnet, false).unwrap(),
             "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf"
         );
+    }
+
+    /// The byte form gives the same key and network as the `SigningKey`
+    /// form, compressed or not, and its public key is the wallet's.
+    #[test]
+    fn wif_to_bytes_matches_signing_key() {
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        for wif in [
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
+            "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf",
+        ] {
+            let (network, bytes) = wif_to_network_and_private_key_bytes(wif).unwrap();
+            assert_eq!((network, *bytes), (Network::BSV_Mainnet, one));
+        }
+        let key = SigningKey::from_slice(&[7; 32]).unwrap();
+        let wif = encode_wif(&key, Network::BSV_Testnet, true).unwrap();
+        let (network, bytes) = wif_to_network_and_private_key_bytes(&wif).unwrap();
+        assert_eq!((network, *bytes), (Network::BSV_Testnet, [7; 32]));
+        assert_eq!(
+            crate::util::ecdsa::public_key(&bytes).unwrap(),
+            Wallet::from_wif(&wif).unwrap().public_key_serialize()
+        );
+        assert!(wif_to_network_and_private_key_bytes("not a wif").is_err());
     }
 
     /// `encode_wif` and `decode_wif` round-trip the key and the compression

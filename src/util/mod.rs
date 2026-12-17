@@ -7,6 +7,8 @@ mod bits;
 mod bloom_filter;
 /// Reading length-prefixed data without trusting the length
 pub mod bounded_read;
+/// secp256k1 ECDSA sign and verify over a digest or a buffer, in plain bytes
+pub mod ecdsa;
 #[allow(dead_code)]
 mod future;
 #[allow(dead_code)]
