@@ -58,20 +58,25 @@
 
 mod addr;
 mod authch;
+mod authresp;
 mod block;
 mod block_header;
 mod block_locator;
 mod blocktxn;
 mod cmpctblock;
 mod createstrm;
+mod datareftx;
+mod dsdetected;
 mod fee_filter;
 mod filter_add;
 mod filter_load;
 mod getblocktxn;
+mod hdrsen;
 mod headers;
 mod inv;
 mod inv_vect;
 mod merkle_block;
+mod merkle_proof;
 mod message;
 mod message_header;
 mod node_addr;
@@ -80,6 +85,7 @@ mod out_point;
 mod ping;
 mod protoconf;
 mod reject;
+mod revokemid;
 mod send_cmpct;
 mod sigops;
 mod standard;
@@ -92,6 +98,7 @@ mod tx_out;
 mod version;
 
 pub use self::addr::Addr;
+pub(crate) use self::block::is_final;
 pub use self::block::{
     Block, Coin, COINBASE_MATURITY, MAX_COINBASE_SCRIPTSIG_SIZE,
     MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS, MAX_TX_SIZE_CONSENSUS_BEFORE_GENESIS,
@@ -107,15 +114,15 @@ pub use self::filter_load::{
 pub use self::headers::{header_hash, Headers};
 pub use self::inv::{Inv, MAX_INV_ENTRIES};
 pub use self::inv_vect::{
-    InvVect, INV_VECT_BLOCK, INV_VECT_COMPACT_BLOCK, INV_VECT_ERROR, INV_VECT_FILTERED_BLOCK,
-    INV_VECT_TX,
+    InvVect, INV_VECT_BLOCK, INV_VECT_COMPACT_BLOCK, INV_VECT_DATAREF_TX, INV_VECT_ERROR,
+    INV_VECT_FILTERED_BLOCK, INV_VECT_TX,
 };
 pub use self::merkle_block::MerkleBlock;
 pub use self::message::{
-    commands, Message, Payload, MAX_GETBLOCKTXN_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE,
-    MAX_TX_PAYLOAD_SIZE, NO_CHECKSUM,
+    commands, Message, Payload, SendLimits, MAX_BLOCK_PAYLOAD_SIZE, MAX_GETBLOCKTXN_PAYLOAD_SIZE,
+    MAX_PAYLOAD_SIZE, MAX_PROTOCONF_PAYLOAD_SIZE, MAX_TX_PAYLOAD_SIZE, NO_CHECKSUM,
 };
-pub use self::message_header::MessageHeader;
+pub use self::message_header::{is_extmsg, ExtendedMessageHeader, MessageHeader};
 pub use self::node_addr::NodeAddr;
 pub use self::node_addr_ex::NodeAddrEx;
 pub use self::out_point::{OutPoint, COINBASE_OUTPOINT_HASH, COINBASE_OUTPOINT_INDEX};
@@ -134,23 +141,34 @@ pub use self::standard::{
     DUST_THRESHOLD, MAX_SCRIPT_SIG_SIZE_POLICY_BEFORE_GENESIS, MAX_STANDARD_MULTISIG_KEYS,
     MAX_TX_SIZE_POLICY_BEFORE_GENESIS,
 };
-#[cfg(feature = "interface")]
-pub(crate) use self::tx::money_range;
+pub(crate) use self::tx::{money_range, total_output_value};
 pub use self::tx::{InputEvaluation, Tx, MAX_SATOSHIS};
 pub use self::tx_in::TxIn;
 pub use self::tx_out::TxOut;
 pub use self::version::{
-    Version, MIN_SUPPORTED_PROTOCOL_VERSION, NODE_BITCOIN_CASH, NODE_BLOOM, NODE_GETUTXO,
-    NODE_NETWORK, NODE_NONE, NODE_XTHIN, PROTOCOL_VERSION, UNKNOWN_IP,
+    Version, EXTENDED_PAYLOAD_VERSION, MAX_USER_AGENT_LENGTH, MIN_SUPPORTED_PROTOCOL_VERSION,
+    NODE_BITCOIN_CASH, NODE_BLOOM, NODE_GETUTXO, NODE_NETWORK, NODE_NONE, NODE_XTHIN,
+    PROTOCOL_VERSION, UNKNOWN_IP,
 };
 
 pub use self::authch::Authch;
+pub use self::authresp::{
+    Authresp, AUTHRESP_MAX_SIGNATURE_LENGTH, AUTHRESP_MIN_SIGNATURE_LENGTH,
+    AUTHRESP_PUBLIC_KEY_LENGTH,
+};
 pub use self::blocktxn::Blocktxn;
 pub use self::cmpctblock::{Cmpctblock, PrefilledTransaction};
 pub use self::createstrm::{
     Createstrm, ASSOCIATION_ID_TYPE_UUID, MAX_SUPPORTED_STREAM_TYPE, MIN_SUPPORTED_STREAM_TYPE,
     UUID_ASSOCIATION_ID_LENGTH,
 };
+pub use self::datareftx::Datareftx;
+pub use self::dsdetected::{Dsdetected, DsdetectedBlock, DSDETECTED_VERSION};
 pub use self::getblocktxn::Getblocktxn;
-pub use self::protoconf::Protoconf;
+pub use self::hdrsen::{EnrichedHeader, HdrsEn, TxAndProof};
+pub use self::protoconf::{
+    Protoconf, DEFAULT_STREAM_POLICY, MAX_STREAM_POLICIES_LENGTH, MIN_MAX_RECV_PAYLOAD_LENGTH,
+    PROTOCONF_NUMBER_OF_FIELDS,
+};
+pub use self::revokemid::{Revokemid, REVOKEMID_KEY_LENGTH, REVOKEMID_VERSION};
 pub use self::streamack::Streamack;

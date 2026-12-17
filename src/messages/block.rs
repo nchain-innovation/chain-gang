@@ -698,7 +698,7 @@ impl Block {
 /// Whether `tx` may be in a block at `height`, as the node's `IsFinalTx`: a
 /// lock time of 0, or below `height` (a height lock) or `cutoff` (a time
 /// lock), or every input's sequence number final
-fn is_final(tx: &Tx, height: i32, cutoff: u32) -> bool {
+pub(crate) fn is_final(tx: &Tx, height: i32, cutoff: u32) -> bool {
     if tx.lock_time == 0 {
         return true;
     }

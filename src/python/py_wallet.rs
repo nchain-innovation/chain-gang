@@ -22,6 +22,7 @@ use hmac::Hmac;
 use pbkdf2::pbkdf2;
 use sha2::Sha256;
 use std::num::NonZeroU32;
+use zeroize::Zeroizing;
 
 /// Decode a WIF private key, compressed or uncompressed, to its 32 raw bytes.
 ///
@@ -51,16 +52,17 @@ pub fn generate_wif(
     let prefix = wif_prefix(network)?;
 
     let iterations = NonZeroU32::new(100_000).unwrap();
-    let mut dk = [0u8; 32]; // 256-bit key
+    // The 256-bit derived key is wiped when dropped
+    let mut dk = Zeroizing::new([0u8; 32]);
     pbkdf2::<Hmac<Sha256>>(
         password.as_bytes(),
         nonce.as_bytes(),
         iterations.get(),
-        &mut dk,
+        dk.as_mut(),
     )
     .expect("HMAC can be initialized with any key length");
 
-    Ok(bytes_to_wif(&dk, prefix))
+    Ok(bytes_to_wif(&dk[..], prefix))
 }
 
 /// Hex-decodes a private key without quoting it in the error.
@@ -182,7 +184,7 @@ impl PyWallet {
         let sighash_type = SIGHASH_ALL | SIGHASH_FORKID;
         self.wallet
             .sign_tx_input(&input_tx, &mut tx, index, sighash_type)?;
-        let updated_txpy = tx_as_pytx(&tx);
+        let updated_txpy = tx_as_pytx(&tx)?;
         Ok(updated_txpy)
     }
 
@@ -199,7 +201,7 @@ impl PyWallet {
         let mut tx = pytx.as_tx()?;
         self.wallet
             .sign_tx_input(&input_tx, &mut tx, index, sighash_type)?;
-        let updated_txpy = tx_as_pytx(&tx);
+        let updated_txpy = tx_as_pytx(&tx)?;
         Ok(updated_txpy)
     }
 
@@ -221,7 +223,7 @@ impl PyWallet {
             sighash_type,
             checksig_index,
         )?;
-        let updated_txpy = tx_as_pytx(&tx);
+        let updated_txpy = tx_as_pytx(&tx)?;
         Ok(updated_txpy)
     }
 
@@ -247,6 +249,8 @@ impl PyWallet {
         Ok(self.wallet.to_wif()?)
     }
 
+    /// The wallet's network. A wallet made from a WIF for testnet, STN or
+    /// regtest reports ``BSV_Testnet``: the three share one WIF version byte.
     fn get_network(&self) -> String {
         format!("{}", self.wallet.network)
     }
