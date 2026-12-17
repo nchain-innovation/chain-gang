@@ -40,7 +40,18 @@ pub const NODE_NONE: u64 = 0;
 /// Service flag that node is a full node and implements all protocol features
 pub const NODE_NETWORK: u64 = 1;
 
-/// Service flag that node is a full node and implements all protocol features
+/// Service flag that node answers `getutxo` (BIP 64). Bitcoin SV does not.
+pub const NODE_GETUTXO: u64 = 1 << 1;
+
+/// Service flag that node handles bloom-filtered connections (BIP 111).
+/// Without it, the node bans a peer that sends `filterload` or `filteradd`,
+/// or disconnects it if its protocol version is below 70011.
+pub const NODE_BLOOM: u64 = 1 << 2;
+
+/// Service flag that node supports Xtreme Thinblocks
+pub const NODE_XTHIN: u64 = 1 << 4;
+
+/// Service flag that node follows the rules of the August 2017 fork (UAHF)
 pub const NODE_BITCOIN_CASH: u64 = 1 << 5;
 
 /// Version payload defining a node's capabilities
@@ -205,6 +216,14 @@ mod tests {
     use super::*;
     use hex;
     use std::io::Cursor;
+
+    /// The node's `PROTOCOL_VERSION` and `EXTENDED_PAYLOAD_VERSION`
+    /// (`version.h`), as literals
+    #[test]
+    fn protocol_versions_are_the_nodes() {
+        assert_eq!(PROTOCOL_VERSION, 70016);
+        assert_eq!(EXTENDED_PAYLOAD_VERSION, 70016);
+    }
 
     #[test]
     fn read_bytes() {

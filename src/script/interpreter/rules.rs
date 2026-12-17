@@ -130,10 +130,21 @@ pub(crate) fn check_pregenesis_op_count(op_count: usize) -> Result<(), ChainGang
     Ok(())
 }
 
+/// Whether the transaction is non-malleable, so NULLFAIL, LOW_S and the
+/// policy rules apply: as the node's `EnforceNonMalleability`, every
+/// transaction unless Chronicle is active and its version is above 1.
+///
+/// A checker that cannot give the version, such as [`ZChecker`] or
+/// [`TransactionlessChecker`], is treated as non-malleable, as every
+/// transaction was before Chronicle, so the consensus rules NULLFAIL and LOW_S
+/// apply to it (#310). The policy rules do not: see [`enforces_policy_rules`].
+///
+/// [`ZChecker`]: crate::script::ZChecker
+/// [`TransactionlessChecker`]: crate::script::TransactionlessChecker
 pub(crate) fn tx_enforces_malleability_rules<T: Checker>(checker: &T) -> bool {
     match checker.tx_version() {
         Ok(version) => !checker.chronicle_active() || version <= 1,
-        Err(_) => false,
+        Err(_) => true,
     }
 }
 
@@ -169,8 +180,17 @@ pub(crate) fn stack_memory_limit<T: Checker>(checker: &T, flags: u32) -> Option<
 /// unless [`CONSENSUS_ONLY`] is given, and only to non-malleable transactions.
 /// NULLFAIL is not among them: it is mandatory, and stays on
 /// [`tx_enforces_malleability_rules`] alone.
+///
+/// A checker that cannot give the transaction version is exempt, so that
+/// script debugging with [`ZChecker`] or [`TransactionlessChecker`] is not held
+/// to mempool policy.
+///
+/// [`ZChecker`]: crate::script::ZChecker
+/// [`TransactionlessChecker`]: crate::script::TransactionlessChecker
 pub(crate) fn enforces_policy_rules<T: Checker>(checker: &T, flags: u32) -> bool {
-    flags & CONSENSUS_ONLY == 0 && tx_enforces_malleability_rules(checker)
+    flags & CONSENSUS_ONLY == 0
+        && checker.tx_version().is_ok()
+        && tx_enforces_malleability_rules(checker)
 }
 
 /// Pops a number operand, minimally encoded where the policy rules apply.

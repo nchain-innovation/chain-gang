@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 
 use crate::messages::message::Payload;
-use crate::util::{read_exact_vec, var_int, ChainGangError, Serializable};
+use crate::util::{read_exact_vec, string_from_raw_bytes, var_int, ChainGangError, Serializable};
 
 /// The number of fields the node's protoconf has: the maximum receive
 /// payload length and the stream policies (`CProtoconf::numberOfFields`)
@@ -39,6 +39,10 @@ pub struct Protoconf {
     pub max_recv_payload_length: u32,
     /// This parameter is a variable length string containing a comma separated list of stream policy names the sending peer knows about and is happy to use.
     /// Present when `number_of_fields` is 2 or more.
+    ///
+    /// The node reads it as raw bytes and accepts any, so a string that is
+    /// not UTF-8 is read too: each byte that is not part of valid UTF-8
+    /// becomes `?`, keeping the length the peer sent.
     pub stream_policies: Option<String>,
 }
 
@@ -108,7 +112,7 @@ impl Serializable<Protoconf> for Protoconf {
                 )));
             }
             let bytes = read_exact_vec(reader, size, "protoconf stream policy")?;
-            stream_policies = Some(String::from_utf8(bytes)?);
+            stream_policies = Some(string_from_raw_bytes(bytes));
         }
         // Any further fields are a later node's, and are not read
         Ok(Protoconf {
@@ -260,6 +264,38 @@ mod tests {
         // The declared length is refused before any of it is read
         let mut v = vec![2, 0, 0, 0x10, 0, 0xfd];
         v.extend(651u16.to_le_bytes());
+        assert!(Protoconf::read(&mut Cursor::new(&v)).is_err());
+    }
+
+    /// The node reads the stream policies as raw bytes and accepts any
+    #[test]
+    fn stream_policies_that_are_not_utf8_are_read() {
+        let v = [2, 0, 0, 0x10, 0, 3, b'a', 0xff, b'b'];
+        let p = Protoconf::read(&mut Cursor::new(&v)).unwrap();
+        p.validate().unwrap();
+        assert_eq!(p.stream_policies.as_deref(), Some("a?b"));
+        // The longest, all invalid, still fits the limit once read
+        let mut v = vec![2, 0, 0, 0x10, 0, 0xfd];
+        v.extend((MAX_STREAM_POLICIES_LENGTH as u16).to_le_bytes());
+        v.extend([0xff; MAX_STREAM_POLICIES_LENGTH as usize]);
+        let p = Protoconf::read(&mut Cursor::new(&v)).unwrap();
+        p.validate().unwrap();
+        assert_eq!(
+            p.stream_policies.unwrap().len() as u64,
+            MAX_STREAM_POLICIES_LENGTH
+        );
+    }
+
+    /// As the node's `ReadCompactSize`, a count in more bytes than it needs
+    /// is refused
+    #[test]
+    fn a_non_canonical_field_count_is_refused() {
+        let canonical = [
+            2, 0, 0, 0x10, 0, 7, b'D', b'e', b'f', b'a', b'u', b'l', b't',
+        ];
+        Protoconf::read(&mut Cursor::new(&canonical)).unwrap();
+        let mut v = vec![0xfd, 2, 0];
+        v.extend(&canonical[1..]);
         assert!(Protoconf::read(&mut Cursor::new(&v)).is_err());
     }
 
