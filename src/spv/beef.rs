@@ -3,7 +3,7 @@
 //! to verify them by SPV
 
 use crate::chronicle::{activation_height, ChronicleValidationContext};
-use crate::messages::{is_final, OutPoint, Tx};
+use crate::messages::{is_final, money_range, total_output_value, OutPoint, Tx};
 use crate::network::Network;
 use crate::spv::MerklePath;
 use crate::util::{var_int, ChainGangError, Hash256, Serializable};
@@ -28,6 +28,10 @@ fn bad(msg: impl Into<String>) -> ChainGangError {
 
 /// Checks merkle roots against headers the caller trusts, as `@bsv/sdk`'s
 /// `ChainTracker`. A closure `Fn(&Hash256, u64) -> bool` is one.
+///
+/// It is synchronous, and has no way to say it could not reach its headers:
+/// `false` then fails the BEEF as if the root were wrong (fail-closed). A
+/// caller with an async header store fetches the headers it needs first.
 pub trait ChainTracker {
     /// Whether the block at `height` in the longest chain has `root` as its
     /// merkle root
@@ -41,10 +45,15 @@ impl<F: Fn(&Hash256, u64) -> bool> ChainTracker for F {
 }
 
 /// What [`Beef::verify_with`] checks beyond the merkle paths
+///
+/// More options may be added, so outside this crate it is built from
+/// [`VerifyOptions::default`] and its `with_` methods, or by setting fields
+/// on a default value.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifyOptions {
     /// Run each unmined transaction's scripts against its parents' outputs.
-    /// `true` by default.
+    /// `true` by default. Amounts are checked either way.
     pub verify_scripts: bool,
     /// Accept txid-only entries (BRC-96) as valid without a proof, as
     /// `@bsv/sdk`'s `allowTxidOnly`. `false` by default: a BEEF that leans
@@ -54,16 +63,53 @@ pub struct VerifyOptions {
     /// era, from the height of the block its BUMP is in. Mainnet by default.
     pub network: Network,
     /// The height of the chain tip the caller trusts. Each unmined
-    /// transaction is checked as if mined in the block after it. `None` by
-    /// default, which takes the block after the highest BUMP, and at least
-    /// the network's Chronicle height: a height that can lag the real tip,
-    /// so a height lock the tip has passed may be refused.
+    /// transaction's lock time and coinbase maturity are checked as if it
+    /// were mined in the block after it, and every BUMP must be at or below
+    /// it. `None` by default, which takes the block after the highest BUMP,
+    /// and at least the network's Chronicle height: a height that can lag
+    /// the real tip, so a height lock the tip has passed may be refused.
+    ///
+    /// Scripts are run under Chronicle rules either way, so on a chain
+    /// still below its Chronicle height (regtest, STN) they are checked as
+    /// they will be once it activates.
     pub tip_height: Option<u64>,
     /// The median time past of that tip, which a time-based `nLockTime`
     /// must be below, as the node's mempool checks it. `None` by default,
     /// and then an unmined transaction with a time-based lock that is not
     /// final by its sequence numbers is an error.
     pub median_time_past: Option<u32>,
+}
+
+impl VerifyOptions {
+    /// Sets [`VerifyOptions::verify_scripts`]
+    pub fn with_verify_scripts(mut self, verify_scripts: bool) -> Self {
+        self.verify_scripts = verify_scripts;
+        self
+    }
+
+    /// Sets [`VerifyOptions::allow_txid_only`]
+    pub fn with_allow_txid_only(mut self, allow_txid_only: bool) -> Self {
+        self.allow_txid_only = allow_txid_only;
+        self
+    }
+
+    /// Sets [`VerifyOptions::network`]
+    pub fn with_network(mut self, network: Network) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// Sets [`VerifyOptions::tip_height`]
+    pub fn with_tip_height(mut self, tip_height: Option<u64>) -> Self {
+        self.tip_height = tip_height;
+        self
+    }
+
+    /// Sets [`VerifyOptions::median_time_past`]
+    pub fn with_median_time_past(mut self, median_time_past: Option<u32>) -> Self {
+        self.median_time_past = median_time_past;
+        self
+    }
 }
 
 impl Default for VerifyOptions {
@@ -80,6 +126,7 @@ impl Default for VerifyOptions {
 
 /// One transaction of a BEEF
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BeefTx {
     /// A transaction, with the index of the BUMP that proves it if it is
     /// mined
@@ -175,20 +222,24 @@ impl Beef {
     ) -> Result<(), ChainGangError> {
         self.verify_with(
             chain,
-            &VerifyOptions {
-                verify_scripts,
-                ..VerifyOptions::default()
-            },
+            &VerifyOptions::default().with_verify_scripts(verify_scripts),
         )
     }
 
     /// Verifies the BEEF by SPV, as BRC-62 describes:
     ///
-    /// - each mined transaction's merkle path gives a root that `chain`
-    ///   confirms for the path's block height;
+    /// - it has at least one transaction;
+    /// - every BUMP in it gives a root that `chain` confirms for the BUMP's
+    ///   block height, whether or not a transaction uses it, as `@bsv/sdk`
+    ///   checks them, and each mined transaction is in its BUMP;
     /// - each other transaction has inputs, and spends only outputs of
     ///   transactions before it in the BEEF, so every one rests on mined
     ///   transactions;
+    /// - each other transaction's outputs are in range and total no more
+    ///   than the outputs it spends, as the node checks amounts, whatever
+    ///   `verify_scripts` says. A transaction spending a txid-only entry
+    ///   has amounts that cannot be known, and is checked only with
+    ///   `verify_scripts`, which then refuses it (below);
     /// - a txid-only entry is an error unless `allow_txid_only` is set, as
     ///   in `@bsv/sdk`. With it, the entry is taken as valid (BRC-96);
     /// - with `verify_scripts`, each other transaction's inputs and scripts
@@ -199,15 +250,22 @@ impl Beef {
     ///   unmined parent's outputs are taken to be current. A transaction
     ///   spending a txid-only entry cannot be checked so, and is an error;
     /// - each other transaction could be mined in the next block: its
-    ///   `nLockTime` is final there, as the node's `IsFinalTx` decides (see
+    ///   `nLockTime` is final there by the node's `IsFinalTx` (see
     ///   [`VerifyOptions::tip_height`] and
     ///   [`VerifyOptions::median_time_past`]), and any coinbase it spends is
-    ///   at least 100 blocks deep. After Genesis the node does not apply
-    ///   BIP68 sequence locks, so neither does this;
+    ///   at least 100 blocks deep. This is stricter than the node, which
+    ///   after Genesis keeps a valid non-final transaction in its non-final
+    ///   pool and mines it once it is final: a time-locked refund or
+    ///   channel update is refused here until it is final. After Genesis
+    ///   the node does not apply BIP68 sequence locks, so neither does this;
     /// - no two transactions in the BEEF spend the same output, since at
     ///   most one of them could be mined;
     /// - for Atomic BEEF, the subject transaction is in it and every other
     ///   transaction is one of its ancestors.
+    ///
+    /// Parents must come before their children, as BRC-62 requires.
+    /// `@bsv/sdk` sorts a BEEF before verifying it; this refuses one out of
+    /// order.
     ///
     /// Nothing here shows that an output has not already been spent on the
     /// chain.
@@ -217,6 +275,9 @@ impl Beef {
         options: &VerifyOptions,
     ) -> Result<(), ChainGangError> {
         self.check()?;
+        if self.txs.is_empty() {
+            return Err(bad("A BEEF with no transactions proves nothing"));
+        }
         let chronicle_height = activation_height(options.network).ok_or_else(|| {
             ChainGangError::BadArgument(format!(
                 "{:?} has no Chronicle height to verify a BEEF against",
@@ -227,19 +288,38 @@ impl Beef {
             .network
             .genesis_height()
             .map_or(0, |h| u64::try_from(h).unwrap_or(0));
-        // Each BUMP's root once, checked with the chain, and its level-0
-        // hashes, so finding a transaction in it is not a scan
-        let mut roots: HashMap<usize, HashSet<Hash256>> = HashMap::new();
-        // A transaction mined now: in the block after the tip, after every
-        // BUMP, and under Chronicle
-        let spend_height = self
-            .bumps
-            .iter()
-            .map(|b| b.block_height.saturating_add(1))
-            .chain(options.tip_height.map(|h| h.saturating_add(1)))
-            .max()
-            .unwrap_or(0)
-            .max(chronicle_height);
+        // Every BUMP's root, checked with the chain before anything relies
+        // on its height, whether or not a transaction uses it: an unchecked
+        // BUMP could otherwise raise the spend height below
+        for (i, bump) in self.bumps.iter().enumerate() {
+            let root = bump.root()?;
+            if !chain.is_valid_root_for_height(&root, bump.block_height) {
+                return Err(bad(format!(
+                    "BUMP {i} root {} is not the merkle root at height {}",
+                    root.encode(),
+                    bump.block_height
+                )));
+            }
+        }
+        let highest_bump = self.bumps.iter().map(|b| b.block_height).max();
+        // A transaction mined now: in the block after the tip. With no tip
+        // given, after every BUMP and at least the Chronicle height.
+        let spend_height = match options.tip_height {
+            Some(tip) => {
+                if let Some(highest) = highest_bump.filter(|h| *h > tip) {
+                    return Err(ChainGangError::BadArgument(format!(
+                        "A BUMP is at height {highest}, above the tip height {tip}"
+                    )));
+                }
+                tip.saturating_add(1)
+            }
+            None => highest_bump
+                .map_or(0, |h| h.saturating_add(1))
+                .max(chronicle_height),
+        };
+        // Scripts run under Chronicle rules, so their context is at least
+        // its height
+        let script_height = spend_height.max(chronicle_height);
         // Every output a transaction in the BEEF spends, so a second spend
         // of one is found
         let mut spent: HashSet<OutPoint> = HashSet::new();
@@ -277,26 +357,9 @@ impl Beef {
                     tx,
                     bump_index: Some(i),
                 } => {
-                    let bump = &self.bumps[*i];
-                    if !roots.contains_key(i) {
-                        let root = bump.root()?;
-                        if !chain.is_valid_root_for_height(&root, bump.block_height) {
-                            return Err(bad(format!(
-                                "BUMP {i} root {} is not the merkle root at height {}",
-                                root.encode(),
-                                bump.block_height
-                            )));
-                        }
-                        let hashes = bump.path[0].iter().filter_map(|l| l.hash).collect();
-                        roots.insert(*i, hashes);
-                    }
-                    if !roots[i].contains(&txid) {
-                        return Err(bad(format!(
-                            "{} is not in its BUMP at index {i}",
-                            txid.encode()
-                        )));
-                    }
-                    known.insert(txid, Some((tx, bump.block_height)));
+                    // check() found the transaction in its BUMP, whose root
+                    // the chain confirmed above
+                    known.insert(txid, Some((tx, self.bumps[*i].block_height)));
                 }
                 BeefTx::Raw {
                     tx,
@@ -313,6 +376,7 @@ impl Beef {
                     let mut heights = HashMap::new();
                     let mut pregenesis = HashSet::new();
                     let mut checkable = true;
+                    let mut value_in = 0i64;
                     for input in tx.inputs.iter() {
                         let prev = &input.prev_output;
                         let parent = known.get(&prev.hash).ok_or_else(|| {
@@ -343,6 +407,22 @@ impl Beef {
                                         prev.hash.encode()
                                     )));
                                 }
+                                if !money_range(out.satoshis) {
+                                    return Err(bad(format!(
+                                        "{} spends an output of {} out of range (bad-txns-inputvalues-outofrange)",
+                                        txid.encode(),
+                                        prev.hash.encode()
+                                    )));
+                                }
+                                value_in = match value_in.checked_add(out.satoshis) {
+                                    Some(sum) if money_range(sum) => sum,
+                                    _ => {
+                                        return Err(bad(format!(
+                                            "{} spends more than the most satoshis there are (bad-txns-inputvalues-outofrange)",
+                                            txid.encode()
+                                        )))
+                                    }
+                                };
                                 utxos.insert(prev.clone(), out.clone());
                                 heights.insert(prev.clone(), *height);
                                 if *height < genesis_height {
@@ -352,6 +432,15 @@ impl Beef {
                             None => checkable = false,
                         }
                     }
+                    // The amounts, as the node checks them, with or without
+                    // the scripts. A txid-only parent's are not known.
+                    let value_out = total_output_value(&tx.outputs)?;
+                    if checkable && value_out > value_in {
+                        return Err(bad(format!(
+                            "{} spends {value_in} satoshis into outputs of {value_out} (bad-txns-in-belowout)",
+                            txid.encode()
+                        )));
+                    }
                     if options.verify_scripts {
                         if !checkable {
                             return Err(bad(format!(
@@ -360,7 +449,7 @@ impl Beef {
                             )));
                         }
                         let context = ChronicleValidationContext::new(
-                            spend_height,
+                            script_height,
                             chronicle_height,
                             &heights,
                             None,
@@ -447,9 +536,11 @@ impl Beef {
     }
 }
 
-/// An unmined transaction must be final in the block at `height`, as the
-/// node's `IsFinalTx` decides for its mempool: a height lock against
-/// `height`, a time lock against the tip's median time past
+/// An unmined transaction must be final in the block at `height` by the
+/// node's `IsFinalTx`: a height lock against `height`, a time lock against
+/// the tip's median time past. The node's mempool would instead keep a
+/// valid non-final transaction in its non-final pool (see
+/// [`Beef::verify_with`]).
 fn check_final(
     tx: &Tx,
     txid: &Hash256,
@@ -494,6 +585,11 @@ fn read_index(reader: &mut dyn Read) -> Result<usize, ChainGangError> {
 }
 
 impl Serializable<Beef> for Beef {
+    /// Reads a BEEF, Atomic or not, and checks it as [`Beef::check`] does.
+    ///
+    /// Nothing limits a BEEF's size but the input, and reading can take
+    /// many times the input's size (see [`MerklePath::read`]): a caller
+    /// reading BEEFs from others should cap the input it accepts.
     fn read(reader: &mut dyn Read) -> Result<Beef, ChainGangError> {
         let mut version = read_u32(reader)?;
         let atomic_txid = if version == ATOMIC_BEEF_PREFIX {

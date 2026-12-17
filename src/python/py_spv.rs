@@ -79,13 +79,26 @@ impl PyTscProof {
 
     /// Verifies the proof against an 80-byte block header, which must come
     /// from headers the caller trusts. Raises if it does not verify.
-    fn verify(&self, header: &[u8]) -> PyResult<()> {
+    ///
+    /// Without `txid` (hex), this proves only that the proof's own
+    /// transaction is in the block: a proof of any transaction in it
+    /// passes. Give `txid` to prove that transaction.
+    #[pyo3(signature = (header, txid=None))]
+    fn verify(&self, header: &[u8], txid: Option<&str>) -> PyResult<()> {
+        if let Some(txid) = txid {
+            self.proof.check_txid(&Hash256::decode(txid)?)?;
+        }
         Ok(self.proof.verify(&header_from_bytes(header)?)?)
     }
 
     /// Verifies only that the proof gives `merkle_root` (hex), which must
-    /// come from headers the caller trusts. Raises if it does not.
-    fn verify_merkle_root(&self, merkle_root: &str) -> PyResult<()> {
+    /// come from headers the caller trusts. Raises if it does not. As with
+    /// `verify`, give `txid` to prove that transaction.
+    #[pyo3(signature = (merkle_root, txid=None))]
+    fn verify_merkle_root(&self, merkle_root: &str, txid: Option<&str>) -> PyResult<()> {
+        if let Some(txid) = txid {
+            self.proof.check_txid(&Hash256::decode(txid)?)?;
+        }
         let expected = Hash256::decode(merkle_root)?;
         let root = self.proof.compute_root()?;
         if root != expected {
@@ -198,13 +211,15 @@ impl PyBeef {
 
     /// Verifies the BEEF by SPV (see the Rust `Beef::verify`).
     /// `is_valid_root(root_hex, height) -> bool` must answer from headers the
-    /// caller trusts. With `verify_scripts`, each unmined transaction's
-    /// scripts are run against its parents' outputs, each parent in the era
-    /// its block height gives on `network`. A txid-only entry is an error
+    /// caller trusts; it is asked about every BUMP. Amounts are always
+    /// checked. With `verify_scripts`, each unmined transaction's scripts
+    /// are run against its parents' outputs, each parent in the era its
+    /// block height gives on `network`. A txid-only entry is an error
     /// unless `allow_txid_only`. Each unmined transaction must be final in
     /// the block after `tip_height`, with a time lock checked against
-    /// `median_time_past` (see the Rust `VerifyOptions`). Raises if it does
-    /// not verify.
+    /// `median_time_past` (see the Rust `VerifyOptions`): stricter than the
+    /// node, which keeps a valid non-final transaction until it is final.
+    /// Raises if it does not verify.
     #[pyo3(signature = (is_valid_root, verify_scripts=true, allow_txid_only=false, network="BSV_Mainnet", tip_height=None, median_time_past=None))]
     fn verify(
         &self,

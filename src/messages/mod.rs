@@ -135,8 +135,7 @@ pub use self::standard::{
     DUST_THRESHOLD, MAX_SCRIPT_SIG_SIZE_POLICY_BEFORE_GENESIS, MAX_STANDARD_MULTISIG_KEYS,
     MAX_TX_SIZE_POLICY_BEFORE_GENESIS,
 };
-#[cfg(feature = "interface")]
-pub(crate) use self::tx::money_range;
+pub(crate) use self::tx::{money_range, total_output_value};
 pub use self::tx::{Tx, MAX_SATOSHIS};
 pub use self::tx_in::TxIn;
 pub use self::tx_out::TxOut;

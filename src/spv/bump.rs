@@ -55,7 +55,11 @@ impl MerklePath {
     /// Checks what a valid BUMP must hold: a tree height of 1 to
     /// [`MAX_TREE_HEIGHT`], a transaction at level 0, no offset twice in a
     /// level, an offset within its level, and a duplicate only as a right
-    /// node (an odd offset), the only place a merkle tree copies a node
+    /// node (an odd offset), the only place a merkle tree copies a node.
+    ///
+    /// Unlike `@bsv/sdk`'s constructor, it allows a stored node that no
+    /// transaction's path uses. Such a node can change nothing but a root,
+    /// which the chain must then confirm.
     pub fn check(&self) -> Result<(), ChainGangError> {
         if self.path.is_empty() || self.path.len() > MAX_TREE_HEIGHT {
             return Err(bad(format!(
@@ -101,8 +105,10 @@ impl MerklePath {
     /// node, or else the parent of two known children (a duplicate right
     /// child is a copy of the left), as `@bsv/sdk`'s `findOrComputeLeaf`
     /// finds them. `None` is a duplicate. Each level is built once from the
-    /// one below, so this is linear in the size of the path; computing each
+    /// one below, so this is linear in the number of nodes; computing each
     /// node afresh for each transaction made reading a large BUMP quadratic.
+    /// [`MerklePath::root`] then walks each level-0 hash to the top, so it
+    /// costs level-0 hashes times tree height.
     fn levels(&self) -> Vec<HashMap<u64, Option<Hash256>>> {
         let mut levels: Vec<HashMap<u64, Option<Hash256>>> = Vec::with_capacity(self.path.len());
         for level in self.path.iter() {
@@ -173,6 +179,8 @@ impl MerklePath {
     /// The merkle root of the path: the root every hash at level 0 gives. An
     /// error if they do not all give the same root, as `@bsv/sdk`'s
     /// `MerklePath` constructor rejects such a path, or a node is missing.
+    /// It walks every level-0 hash to the top: level-0 hashes times tree
+    /// height (at most 64) steps.
     /// [`MerklePath::read`] and [`MerklePath::from_json`] check this, so a
     /// path they return lists in [`MerklePath::txids`] only transactions
     /// with its root.
@@ -374,8 +382,16 @@ struct JsonLeaf {
 }
 
 impl Serializable<MerklePath> for MerklePath {
+    /// Reads the binary form and checks it as [`MerklePath::root`] does.
+    ///
+    /// Nothing limits a BUMP's size but the input. A leaf takes 2 bytes on
+    /// the wire and about 48 in memory, so reading can take some 45 times
+    /// the input's size before a bad BUMP is rejected: a caller reading
+    /// BUMPs or BEEFs from others should cap the input it accepts.
     fn read(reader: &mut dyn Read) -> Result<MerklePath, ChainGangError> {
-        let block_height = var_int::read(reader)?;
+        // Heights and offsets are 64-bit values, not sizes, so they are
+        // read in full; counts are bounded as the node bounds them
+        let block_height = var_int::read_unbounded(reader)?;
         let mut byte = [0u8; 1];
         reader.read_exact(&mut byte)?;
         let tree_height = usize::from(byte[0]);
@@ -391,7 +407,7 @@ impl Serializable<MerklePath> for MerklePath {
             // large as the data; cap the allocation rather than trust it
             let mut level = Vec::with_capacity(usize::try_from(n.min(1024)).unwrap_or(1024));
             for _ in 0..n {
-                let offset = var_int::read(reader)?;
+                let offset = var_int::read_unbounded(reader)?;
                 reader.read_exact(&mut byte)?;
                 let (hash, txid) = match byte[0] {
                     FLAG_HASH => (Some(Hash256::read(reader)?), false),
@@ -514,9 +530,9 @@ mod tests {
 
     /// Each node is computed once: reading a BUMP of 16,384 level-0 hashes,
     /// and no others, used to take minutes, as every hash recomputed the
-    /// nodes above it
+    /// nodes above it. Now it is hashes times tree height.
     #[test]
-    fn a_large_bump_reads_in_linear_time() {
+    fn a_large_bump_does_not_recompute_nodes() {
         const HEIGHT: usize = 14;
         let hashes: Vec<Hash256> = (0..1u64 << HEIGHT)
             .map(|i| {
@@ -645,5 +661,120 @@ mod tests {
         assert!(MerklePath::from_hex("010100000300").is_err());
         assert!(MerklePath::from_hex(&format!("{BUMP_HEX}00")).is_err());
         assert!(MerklePath::from_hex(&BUMP_HEX[..BUMP_HEX.len() - 2]).is_err());
+    }
+
+    fn leaf(offset: u64, hash: Hash256, txid: bool) -> MerklePathLeaf {
+        MerklePathLeaf {
+            offset,
+            hash: Some(hash),
+            txid,
+        }
+    }
+
+    /// A BUMP whose leaves give different roots is refused when read, in
+    /// either form, not only when written
+    #[test]
+    fn reading_refuses_a_bump_with_two_roots() {
+        let hashes = [1u8, 2, 3, 4].map(|b| Hash256([b; 32]));
+        let bump = MerklePath {
+            block_height: 1,
+            path: vec![
+                (0..4).map(|i| leaf(i, hashes[i as usize], true)).collect(),
+                vec![leaf(1, Hash256([9; 32]), false)],
+            ],
+        };
+        bump.check().unwrap();
+        assert!(bump.root().is_err());
+        let mut bytes = Vec::new();
+        bump.write_unchecked(&mut bytes).unwrap();
+        let err = MerklePath::from_hex(&hex::encode(&bytes)).unwrap_err();
+        assert!(err.to_string().contains("for others"), "{err}");
+        let leaves: Vec<String> = (0..4)
+            .map(|i| {
+                format!(
+                    r#"{{"offset":{i},"hash":"{}","txid":true}}"#,
+                    hashes[i].encode()
+                )
+            })
+            .collect();
+        let json = format!(
+            r#"{{"blockHeight":1,"path":[[{}],[{{"offset":1,"hash":"{}"}}]]}}"#,
+            leaves.join(","),
+            Hash256([9; 32]).encode()
+        );
+        let err = MerklePath::from_json(&json).unwrap_err();
+        assert!(err.to_string().contains("for others"), "{err}");
+    }
+
+    /// A JSON leaf is a hash or a duplicate, never both
+    #[test]
+    fn a_json_leaf_with_a_hash_and_duplicate_is_refused() {
+        let hash = Hash256([1; 32]).encode();
+        let json = |second: &str| {
+            format!(
+                r#"{{"blockHeight":1,"path":[[{{"offset":0,"hash":"{hash}","txid":true}},{second}]]}}"#
+            )
+        };
+        MerklePath::from_json(&json(r#"{"offset":1,"duplicate":true}"#)).unwrap();
+        let err = MerklePath::from_json(&json(&format!(
+            r#"{{"offset":1,"hash":"{hash}","duplicate":true}}"#
+        )))
+        .unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
+    }
+
+    /// compute_root checks the path first: an offset twice in a level is an
+    /// error, even where the path would still give a root
+    #[test]
+    fn compute_root_checks_the_path() {
+        let (a, b) = (Hash256([1; 32]), Hash256([2; 32]));
+        let mut bump = MerklePath {
+            block_height: 1,
+            path: vec![vec![leaf(0, a, true), leaf(1, b, false)]],
+        };
+        assert_eq!(bump.compute_root(&a).unwrap(), parent(&a, &b));
+        bump.path[0].push(leaf(1, b, false));
+        let err = bump.compute_root(&a).unwrap_err();
+        assert!(err.to_string().contains("twice"), "{err}");
+    }
+
+    /// A tree of 64 levels, the most a block can have, with a transaction
+    /// at offset 0 and each sibling stored
+    fn tallest(levels: usize) -> MerklePath {
+        let mut path = vec![vec![
+            leaf(0, Hash256([1; 32]), true),
+            leaf(1, Hash256([2; 32]), false),
+        ]];
+        for level in 1..levels {
+            path.push(vec![leaf(1, Hash256([level as u8 + 2; 32]), false)]);
+        }
+        MerklePath {
+            block_height: 1,
+            path,
+        }
+    }
+
+    #[test]
+    fn a_bump_may_have_64_levels_and_no_more() {
+        let bump = tallest(MAX_TREE_HEIGHT);
+        let root = bump.root().unwrap();
+        let hex = bump.to_hex().unwrap();
+        assert_eq!(&hex[2..4], "40");
+        assert_eq!(MerklePath::from_hex(&hex).unwrap().root().unwrap(), root);
+        let err = tallest(MAX_TREE_HEIGHT + 1).check().unwrap_err();
+        assert!(err.to_string().contains("not 1 to 64"), "{err}");
+        // The binary form's tree height byte, 65
+        let err = MerklePath::from_hex(&format!("0141{}", &hex[4..])).unwrap_err();
+        assert!(err.to_string().contains("tree height 65"), "{err}");
+        // In a tree of 64 levels, level 1 holds 2^63 nodes
+        let mut bump = tallest(MAX_TREE_HEIGHT);
+        bump.path[1].push(leaf((1 << 63) - 1, Hash256([7; 32]), false));
+        bump.check().unwrap();
+        // Offsets and heights past 32 bits are written and read back
+        bump.block_height = u64::MAX;
+        assert_eq!(MerklePath::from_hex(&bump.to_hex().unwrap()).unwrap(), bump);
+        bump.path[1][1].offset = 1 << 63;
+        let err = bump.check().unwrap_err();
+        assert!(err.to_string().contains("is beyond level 1"), "{err}");
     }
 }

@@ -30,7 +30,7 @@ def proof_json(index: int = 0, txid: bytes = A, sibling: bytes = B, root: bytes 
 
 
 BEEF_HEX = open(
-    os.path.join(os.path.dirname(__file__), "..", "..", "..", "tests", "data", "brc62_beef.hex")
+    os.path.join(os.path.dirname(__file__), "..", "..", "..", "tests", "vectors", "brc62_beef.hex")
 ).read().strip()
 
 
@@ -62,6 +62,17 @@ class TscProofTest(unittest.TestCase):
         again = TscProof.from_json(proofs[0].to_json())
         self.assertEqual(again.compute_root(), display(ROOT))
         self.assertEqual(TscProof.from_hex(proofs[0].to_hex()).compute_root(), display(ROOT))
+
+    def test_txid_ties_the_proof_to_a_transaction(self):
+        proof = TscProof.from_json(json.dumps(proof_json()))
+        proof.verify_merkle_root(display(ROOT), txid=display(A))
+        with self.assertRaises(ValueError):
+            proof.verify_merkle_root(display(ROOT), txid=display(B))
+        # Without txid, a proof of B under the same root passes too
+        right = TscProof.from_json(json.dumps(proof_json(index=1, txid=B, sibling=A)))
+        right.verify_merkle_root(display(ROOT))
+        with self.assertRaises(ValueError):
+            right.verify_merkle_root(display(ROOT), txid=display(A))
 
     def test_bad_json_raises(self):
         with self.assertRaises(ValueError):

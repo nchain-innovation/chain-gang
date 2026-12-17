@@ -2,7 +2,7 @@
 //! WhatsOnChain serves at `/tx/{txid}/proof/tsc`
 
 use crate::messages::{BlockHeader, Tx};
-use crate::util::{sha256d, var_int, ChainGangError, Hash256, Serializable};
+use crate::util::{read_exact_vec, sha256d, var_int, ChainGangError, Hash256, Serializable};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
@@ -16,6 +16,7 @@ const MAX_NODES: usize = 64;
 
 /// What a TSC proof's `target` identifies its block by
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TscTarget {
     /// The block's hash (`targetType` `hash`, the default)
     BlockHash(Hash256),
@@ -29,6 +30,7 @@ pub enum TscTarget {
 
 /// The proven transaction, or just its id
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TxOrId {
     /// The txid
     Id(Hash256),
@@ -48,6 +50,7 @@ impl TxOrId {
 
 /// One node of a TSC proof
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TscNode {
     /// A sibling hash
     Hash(Hash256),
@@ -121,6 +124,11 @@ impl TscProof {
     /// the header itself, or its merkle root; a height target the caller
     /// must have used to look it up), and the computed root must be its
     /// merkle root.
+    ///
+    /// This proves that the proof's own transaction ([`TxOrId::txid`]) is in
+    /// the block, whichever transaction that is: a proof of any other
+    /// transaction in the same block passes too. To prove a given
+    /// transaction, use [`TscProof::verify_tx`].
     pub fn verify(&self, header: &BlockHeader) -> Result<(), ChainGangError> {
         match &self.target {
             TscTarget::BlockHash(hash) if *hash != header.hash() => {
@@ -144,6 +152,25 @@ impl TscProof {
                 "TSC proof gives root {}, the header has {}",
                 root.encode(),
                 header.merkle_root.encode()
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`TscProof::verify`], and the proof is of `txid`
+    pub fn verify_tx(&self, txid: &Hash256, header: &BlockHeader) -> Result<(), ChainGangError> {
+        self.check_txid(txid)?;
+        self.verify(header)
+    }
+
+    /// An error unless the proof is of `txid`
+    pub fn check_txid(&self, txid: &Hash256) -> Result<(), ChainGangError> {
+        let proven = self.tx_or_id.txid();
+        if proven != *txid {
+            return Err(bad(format!(
+                "The TSC proof is of {}, not {}",
+                proven.encode(),
+                txid.encode()
             )));
         }
         Ok(())
@@ -337,20 +364,13 @@ impl Serializable<TscProof> for TscProof {
         if flags & !(FLAG_TX | TARGET_MASK) != 0 {
             return Err(bad(format!("TSC flags {flags:#04x}")));
         }
-        let index = var_int::read(reader)?;
+        // The index and a height target are 64-bit values, not sizes
+        let index = var_int::read_unbounded(reader)?;
         let tx_or_id = if flags & FLAG_TX != 0 {
             let len = var_int::read(reader)?;
-            let mut bytes = vec![0u8; usize::try_from(len.min(1 << 20)).unwrap_or(1 << 20)];
-            if len > bytes.len() as u64 {
-                // Larger transactions are read in full below
-                bytes = Vec::new();
-                reader.take(len).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 != len {
-                    return Err(bad("TSC transaction is truncated"));
-                }
-            } else {
-                reader.read_exact(&mut bytes)?;
-            }
+            // The buffer grows as the bytes arrive, not to the length the
+            // sender declares
+            let bytes = read_exact_vec(reader, len, "TSC transaction")?;
             TxOrId::Tx(read_exactly::<Tx>(&bytes)?)
         } else {
             TxOrId::Id(Hash256::read(reader)?)
@@ -359,7 +379,7 @@ impl Serializable<TscProof> for TscProof {
             TARGET_HASH => TscTarget::BlockHash(Hash256::read(reader)?),
             TARGET_HEADER => TscTarget::Header(BlockHeader::read(reader)?),
             TARGET_MERKLE_ROOT => TscTarget::MerkleRoot(Hash256::read(reader)?),
-            _ => TscTarget::Height(var_int::read(reader)?),
+            _ => TscTarget::Height(var_int::read_unbounded(reader)?),
         };
         let count = var_int::read(reader)?;
         if count > MAX_NODES as u64 {
