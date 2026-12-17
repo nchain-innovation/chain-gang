@@ -112,6 +112,23 @@ pub(crate) fn core_eval_with_memory_baseline<T: Checker>(
             script.len()
         )));
     }
+    // After Genesis, the node's policy limit (-maxscriptsizepolicy), capped
+    // at its consensus limit, which applies in consensus mode
+    if !pregenesis {
+        let limit = if flags & super::CONSENSUS_ONLY != 0 {
+            super::MAX_SCRIPT_SIZE_AFTER_GENESIS
+        } else {
+            checker
+                .max_script_size_policy()
+                .min(super::MAX_SCRIPT_SIZE_AFTER_GENESIS)
+        };
+        if script.len() as u64 > limit {
+            return Err(ChainGangError::ScriptError(format!(
+                "Script of {} bytes exceeds the limit of {limit} (SCRIPT_ERR_SCRIPT_SIZE)",
+                script.len()
+            )));
+        }
+    }
 
     'outer: while i < script.len() {
         if let Some(val) = break_at {
