@@ -31,7 +31,11 @@ class Context:
       of the locking script, after the unlocking script has run, and 0 stops
       before it; ``evaluate_core()`` and ``get_stack()`` then show the stacks
       there, and ``evaluate()`` is False, as the input has not been checked.
-      ``ip_start`` and ``set_commands()`` are not supported.
+      ``ip_start`` and ``set_commands()`` are not supported. A script that
+      fails makes ``evaluate_core()`` and ``evaluate()`` False, but a mistake
+      in the arguments raises ``ValueError``: an ``index`` that is not one of
+      ``tx``'s inputs, a ``prev_tx`` that is not the transaction that input
+      spends, or a negative ``ip_limit``.
 
     ``ip_limit`` is a byte offset into the script. In the first mode, 0 (or
     None) means no limit; with a transaction, 0 stops before the locking
@@ -130,6 +134,24 @@ class Context:
             return False
         return decode_num(top) != 0
 
+    def _check_tx_args(self) -> None:
+        """Raise ValueError for a transaction context the caller got wrong, so
+        that it is not reported as a failed script: an index that is not one
+        of tx's inputs, a prev_tx that is not the transaction that input
+        spends, or a negative ip_limit."""
+        assert self.tx is not None and self.prev_tx is not None
+        n = len(self.tx.tx_ins)
+        if isinstance(self.index, bool) or not isinstance(self.index, int) or not 0 <= self.index < n:
+            raise ValueError(f"index {self.index!r} is not an input of tx, which has {n} inputs")
+        tx_in = self.tx.tx_ins[self.index]
+        if tx_in.prev_tx != self.prev_tx.id():
+            raise ValueError(f"input {self.index} spends {tx_in.prev_tx}, not prev_tx {self.prev_tx.id()}")
+        outputs = len(self.prev_tx.tx_outs)
+        if tx_in.prev_index >= outputs:
+            raise ValueError(f"input {self.index} spends output {tx_in.prev_index} of prev_tx, which has {outputs} outputs")
+        if self.ip_limit is not None and self.ip_limit < 0:
+            raise ValueError(f"ip_limit {self.ip_limit} is negative")
+
     def evaluate_core(self, quiet: bool = False) -> bool:
         """Evaluate script opcodes and update stack/alt_stack.
 
@@ -139,18 +161,30 @@ class Context:
 
         if self._uses_tx() and self.ip_start is not None:
             raise ValueError("ip_start is not supported with a transaction context")
+        if self._uses_tx():
+            self._check_tx_args()
         if not self._uses_tx() and self._uses_two_phase() and self.ip_start is not None:
             raise ValueError("ip_start is not supported with two-phase evaluation")
 
-        try:
-            if self._uses_tx():
+        if self._uses_tx():
+            # A script error is a failed input (ValueError); anything else,
+            # such as an ip_limit too large for the platform, is the caller's
+            # and is raised
+            try:
                 (self.stack, self.alt_stack, finish_loc, self._ran_to_end, self._final_error) = py_eval_input(
                     self.tx,
                     self.index,
                     self.prev_tx,
                     self.ip_limit,
                 )
-            elif self._uses_two_phase():
+            except ValueError as e:
+                if not quiet:
+                    print(f"script_eval exception '{e}'")
+                return False
+            return True
+
+        try:
+            if self._uses_two_phase():
                 (self.stack, self.alt_stack, finish_loc, self._ran_to_end) = py_script_eval_two_phase_pystack(
                     self.cmds,
                     self.lock_cmds,
