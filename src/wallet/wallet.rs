@@ -45,12 +45,12 @@ pub fn wif_prefix(network: Network) -> Result<u8, ChainGangError> {
 
 /// Encodes a private key as WIF for `network`, with the `0x01` suffix that
 /// marks a compressed public key only if `compressed`. The inverse of
-/// [`decode_wif`].
+/// [`decode_wif`]. The WIF is wiped when dropped.
 pub fn encode_wif(
     private_key: &SigningKey,
     network: Network,
     compressed: bool,
-) -> Result<String, ChainGangError> {
+) -> Result<Zeroizing<String>, ChainGangError> {
     // The key's bytes are wiped when dropped, as is every copy made on the
     // way to the string
     let key = Zeroizing::new(private_key.to_bytes());
@@ -59,7 +59,7 @@ pub fn encode_wif(
 
 /// Encodes 32 private-key bytes as WIF under `prefix`. The copies made on
 /// the way are wiped when dropped.
-pub(crate) fn encode_wif_bytes(key: &[u8], prefix: u8, compressed: bool) -> String {
+pub(crate) fn encode_wif_bytes(key: &[u8], prefix: u8, compressed: bool) -> Zeroizing<String> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(34));
     bytes.push(prefix);
     bytes.extend_from_slice(key);
@@ -280,8 +280,9 @@ impl Wallet {
     }
 
     /// The WIF for this wallet's key, compressed or not as its public key is,
-    /// so a wallet made from a WIF gives that WIF back.
-    pub fn to_wif(&self) -> Result<String, ChainGangError> {
+    /// so a wallet made from a WIF gives that WIF back. It is wiped when
+    /// dropped.
+    pub fn to_wif(&self) -> Result<Zeroizing<String>, ChainGangError> {
         encode_wif(&self.private_key, self.network, self.compressed)
     }
 
@@ -307,7 +308,7 @@ impl Wallet {
             ));
         }
         let network = key.network()?;
-        let private_key_bytes = zeroize::Zeroizing::new(key.private_key()?);
+        let private_key_bytes = key.private_key()?;
         let private_key = SigningKey::from_slice(&*private_key_bytes)?;
         let public_key = *private_key.verifying_key();
         // BIP-32 keys are always compressed
@@ -505,11 +506,15 @@ mod tests {
         one[31] = 1;
         let key = SigningKey::from_slice(&one).unwrap();
         assert_eq!(
-            encode_wif(&key, Network::BSV_Mainnet, true).unwrap(),
+            encode_wif(&key, Network::BSV_Mainnet, true)
+                .unwrap()
+                .as_str(),
             "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
         );
         assert_eq!(
-            encode_wif(&key, Network::BSV_Mainnet, false).unwrap(),
+            encode_wif(&key, Network::BSV_Mainnet, false)
+                .unwrap()
+                .as_str(),
             "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf"
         );
     }
@@ -583,7 +588,10 @@ mod tests {
             "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
             "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf",
         ] {
-            assert_eq!(Wallet::from_wif(wif).unwrap().to_wif().unwrap(), wif);
+            assert_eq!(
+                Wallet::from_wif(wif).unwrap().to_wif().unwrap().as_str(),
+                wif
+            );
         }
     }
 

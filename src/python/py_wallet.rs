@@ -1,6 +1,6 @@
 use crate::{
     network::Network,
-    python::{py_tx::tx_as_pytx, PyScript, PyTx},
+    python::{py_tx::tx_as_pytx, secret_str, PyScript, PyTx},
     script::{
         op_codes::{OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160},
         Script,
@@ -15,7 +15,7 @@ use crate::{
 use k256::{ecdsa::SigningKey, elliptic_curve::Generate};
 use pyo3::{
     prelude::*,
-    types::{PyBytes, PyInt, PyType},
+    types::{PyBytes, PyInt, PyString, PyType},
 };
 
 use hmac::Hmac;
@@ -28,14 +28,17 @@ use zeroize::Zeroizing;
 ///
 /// The compression flag is dropped; `bytes_to_wif` always emits compressed
 /// WIF.
-pub fn wif_to_bytes(wif: &str) -> Result<Vec<u8>, ChainGangError> {
+///
+/// The bytes are wiped when dropped.
+pub fn wif_to_bytes(wif: &str) -> Result<Zeroizing<Vec<u8>>, ChainGangError> {
     let (_, private_key) = wif_to_network_and_private_key(wif)?;
-    let private_key_as_bytes = private_key.to_bytes();
-    Ok(private_key_as_bytes.to_vec())
+    let private_key_as_bytes = Zeroizing::new(private_key.to_bytes());
+    Ok(Zeroizing::new(private_key_as_bytes.to_vec()))
 }
 
 /// Encode 32 private-key bytes as a compressed WIF (appends `0x01` suffix).
-pub fn bytes_to_wif(key_as_bytes: &[u8], prefix_as_bytes: u8) -> String {
+/// The WIF is wiped when dropped.
+pub fn bytes_to_wif(key_as_bytes: &[u8], prefix_as_bytes: u8) -> Zeroizing<String> {
     encode_wif_bytes(key_as_bytes, prefix_as_bytes, true)
 }
 
@@ -48,7 +51,7 @@ pub fn generate_wif(
     password: &str,
     nonce: &str,
     network: Network,
-) -> Result<String, ChainGangError> {
+) -> Result<Zeroizing<String>, ChainGangError> {
     let prefix = wif_prefix(network)?;
 
     let iterations = NonZeroU32::new(100_000).unwrap();
@@ -245,8 +248,8 @@ impl PyWallet {
 
     /// The WIF for this key, compressed or not as the wallet's public key is,
     /// so a wallet made from an uncompressed WIF gives that WIF back.
-    fn to_wif(&self) -> PyResult<String> {
-        Ok(self.wallet.to_wif()?)
+    fn to_wif<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        Ok(secret_str(py, &self.wallet.to_wif()?))
     }
 
     /// The wallet's network. A wallet made from a WIF for testnet, STN or
@@ -266,16 +269,16 @@ impl PyWallet {
         // for there is no C call that makes a 256-bit int, and this is what PyO3's
         // own big-integer conversion does there too. It used to format the key as
         // a decimal string and `eval` the expression `int('...')` (#34).
-        let key: [u8; 32] = self.wallet.private_key.to_bytes().into();
+        let key = Zeroizing::new(self.wallet.private_key.to_bytes());
         let int = py
             .get_type::<PyInt>()
             .call_method1("from_bytes", (PyBytes::new(py, &key), "big"))?;
         Ok(int.cast_into::<PyInt>()?.unbind())
     }
 
-    fn to_hex(&self) -> String {
-        let private_key_array: [u8; 32] = self.wallet.private_key.to_bytes().into();
-        hex::encode(private_key_array)
+    fn to_hex<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        let key = Zeroizing::new(self.wallet.private_key.to_bytes());
+        secret_str(py, &Zeroizing::new(hex::encode(&key[..])))
     }
 
     #[classmethod]
@@ -375,7 +378,7 @@ mod tests {
         // A WIF passed where an address is expected: wrong length
         let wif = bytes_to_wif(&[0x42u8; 32], MAIN_PRIVATE_KEY);
         let err = address_to_public_key_hash(&wif).unwrap_err().to_string();
-        assert!(!err.contains(&wif), "error echoes the input: {err}");
+        assert!(!err.contains(wif.as_str()), "error echoes the input: {err}");
         assert!(err.contains("34 bytes"), "{err}");
         // Right length, wrong version byte
         let mut payload = vec![0x01];
@@ -576,8 +579,8 @@ mod tests {
         let w = PyWallet::new(wif);
 
         let wallet = w.unwrap();
-        let wif2 = wallet.to_wif().unwrap();
-        assert_eq!(wif, wif2);
+        let wif2 = wallet.wallet.to_wif().unwrap();
+        assert_eq!(wif, wif2.as_str());
     }
 
     #[test]

@@ -1,5 +1,8 @@
 use pyo3::Bound;
-use pyo3::{prelude::*, types::PyBytes};
+use pyo3::{
+    prelude::*,
+    types::{PyBytes, PyString},
+};
 
 mod py_hd_wallet;
 mod py_script;
@@ -492,6 +495,13 @@ pub fn py_sig_hash_checksig_index(
     Ok(bytes.into())
 }
 
+/// A secret string handed to Python. Python gets its own `str`, which no Rust
+/// code can wipe; the Rust copy, which pyo3 would otherwise drop as is, is
+/// wiped when the caller's `Zeroizing` is dropped.
+pub(crate) fn secret_str<'py>(py: Python<'py>, secret: &str) -> Bound<'py, PyString> {
+    PyString::new(py, secret)
+}
+
 /// Python binding: decodes a WIF-encoded private key into its raw key bytes
 #[pyfunction(name = "wif_to_bytes")]
 pub fn py_wif_to_bytes(py: Python, wif: &str) -> PyResult<Py<PyAny>> {
@@ -502,7 +512,11 @@ pub fn py_wif_to_bytes(py: Python, wif: &str) -> PyResult<Py<PyAny>> {
 
 /// Python binding: encodes raw private key bytes as WIF for the given network
 #[pyfunction(name = "bytes_to_wif")]
-pub fn py_bytes_to_wif(key_bytes: &[u8], network: &str) -> PyResult<String> {
+pub fn py_bytes_to_wif<'py>(
+    py: Python<'py>,
+    key_bytes: &[u8],
+    network: &str,
+) -> PyResult<Bound<'py, PyString>> {
     // network conversion
     let network_prefix = match network {
         "BSV_Mainnet" => MAIN_PRIVATE_KEY,
@@ -512,24 +526,24 @@ pub fn py_bytes_to_wif(key_bytes: &[u8], network: &str) -> PyResult<String> {
             return Err(ChainGangError::BadData(msg).into());
         }
     };
-    Ok(bytes_to_wif(key_bytes, network_prefix))
+    Ok(secret_str(py, &bytes_to_wif(key_bytes, network_prefix)))
 }
 
 /// Python binding: deterministically derives a WIF private key from a password and nonce
 #[pyfunction(name = "wif_from_pw_nonce")]
 #[pyo3(signature = (password, nonce, network=None))]
-pub fn py_generate_wif_from_pw_nonce(
-    _py: Python,
+pub fn py_generate_wif_from_pw_nonce<'py>(
+    py: Python<'py>,
     password: &str,
     nonce: &str,
     network: Option<&str>,
-) -> PyResult<String> {
+) -> PyResult<Bound<'py, PyString>> {
     // Absent means testnet, as before. A name that is present but unrecognised
     // is an error rather than a guess: it used to fall back to testnet here and
     // to mainnet inside generate_wif, so the answer depended on the caller.
     let network = network.unwrap_or("BSV_Testnet");
     let network: Network = network.parse()?;
-    Ok(generate_wif(password, nonce, network)?)
+    Ok(secret_str(py, &generate_wif(password, nonce, network)?))
 }
 
 /// A Python module for interacting with the Rust chain-gang BSV script interpreter
