@@ -55,6 +55,7 @@ Start with [Chronicle-Python.md](Chronicle-Python.md) (Python) or [Chronicle.md]
 | Offline / mempool-style check | `Tx.validate(utxos)` (assumes current-era outputs) | `tx.validate(...)` |
 | Consensus at known block height | `Tx.validate_at_height(utxos, height, "BSV_Mainnet")` | `tx.validate_at_height(..., height, Network::BSV_Mainnet)` |
 | Script debugger / partial eval | `Context(tx_version=2, lock_script=...)` | `TxVersionChecker` / `ZVersionChecker` |
+| Debug a transaction input as `validate` runs it | `Context(tx=..., index=..., prev_tx=...)` | `Tx::eval_input` |
 | Compare to live node rules | `verify_script.ScriptFlags` | N/A (use node RPC) |
 
 Activation heights: MainNet **943,816**, TestNet **1,713,168** — see [Chronicle.md](Chronicle.md).

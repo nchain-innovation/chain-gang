@@ -142,7 +142,7 @@ pub use self::standard::{
     MAX_TX_SIZE_POLICY_BEFORE_GENESIS,
 };
 pub(crate) use self::tx::{money_range, total_output_value};
-pub use self::tx::{Tx, MAX_SATOSHIS};
+pub use self::tx::{InputEvaluation, Tx, MAX_SATOSHIS};
 pub use self::tx_in::TxIn;
 pub use self::tx_out::TxOut;
 pub use self::version::{

@@ -58,7 +58,7 @@ fn private_extended_key_debug_is_redacted() {
 #[test]
 fn public_extended_key_debug_still_prints_the_xpub() {
     let xpub = master().extended_public_key().unwrap();
-    assert_eq!(format!("{xpub:?}"), xpub.encode());
+    assert_eq!(format!("{xpub:?}"), xpub.encode().as_str());
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn public_version_with_private_key_bytes_debug_is_redacted() {
         0,
         &[0; 4],
         0,
-        &xprv.chain_code(),
+        &*xprv.chain_code(),
         &xprv.0[45..],
     )
     .unwrap();

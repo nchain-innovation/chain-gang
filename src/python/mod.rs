@@ -1,5 +1,8 @@
 use pyo3::Bound;
-use pyo3::{prelude::*, types::PyBytes};
+use pyo3::{
+    prelude::*,
+    types::{PyBytes, PyString},
+};
 
 mod py_hd_wallet;
 mod py_script;
@@ -27,8 +30,8 @@ use crate::{
         },
     },
     script::{
-        eval_two_phase_with_stack, stack::Stack, Script, TransactionlessChecker, TxVersionChecker,
-        ZChecker, ZVersionChecker, NO_FLAGS,
+        check_final_stack, stack::Stack, stopped_at_break, two_phase_stacks, Checker, Script,
+        TransactionlessChecker, TxVersionChecker, ZChecker, ZVersionChecker, NO_FLAGS,
     },
     transaction::sighash::{
         sig_hash_preimage, sig_hash_preimage_checksig_index, uses_constant_digest, SigHashCache,
@@ -107,21 +110,38 @@ fn eval_script_with_stack(
     }
 }
 
+/// Two-phase evaluation, stopping at byte offset `break_at` of the locking
+/// script if given. The final-stack checks are made only when the locking
+/// script ran to its end, which the returned bool says.
 fn eval_two_phase_with_checker(
     unlock: &[u8],
     lock: &[u8],
     z: Option<Hash256>,
     tx_version: i32,
-) -> Result<(Stack, Stack), ChainGangError> {
+    break_at: Option<usize>,
+) -> Result<(Stack, Stack, Option<usize>, bool), ChainGangError> {
+    fn run<T: Checker>(
+        unlock: &[u8],
+        lock: &[u8],
+        checker: &mut T,
+        break_at: Option<usize>,
+    ) -> Result<(Stack, Stack, Option<usize>, bool), ChainGangError> {
+        let (stack, alt_stack, stopped_at) =
+            two_phase_stacks(unlock, lock, checker, NO_FLAGS, break_at)?;
+        let ran_to_end = !stopped_at_break(stopped_at, break_at, lock.len());
+        if ran_to_end {
+            check_final_stack(&stack, checker, NO_FLAGS)?;
+        }
+        Ok((stack, alt_stack, stopped_at, ran_to_end))
+    }
     match z {
-        Some(z) => {
-            let mut checker = ZVersionChecker { z, tx_version };
-            eval_two_phase_with_stack(unlock, lock, &mut checker, NO_FLAGS)
-        }
-        None => {
-            let mut checker = TxVersionChecker { tx_version };
-            eval_two_phase_with_stack(unlock, lock, &mut checker, NO_FLAGS)
-        }
+        Some(z) => run(
+            unlock,
+            lock,
+            &mut ZVersionChecker { z, tx_version },
+            break_at,
+        ),
+        None => run(unlock, lock, &mut TxVersionChecker { tx_version }, break_at),
     }
 }
 
@@ -225,8 +245,13 @@ fn py_script_eval_pystack(
 }
 
 /// Evaluates unlock and lock scripts in separate phases (Chronicle, `tx.version > 1`).
+///
+/// The locking script stops at byte offset `break_at`, if given, after the
+/// unlocking script has run; the final-stack checks are then skipped unless
+/// it reached the end. Returns the stacks, where evaluation stopped, and
+/// whether it ran to the end (a script ended by `OP_RETURN` did).
 #[pyfunction]
-#[pyo3(signature = (unlock, lock, tx_version, z=None, stack_param=None, alt_stack_param=None))]
+#[pyo3(signature = (unlock, lock, tx_version, z=None, stack_param=None, alt_stack_param=None, break_at=None))]
 fn py_script_eval_two_phase_pystack(
     unlock: &[u8],
     lock: &[u8],
@@ -234,7 +259,8 @@ fn py_script_eval_two_phase_pystack(
     z: Option<&[u8]>,
     stack_param: Option<PyStack>,
     alt_stack_param: Option<PyStack>,
-) -> PyResult<(PyStack, PyStack, Option<usize>)> {
+    break_at: Option<usize>,
+) -> PyResult<(PyStack, PyStack, Option<usize>, bool)> {
     if tx_version <= 1 {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
             "two-phase eval requires tx_version > 1",
@@ -251,11 +277,68 @@ fn py_script_eval_two_phase_pystack(
         Some(sig_hash) => Some(parse_z_bytes(sig_hash)?),
         None => None,
     };
-    let (main_stack, alt_stack) = eval_two_phase_with_checker(unlock, lock, z_hash, tx_version)?;
+    let (main_stack, alt_stack, stopped_at, ran_to_end) =
+        eval_two_phase_with_checker(unlock, lock, z_hash, tx_version, break_at)?;
     Ok((
         PyStack::from_stack(main_stack),
         PyStack::from_stack(alt_stack),
-        None,
+        stopped_at,
+        ran_to_end,
+    ))
+}
+
+/// `py_eval_input`'s result: the main and alt stacks, where evaluation
+/// stopped, whether it ran to the end, and the final-stack error
+type InputEvaluationTuple = (PyStack, PyStack, Option<usize>, bool, Option<String>);
+
+/// Evaluates input `index` of `tx`, spending its output in `prev_tx`, as
+/// `Tx.validate` does (`Tx::eval_input`): each `OP_CHECKSIG` hashes `tx` for
+/// its own signature's sighash type.
+///
+/// Returns the main and alt stacks, where in the locking script evaluation
+/// stopped if given `break_at`, whether it ran to the end, and the error the
+/// final-stack checks give, if any, when it did. A script error is raised.
+#[pyfunction]
+#[pyo3(signature = (tx, index, prev_tx, break_at=None))]
+fn py_eval_input(
+    tx: &PyTx,
+    index: usize,
+    prev_tx: &PyTx,
+    break_at: Option<usize>,
+) -> PyResult<InputEvaluationTuple> {
+    let tx = tx.as_tx()?;
+    let prev_tx = prev_tx.as_tx()?;
+    let Some(tx_in) = tx.inputs.get(index) else {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "index {index} is out of range for a transaction with {} inputs",
+            tx.inputs.len()
+        )));
+    };
+    if tx_in.prev_output.hash != prev_tx.hash() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "input {index} spends {}, not prev_tx {}",
+            tx_in.prev_output.hash.encode(),
+            prev_tx.hash().encode()
+        )));
+    }
+    let Some(prev_out) = prev_tx.outputs.get(tx_in.prev_output.index as usize) else {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "input {index} spends output {} of prev_tx, which has {} outputs",
+            tx_in.prev_output.index,
+            prev_tx.outputs.len()
+        )));
+    };
+    let evaluation = tx.eval_input(index, prev_out, break_at)?;
+    let (ran_to_end, final_error) = match evaluation.final_stack {
+        None => (false, None),
+        Some(result) => (true, result.err().map(|e| e.to_string())),
+    };
+    Ok((
+        PyStack::from_stack(evaluation.stack),
+        PyStack::from_stack(evaluation.alt_stack),
+        evaluation.stopped_at,
+        ran_to_end,
+        final_error,
     ))
 }
 
@@ -412,6 +495,13 @@ pub fn py_sig_hash_checksig_index(
     Ok(bytes.into())
 }
 
+/// A secret string handed to Python. Python gets its own `str`, which no Rust
+/// code can wipe; the Rust copy, which pyo3 would otherwise drop as is, is
+/// wiped when the caller's `Zeroizing` is dropped.
+pub(crate) fn secret_str<'py>(py: Python<'py>, secret: &str) -> Bound<'py, PyString> {
+    PyString::new(py, secret)
+}
+
 /// Python binding: decodes a WIF-encoded private key into its raw key bytes
 #[pyfunction(name = "wif_to_bytes")]
 pub fn py_wif_to_bytes(py: Python, wif: &str) -> PyResult<Py<PyAny>> {
@@ -422,7 +512,11 @@ pub fn py_wif_to_bytes(py: Python, wif: &str) -> PyResult<Py<PyAny>> {
 
 /// Python binding: encodes raw private key bytes as WIF for the given network
 #[pyfunction(name = "bytes_to_wif")]
-pub fn py_bytes_to_wif(key_bytes: &[u8], network: &str) -> PyResult<String> {
+pub fn py_bytes_to_wif<'py>(
+    py: Python<'py>,
+    key_bytes: &[u8],
+    network: &str,
+) -> PyResult<Bound<'py, PyString>> {
     // network conversion
     let network_prefix = match network {
         "BSV_Mainnet" => MAIN_PRIVATE_KEY,
@@ -432,24 +526,24 @@ pub fn py_bytes_to_wif(key_bytes: &[u8], network: &str) -> PyResult<String> {
             return Err(ChainGangError::BadData(msg).into());
         }
     };
-    Ok(bytes_to_wif(key_bytes, network_prefix))
+    Ok(secret_str(py, &bytes_to_wif(key_bytes, network_prefix)))
 }
 
 /// Python binding: deterministically derives a WIF private key from a password and nonce
 #[pyfunction(name = "wif_from_pw_nonce")]
 #[pyo3(signature = (password, nonce, network=None))]
-pub fn py_generate_wif_from_pw_nonce(
-    _py: Python,
+pub fn py_generate_wif_from_pw_nonce<'py>(
+    py: Python<'py>,
     password: &str,
     nonce: &str,
     network: Option<&str>,
-) -> PyResult<String> {
+) -> PyResult<Bound<'py, PyString>> {
     // Absent means testnet, as before. A name that is present but unrecognised
     // is an error rather than a guess: it used to fall back to testnet here and
     // to mainnet inside generate_wif, so the answer depended on the caller.
     let network = network.unwrap_or("BSV_Testnet");
     let network: Network = network.parse()?;
-    Ok(generate_wif(password, nonce, network)?)
+    Ok(secret_str(py, &generate_wif(password, nonce, network)?))
 }
 
 /// A Python module for interacting with the Rust chain-gang BSV script interpreter
@@ -472,6 +566,7 @@ fn chain_gang(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_num_stack, m)?)?;
     m.add_function(wrap_pyfunction!(py_script_eval_pystack, m)?)?;
     m.add_function(wrap_pyfunction!(py_script_eval_two_phase_pystack, m)?)?;
+    m.add_function(wrap_pyfunction!(py_eval_input, m)?)?;
     // Script
     m.add_class::<PyScript>()?;
 

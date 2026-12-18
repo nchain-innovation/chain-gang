@@ -33,12 +33,16 @@ fn nfkd(text: &str) -> Cow<'_, str> {
 }
 
 /// Splits a mnemonic phrase into NFKD-normalised words, on any whitespace
-/// (including the ideographic space used between Japanese words).
-pub fn mnemonic_parse(mnemonic: &str) -> Vec<String> {
-    nfkd(mnemonic)
-        .split_whitespace()
-        .map(|word| word.to_string())
-        .collect()
+/// (including the ideographic space used between Japanese words). The words
+/// are wiped when dropped, as is the normalised copy they are split from.
+pub fn mnemonic_parse(mnemonic: &str) -> Zeroizing<Vec<String>> {
+    let normalised = Zeroizing::new(nfkd(mnemonic).into_owned());
+    Zeroizing::new(
+        normalised
+            .split_whitespace()
+            .map(|word| word.to_string())
+            .collect(),
+    )
 }
 
 /// Derives a BIP-39 seed (64 bytes) from a mnemonic sentence and optional
@@ -47,19 +51,19 @@ pub fn mnemonic_parse(mnemonic: &str) -> Vec<String> {
 /// Both are NFKD-normalised first, as BIP-39 specifies. The sentence is
 /// otherwise hashed as given, without validation; use
 /// [`mnemonic_to_seed_validated`] to check the words and ignore differences
-/// in whitespace.
-pub fn mnemonic_to_seed(mnemonic: &str, passphrase: &str) -> [u8; 64] {
+/// in whitespace. The seed is wiped when dropped.
+pub fn mnemonic_to_seed(mnemonic: &str, passphrase: &str) -> Zeroizing<[u8; 64]> {
     // NFKD copies of secret text, and the salt holding the passphrase, are
     // wiped when dropped
     let mnemonic = Zeroizing::new(nfkd(mnemonic).into_owned());
     let passphrase = Zeroizing::new(nfkd(passphrase).into_owned());
     let salt = Zeroizing::new(format!("{}{}", BIP39_SALT_PREFIX, *passphrase));
-    let mut seed = [0u8; 64];
+    let mut seed = Zeroizing::new([0u8; 64]);
     pbkdf2::<HmacSha512>(
         mnemonic.as_bytes(),
         salt.as_bytes(),
         BIP39_PBKDF2_ITERATIONS,
-        &mut seed,
+        &mut *seed,
     )
     .expect("HMAC can take key of any size");
     seed
@@ -74,10 +78,10 @@ pub fn mnemonic_to_seed_validated(
     mnemonic: &str,
     passphrase: &str,
     word_list: &[String],
-) -> Result<[u8; 64], ChainGangError> {
+) -> Result<Zeroizing<[u8; 64]>, ChainGangError> {
     // The words, the entropy they decode to and the sentence rebuilt from
     // them are wiped when dropped
-    let words = Zeroizing::new(mnemonic_parse(mnemonic));
+    let words = mnemonic_parse(mnemonic);
     mnemonic_decode_zeroizing(&words, word_list)?;
     Ok(mnemonic_to_seed(
         &Zeroizing::new(words.join(" ")),
@@ -133,8 +137,11 @@ fn load_wordlist_internal(bytes: &[u8]) -> Vec<String> {
 /// `data` must be 16, 20, 24, 28 or 32 bytes (128 to 256 bits in steps of
 /// 32), giving 12, 15, 18, 21 or 24 words, and `word_list` must have 2048
 /// words. Other lengths are rejected rather than encoded: their words would
-/// not decode back to the same data (#283).
-pub fn mnemonic_encode(data: &[u8], word_list: &[String]) -> Result<Vec<String>, ChainGangError> {
+/// not decode back to the same data (#283). The words are wiped when dropped.
+pub fn mnemonic_encode(
+    data: &[u8],
+    word_list: &[String],
+) -> Result<Zeroizing<Vec<String>>, ChainGangError> {
     if !BIP39_ENTROPY_LENGTHS.contains(&data.len()) {
         return Err(ChainGangError::BadArgument(format!(
             "Entropy is {} bytes; BIP-39 allows 16, 20, 24, 28 or 32",
@@ -153,9 +160,13 @@ pub fn mnemonic_encode(data: &[u8], word_list: &[String]) -> Result<Vec<String>,
     // number of 11-bit words.
     let mut bits = Bits::from_slice(data, data.len() * 8);
     bits.append(&Bits::from_slice(hash.as_ref(), data.len() / 4));
-    Ok((0..bits.len / 11)
-        .map(|i| word_list[bits.extract(i * 11, 11) as usize].clone())
-        .collect())
+    let words = Zeroizing::new(
+        (0..bits.len / 11)
+            .map(|i| word_list[bits.extract(i * 11, 11) as usize].clone())
+            .collect(),
+    );
+    bits.data.zeroize();
+    Ok(words)
 }
 
 /// Decodes a mnemonic into data using BIP-39.
@@ -163,11 +174,12 @@ pub fn mnemonic_encode(data: &[u8], word_list: &[String]) -> Result<Vec<String>,
 /// The mnemonic must have 12, 15, 18, 21 or 24 words and `word_list` must
 /// have 2048 words. Each word is NFKD-normalised before it is looked up, so
 /// `word_list` must be in NFKD, as the lists from [`load_wordlist`] are.
+/// The entropy is wiped when dropped.
 pub fn mnemonic_decode(
     mnemonic: &[String],
     word_list: &[String],
-) -> Result<Vec<u8>, ChainGangError> {
-    mnemonic_decode_zeroizing(mnemonic, word_list).map(|data| data.to_vec())
+) -> Result<Zeroizing<Vec<u8>>, ChainGangError> {
+    mnemonic_decode_zeroizing(mnemonic, word_list)
 }
 
 /// [`mnemonic_decode`], with the entropy, and the bits it is built in, wiped
@@ -278,7 +290,7 @@ mod tests {
         }
         let wordlist = load_wordlist(Wordlist::English);
         assert!(
-            mnemonic_decode(&mnemonic_encode(&data, &wordlist).unwrap(), &wordlist).unwrap()
+            *mnemonic_decode(&mnemonic_encode(&data, &wordlist).unwrap(), &wordlist).unwrap()
                 == data
         );
     }

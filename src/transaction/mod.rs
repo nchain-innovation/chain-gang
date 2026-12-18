@@ -70,7 +70,10 @@ fn encode_signature(signature: Signature, sighash_type: u8) -> Vec<u8> {
 ///
 /// # Errors
 ///
-/// Returns [`ChainGangError::BadArgument`] for the reserved sentinel digest.
+/// Returns [`ChainGangError::BadArgument`] for the reserved sentinel digest,
+/// and `BadArgument("invalid private key")` for a private key that is zero
+/// or not below the curve order. Before 0.16.0 an invalid key gave
+/// [`ChainGangError::K256EcdsaError`].
 pub fn generate_signature(
     private_key: &[u8; 32],
     sighash: &Hash256,

@@ -8,7 +8,6 @@ use crate::wallet::extended_key::{
 };
 use crate::wallet::mnemonic::mnemonic_to_seed_validated;
 use crate::wallet::wallet::Wallet;
-use zeroize::Zeroizing;
 
 /// BSV mainnet coin type per SLIP-44.
 pub const BSV_COIN_TYPE: u32 = 236;
@@ -66,8 +65,8 @@ impl HdWallet {
         passphrase: &str,
         word_list: &[String],
     ) -> Result<Self, ChainGangError> {
-        let seed = Zeroizing::new(mnemonic_to_seed_validated(mnemonic, passphrase, word_list)?);
-        Self::from_seed(network, &*seed)
+        let seed = mnemonic_to_seed_validated(mnemonic, passphrase, word_list)?;
+        Self::from_seed(network, &seed[..])
     }
 
     /// Master extended private key (`m`).
@@ -204,7 +203,7 @@ mod tests {
         let wordlist = crate::wallet::load_wordlist(crate::wallet::Wordlist::English);
         let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let seed = crate::wallet::mnemonic_to_seed_validated(mnemonic, "", &wordlist).unwrap();
-        let from_seed = HdWallet::from_seed(Network::BSV_Mainnet, &seed).unwrap();
+        let from_seed = HdWallet::from_seed(Network::BSV_Mainnet, &seed[..]).unwrap();
         let from_mnemonic =
             HdWallet::from_mnemonic(Network::BSV_Mainnet, mnemonic, "", &wordlist).unwrap();
         assert_eq!(from_seed.master(), from_mnemonic.master());

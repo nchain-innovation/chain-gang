@@ -3,9 +3,10 @@ use crate::messages::message::Payload;
 use crate::messages::{OutPoint, TxIn, TxOut, COINBASE_OUTPOINT_HASH, COINBASE_OUTPOINT_INDEX};
 use crate::network::Network;
 use crate::script::{
-    eval_p2sh, eval_two_phase, eval_unlock_then_lock, is_push_only, op_codes,
-    uses_relaxed_malleability, ContextualTransactionChecker, TransactionChecker, CONSENSUS_ONLY,
-    DISCOURAGE_UPGRADABLE_NOPS, EXPLICIT_UPGRADABLE_NOPS_POLICY, NO_FLAGS, PREGENESIS_RULES,
+    check_final_stack, eval_p2sh, eval_two_phase, eval_unlock_then_lock, is_push_only, op_codes,
+    stopped_at_break, two_phase_stacks, uses_relaxed_malleability, ContextualTransactionChecker,
+    Stack, TransactionChecker, CONSENSUS_ONLY, DISCOURAGE_UPGRADABLE_NOPS,
+    EXPLICIT_UPGRADABLE_NOPS_POLICY, NO_FLAGS, PREGENESIS_RULES,
 };
 use crate::transaction::sighash::SigHashCache;
 use crate::util::{bounded_capacity, sha256d, var_int, ChainGangError, Hash256, Serializable};
@@ -434,49 +435,17 @@ impl Tx {
                 // post-Genesis UTXOs use the current era. Explicit API avoids it.
                 !pregenesis_utxo && active
             };
-            let inner = TransactionChecker {
-                tx: self,
-                sig_hash_cache: &mut sighash_cache,
+            let mut tx_checker = self.input_checker(
                 input,
-                satoshis: tx_out.satoshis,
+                tx_out.satoshis,
+                &mut sighash_cache,
                 require_sighash_forkid,
-                // The inner checker uses this override for low-S policy.
-                // The outer checker exposes the actual signed version to opcodes.
-                script_tx_version: Some(if uses_relaxed_malleability(script_version) {
-                    script_version
-                } else {
-                    1
-                }),
-            };
-            let mut tx_checker = ContextualTransactionChecker {
-                inner,
+                script_version,
                 active,
                 post_chronicle_utxo,
-                number_policy_limit,
-                stack_memory_policy_limit: explicit_context
-                    .and_then(|ctx| ctx.stack_memory_policy_limit),
-                stack_memory_consensus_limit: explicit_context
-                    .and_then(|ctx| ctx.stack_memory_consensus_limit),
-                script_size_policy_limit: explicit_context
-                    .and_then(|ctx| ctx.script_size_policy_limit),
-            };
-
-            let era_flags = if pregenesis_utxo {
-                PREGENESIS_RULES
-            } else {
-                NO_FLAGS
-            };
-            let mut flags = if consensus_only {
-                era_flags | CONSENSUS_ONLY
-            } else {
-                era_flags
-            };
-            // Transaction validation always settles the NOP policy, so the
-            // interpreter never falls back to its own default here.
-            flags |= EXPLICIT_UPGRADABLE_NOPS_POLICY;
-            if discourage_upgradable_nops {
-                flags |= DISCOURAGE_UPGRADABLE_NOPS;
-            }
+                explicit_context,
+            );
+            let flags = input_flags(pregenesis_utxo, consensus_only, discourage_upgradable_nops);
 
             if p2sh_spend {
                 // Once active, BIP-16 gives a pre-Genesis P2SH output its
@@ -516,6 +485,113 @@ impl Tx {
         }
 
         Ok(())
+    }
+
+    /// Evaluates input `input`'s scripts as [`Tx::validate`] does, given the
+    /// output it spends, and returns what they leave on the stacks.
+    ///
+    /// This is the script part of [`Tx::validate`], one input at a time, for
+    /// inspecting a spend: the same checker, so each `OP_CHECKSIG` hashes the
+    /// transaction for its own signature's sighash type, the same flags (the
+    /// policy rules, Genesis and Chronicle active, `SIGHASH_FORKID`
+    /// required), the push-only rule, and two-phase evaluation. Values,
+    /// locktimes and the other transaction checks are not made.
+    ///
+    /// The locking script stops at byte offset `break_at`, if given. Script
+    /// errors are returned as errors; the final-stack checks are not, but are
+    /// reported in [`InputEvaluation::final_stack`].
+    pub fn eval_input(
+        &self,
+        input: usize,
+        prev_out: &TxOut,
+        break_at: Option<usize>,
+    ) -> Result<InputEvaluation, ChainGangError> {
+        let Some(tx_in) = self.inputs.get(input) else {
+            return Err(ChainGangError::BadArgument(format!(
+                "input {input} of a transaction with {} inputs",
+                self.inputs.len()
+            )));
+        };
+        if self.coinbase() {
+            return Err(ChainGangError::BadArgument(
+                "a coinbase input has no output to spend".to_string(),
+            ));
+        }
+        // Tx::validate's choices: ValidationEra::AssumeActive, Genesis rules,
+        // policy mode, an output made after Chronicle and not P2SH-spent.
+        let script_version = self.version;
+        if push_only_required(true, false, script_version) && !is_push_only(&tx_in.unlock_script.0)
+        {
+            return Err(ChainGangError::BadData(
+                "Unlock script must be push-only".to_string(),
+            ));
+        }
+        let mut sighash_cache = SigHashCache::new();
+        let mut checker = self.input_checker(
+            input,
+            prev_out.satoshis,
+            &mut sighash_cache,
+            true,
+            script_version,
+            true,
+            true,
+            None,
+        );
+        let flags = input_flags(false, false, true);
+        let lock = &prev_out.lock_script.0;
+        let (stack, alt_stack, stopped_at) =
+            two_phase_stacks(&tx_in.unlock_script.0, lock, &mut checker, flags, break_at)?;
+        let final_stack = if stopped_at_break(stopped_at, break_at, lock.len()) {
+            None
+        } else {
+            Some(check_final_stack(&stack, &checker, flags))
+        };
+        Ok(InputEvaluation {
+            stack,
+            alt_stack,
+            stopped_at,
+            final_stack,
+        })
+    }
+
+    /// The checker the validate functions evaluate input `input` with.
+    #[allow(clippy::too_many_arguments)]
+    fn input_checker<'a>(
+        &'a self,
+        input: usize,
+        satoshis: i64,
+        sig_hash_cache: &'a mut SigHashCache,
+        require_sighash_forkid: bool,
+        script_version: u32,
+        active: bool,
+        post_chronicle_utxo: bool,
+        explicit_context: Option<&ChronicleValidationContext<'_>>,
+    ) -> ContextualTransactionChecker<'a> {
+        let inner = TransactionChecker {
+            tx: self,
+            sig_hash_cache,
+            input,
+            satoshis,
+            require_sighash_forkid,
+            // The inner checker uses this override for low-S policy.
+            // The outer checker exposes the actual signed version to opcodes.
+            script_tx_version: Some(if uses_relaxed_malleability(script_version) {
+                script_version
+            } else {
+                1
+            }),
+        };
+        ContextualTransactionChecker {
+            inner,
+            active,
+            post_chronicle_utxo,
+            number_policy_limit: explicit_context.and_then(|ctx| ctx.script_num_policy_limit),
+            stack_memory_policy_limit: explicit_context
+                .and_then(|ctx| ctx.stack_memory_policy_limit),
+            stack_memory_consensus_limit: explicit_context
+                .and_then(|ctx| ctx.stack_memory_consensus_limit),
+            script_size_policy_limit: explicit_context.and_then(|ctx| ctx.script_size_policy_limit),
+        }
     }
 
     /// Returns whether the transaction is the block reward
@@ -624,6 +700,48 @@ impl fmt::Debug for Tx {
             .field("lock_time", &self.lock_time)
             .finish()
     }
+}
+
+/// What [`Tx::eval_input`] leaves after evaluating an input's scripts
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct InputEvaluation {
+    /// The main stack
+    pub stack: Stack,
+    /// The alt stack, as the locking script left it
+    pub alt_stack: Stack,
+    /// Where in the locking script evaluation stopped, when it was given a
+    /// `break_at`
+    pub stopped_at: Option<usize>,
+    /// The final-stack checks [`Tx::validate`] makes: not empty, true on top
+    /// and, for a version 1 transaction, nothing else on the stack. `None`
+    /// when evaluation stopped before the end of the locking script.
+    pub final_stack: Option<Result<(), ChainGangError>>,
+}
+
+/// The script flags the validate functions evaluate an input with
+fn input_flags(
+    pregenesis_utxo: bool,
+    consensus_only: bool,
+    discourage_upgradable_nops: bool,
+) -> u32 {
+    let era_flags = if pregenesis_utxo {
+        PREGENESIS_RULES
+    } else {
+        NO_FLAGS
+    };
+    let mut flags = if consensus_only {
+        era_flags | CONSENSUS_ONLY
+    } else {
+        era_flags
+    };
+    // Transaction validation always settles the NOP policy, so the
+    // interpreter never falls back to its own default here.
+    flags |= EXPLICIT_UPGRADABLE_NOPS_POLICY;
+    if discourage_upgradable_nops {
+        flags |= DISCOURAGE_UPGRADABLE_NOPS;
+    }
+    flags
 }
 
 /// Whether an input's unlocking script must be push-only, as the node's
@@ -1465,5 +1583,479 @@ mod tests {
         // ... and it round-trips back to an identical Tx.
         let decoded: Tx = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, tx);
+    }
+
+    /// `Tx::eval_input` (#29): one input's scripts, as `Tx::validate` runs them
+    mod eval_input {
+        use super::*;
+        use crate::script::{ZChecker, NO_FLAGS};
+        use crate::transaction::generate_signature;
+        use crate::transaction::sighash::{
+            sighash, SigHashCache, SIGHASH_ALL, SIGHASH_FORKID, SIGHASH_SINGLE,
+        };
+        use k256::ecdsa::SigningKey;
+
+        const KEY: [u8; 32] = [41; 32];
+        const ALL: u8 = SIGHASH_ALL | SIGHASH_FORKID;
+        const SINGLE: u8 = SIGHASH_SINGLE | SIGHASH_FORKID;
+        const AMOUNT: i64 = 1000;
+
+        fn outpoint() -> OutPoint {
+            OutPoint {
+                hash: Hash256([9; 32]),
+                index: 0,
+            }
+        }
+
+        /// `<pk> OP_CHECKSIGVERIFY <pk> OP_CHECKSIG`: two signatures by one key
+        fn two_sig_lock() -> Script {
+            let pubkey = SigningKey::from_slice(&KEY)
+                .unwrap()
+                .verifying_key()
+                .to_sec1_bytes()
+                .to_vec();
+            let mut lock = Script::new();
+            lock.append_data(&pubkey);
+            lock.append(op_codes::OP_CHECKSIGVERIFY);
+            lock.append_data(&pubkey);
+            lock.append(op_codes::OP_CHECKSIG);
+            lock
+        }
+
+        fn prev_out() -> TxOut {
+            TxOut {
+                satoshis: AMOUNT,
+                lock_script: two_sig_lock(),
+            }
+        }
+
+        fn unsigned(version: u32) -> Tx {
+            Tx {
+                version,
+                inputs: vec![TxIn {
+                    prev_output: outpoint(),
+                    unlock_script: Script::new(),
+                    sequence: 0xffffffff,
+                }],
+                outputs: vec![
+                    TxOut {
+                        satoshis: 600,
+                        lock_script: Script(vec![op_codes::OP_1]),
+                    },
+                    TxOut {
+                        satoshis: 300,
+                        lock_script: Script(vec![op_codes::OP_2]),
+                    },
+                ],
+                lock_time: 0,
+            }
+        }
+
+        fn digest(tx: &Tx, sighash_type: u8) -> Hash256 {
+            sighash(
+                tx,
+                0,
+                &two_sig_lock().0,
+                AMOUNT,
+                sighash_type,
+                &mut SigHashCache::new(),
+            )
+            .unwrap()
+        }
+
+        /// `tx` with an unlocking script of `extra` pushes, then a
+        /// SINGLE|FORKID signature for the OP_CHECKSIG and an ALL|FORKID one
+        /// for the OP_CHECKSIGVERIFY, which runs first.
+        fn signed(version: u32, extra: &[&[u8]]) -> Tx {
+            let mut tx = unsigned(version);
+            let all = generate_signature(&KEY, &digest(&tx, ALL), ALL).unwrap();
+            let single = generate_signature(&KEY, &digest(&tx, SINGLE), SINGLE).unwrap();
+            let mut unlock = Script::new();
+            for data in extra {
+                unlock.append_data(data);
+            }
+            unlock.append_data(&single);
+            unlock.append_data(&all);
+            tx.inputs[0].unlock_script = unlock;
+            tx
+        }
+
+        fn validate(tx: &Tx) -> Result<(), ChainGangError> {
+            let mut utxos = LinkedHashMap::new();
+            utxos.insert(outpoint(), prev_out());
+            tx.validate(true, true, &utxos, &HashSet::new())
+        }
+
+        /// What `Tx::validate` says, from `eval_input`: a script error, or
+        /// the final-stack checks
+        fn verdict(tx: &Tx) -> Result<(), ChainGangError> {
+            let evaluation = tx.eval_input(0, &prev_out(), None)?;
+            assert_eq!(evaluation.stopped_at, None);
+            evaluation.final_stack.expect("ran to the end")
+        }
+
+        fn agree(tx: &Tx) -> bool {
+            let ours = verdict(tx);
+            let validate = validate(tx);
+            assert_eq!(
+                ours.is_ok(),
+                validate.is_ok(),
+                "eval_input {ours:?}, validate {validate:?}"
+            );
+            ours.is_ok()
+        }
+
+        #[test]
+        fn each_checksig_hashes_for_its_own_sighash_type() {
+            let tx = signed(1, &[]);
+            let evaluation = tx.eval_input(0, &prev_out(), None).unwrap();
+            assert_eq!(evaluation.stack, vec![vec![1]]);
+            assert!(evaluation.alt_stack.is_empty());
+            assert!(agree(&tx));
+
+            // One message for every signature, as Context(script, z) gives,
+            // cannot pass: the SINGLE signature is not over the ALL digest.
+            let mut checker = ZChecker {
+                z: digest(&tx, ALL),
+            };
+            let one_z = eval_unlock_then_lock(
+                &tx.inputs[0].unlock_script.0,
+                &two_sig_lock().0,
+                &mut checker,
+                NO_FLAGS,
+            );
+            assert!(one_z.is_err(), "{one_z:?}");
+        }
+
+        #[test]
+        fn a_change_the_signatures_do_not_cover_fails_as_in_validate() {
+            // ALL covers every output; SINGLE only the one at the input's index.
+            let mut tx = signed(1, &[]);
+            tx.outputs[1].satoshis -= 1;
+            assert!(!agree(&tx));
+            let mut tx = signed(1, &[]);
+            tx.outputs[0].satoshis -= 1;
+            assert!(!agree(&tx));
+        }
+
+        #[test]
+        fn version_2_runs_two_phase_without_the_clean_stack_rule() {
+            // An extra item under the result breaks the clean-stack rule,
+            // which a version 1 transaction is held to and version 2 is not.
+            let tx = signed(1, &[&[7, 7]]);
+            let result = verdict(&tx);
+            assert!(matches!(&result, Err(e) if e.to_string().contains("Clean stack")));
+            assert!(!agree(&tx));
+
+            let tx = signed(2, &[&[7, 7]]);
+            let evaluation = tx.eval_input(0, &prev_out(), None).unwrap();
+            assert_eq!(evaluation.stack, vec![vec![7, 7], vec![1]]);
+            assert!(agree(&tx));
+        }
+
+        #[test]
+        fn break_at_stops_in_the_locking_script() {
+            let tx = signed(1, &[]);
+            // Before the locking script: what the unlocking script left
+            let start = tx.eval_input(0, &prev_out(), Some(0)).unwrap();
+            assert_eq!(start.stopped_at, Some(0));
+            assert_eq!(start.stack.len(), 2);
+            assert!(start.final_stack.is_none());
+            // After <pk> OP_CHECKSIGVERIFY: the SINGLE signature is left
+            let after_first = 35;
+            let mid = tx.eval_input(0, &prev_out(), Some(after_first)).unwrap();
+            assert_eq!(mid.stopped_at, Some(after_first));
+            assert_eq!(mid.stack, start.stack[..1].to_vec());
+            assert!(mid.final_stack.is_none());
+            // A break at or past the end runs it all
+            let lock_len = two_sig_lock().0.len();
+            let end = tx.eval_input(0, &prev_out(), Some(lock_len)).unwrap();
+            assert_eq!(end.stopped_at, Some(lock_len));
+            assert!(matches!(end.final_stack, Some(Ok(()))));
+        }
+
+        /// A post-Genesis OP_RETURN ends the locking script early. With a
+        /// break past it, that is the end, not a stop, so the final stack is
+        /// checked as validate checks it (#337 review).
+        #[test]
+        fn a_break_past_an_op_return_runs_to_the_end() {
+            let tx = Tx {
+                inputs: vec![TxIn {
+                    prev_output: outpoint(),
+                    unlock_script: Script::new(),
+                    sequence: 0xffffffff,
+                }],
+                ..unsigned(1)
+            };
+            let spends = |lock: Vec<u8>| TxOut {
+                satoshis: AMOUNT,
+                lock_script: Script(lock),
+            };
+            // OP_1 OP_RETURN <07>: passes; OP_0 OP_RETURN: fails
+            let pass = spends(vec![op_codes::OP_1, op_codes::OP_RETURN, 1, 7]);
+            let fail = spends(vec![op_codes::OP_0, op_codes::OP_RETURN, 1, 7]);
+            for break_at in [None, Some(2), Some(4), Some(100)] {
+                let e = tx.eval_input(0, &pass, break_at).unwrap();
+                assert!(matches!(e.final_stack, Some(Ok(()))), "{break_at:?}: {e:?}");
+                let e = tx.eval_input(0, &fail, break_at).unwrap();
+                assert!(matches!(e.final_stack, Some(Err(_))), "{break_at:?}: {e:?}");
+            }
+            // A break at or before the OP_RETURN stops there
+            for break_at in [0, 1] {
+                let e = tx.eval_input(0, &pass, Some(break_at)).unwrap();
+                assert_eq!(e.stopped_at, Some(break_at));
+                assert!(e.final_stack.is_none(), "{break_at}");
+            }
+        }
+
+        #[test]
+        fn a_non_push_unlocking_script_is_rejected_as_in_validate() {
+            let mut tx = signed(1, &[]);
+            tx.inputs[0].unlock_script.append(op_codes::OP_NOP);
+            assert!(tx.eval_input(0, &prev_out(), None).is_err());
+            assert!(validate(&tx).is_err());
+        }
+
+        /// `OP_2 OP_EQUAL`, and a transaction whose input 1 pushes 2 and
+        /// input 0 pushes 3
+        fn two_inputs() -> (Tx, TxOut) {
+            let prev_out = TxOut {
+                satoshis: AMOUNT,
+                lock_script: Script(vec![op_codes::OP_2, op_codes::OP_EQUAL]),
+            };
+            let mut tx = unsigned(1);
+            tx.inputs[0].unlock_script = Script(vec![op_codes::OP_3]);
+            tx.inputs.push(TxIn {
+                prev_output: OutPoint {
+                    hash: Hash256([9; 32]),
+                    index: 1,
+                },
+                unlock_script: Script(vec![op_codes::OP_2]),
+                sequence: 0xffffffff,
+            });
+            (tx, prev_out)
+        }
+
+        #[test]
+        fn evaluates_the_input_it_is_given() {
+            let (tx, prev_out) = two_inputs();
+            let passes = |input| {
+                let evaluation = tx.eval_input(input, &prev_out, None).unwrap();
+                matches!(evaluation.final_stack, Some(Ok(())))
+            };
+            assert!(passes(1));
+            assert!(!passes(0));
+        }
+
+        #[test]
+        fn input_out_of_range_and_coinbase_are_errors() {
+            let (tx, prev_out) = two_inputs();
+            assert!(tx.eval_input(2, &prev_out, None).is_err());
+            // Input 1 alone, whose script passes, spending the coinbase outpoint
+            let mut coinbase = tx.clone();
+            coinbase.inputs.remove(0);
+            coinbase.inputs[0].prev_output = OutPoint {
+                hash: COINBASE_OUTPOINT_HASH,
+                index: COINBASE_OUTPOINT_INDEX,
+            };
+            assert!(coinbase.coinbase());
+            assert!(coinbase.eval_input(0, &prev_out, None).is_err());
+        }
+
+        /// `<pk> OP_CHECKSIG` for `KEY`
+        fn checksig_lock() -> Script {
+            let mut lock = two_sig_lock();
+            // <pk> is 34 bytes; keep the second `<pk> OP_CHECKSIG`
+            lock.0.drain(..35);
+            lock
+        }
+
+        /// `tx` with input `input` spending `lock`, signed with `sighash_type`
+        fn sign_input(tx: &mut Tx, input: usize, lock: &Script, sighash_type: u8) {
+            let digest = sighash(
+                tx,
+                input,
+                &lock.0,
+                AMOUNT,
+                sighash_type,
+                &mut SigHashCache::new(),
+            )
+            .unwrap();
+            let sig = generate_signature(&KEY, &digest, sighash_type).unwrap();
+            let mut unlock = Script::new();
+            unlock.append_data(&sig);
+            tx.inputs[input].unlock_script = unlock;
+        }
+
+        fn passes(tx: &Tx, input: usize, prev_out: &TxOut) -> bool {
+            match tx.eval_input(input, prev_out, None) {
+                Ok(evaluation) => matches!(evaluation.final_stack, Some(Ok(()))),
+                Err(_) => false,
+            }
+        }
+
+        fn spends(lock: Script) -> TxOut {
+            TxOut {
+                satoshis: AMOUNT,
+                lock_script: lock,
+            }
+        }
+
+        /// The checker hashes the input being evaluated: a SINGLE signature
+        /// for input 1 commits to input 1's outpoint and output 1, so it
+        /// fails when checked as input 0's (#337 review).
+        #[test]
+        fn a_signature_on_input_1_is_checked_against_input_1() {
+            let (mut tx, _) = two_inputs();
+            let prev_out = spends(checksig_lock());
+            sign_input(&mut tx, 1, &prev_out.lock_script, SINGLE);
+            assert!(passes(&tx, 1, &prev_out));
+            // The same unlocking script on input 0 is not a signature for it
+            tx.inputs[0].unlock_script = tx.inputs[1].unlock_script.clone();
+            assert!(!passes(&tx, 0, &prev_out));
+        }
+
+        /// Policy requires SIGHASH_FORKID, as `Tx::validate` does: a valid
+        /// legacy signature fails (#337 review).
+        #[test]
+        fn a_signature_without_forkid_is_rejected() {
+            let mut tx = unsigned(1);
+            let prev_out = spends(checksig_lock());
+            sign_input(&mut tx, 0, &prev_out.lock_script, SIGHASH_ALL);
+            assert!(!passes(&tx, 0, &prev_out));
+            sign_input(&mut tx, 0, &prev_out.lock_script, ALL);
+            assert!(passes(&tx, 0, &prev_out));
+        }
+
+        /// A version 2 transaction may have a non-push unlocking script once
+        /// Chronicle is active; version 1 may not (#337 review).
+        #[test]
+        fn version_2_relaxes_the_push_only_rule() {
+            let prev_out = spends(Script(vec![op_codes::OP_5, op_codes::OP_EQUAL]));
+            let unlock = Script(vec![op_codes::OP_2, op_codes::OP_3, op_codes::OP_ADD]);
+            for (version, ok) in [(1, false), (2, true)] {
+                let mut tx = unsigned(version);
+                tx.inputs[0].unlock_script = unlock.clone();
+                assert_eq!(passes(&tx, 0, &prev_out), ok, "version {version}");
+            }
+        }
+
+        /// The output spent was made after Chronicle, so a restored opcode
+        /// runs (#337 review).
+        #[test]
+        fn a_restored_opcode_runs() {
+            let tx = unsigned(1);
+            let lock = Script(vec![
+                op_codes::OP_2,
+                op_codes::OP_2MUL,
+                op_codes::OP_4,
+                op_codes::OP_EQUAL,
+            ]);
+            assert!(passes(&tx, 0, &spends(lock)));
+        }
+
+        /// Policy rejects upgradable NOPs, as `Tx::validate` does (#337
+        /// review).
+        #[test]
+        fn an_upgradable_nop_is_rejected() {
+            let tx = unsigned(1);
+            assert!(passes(&tx, 0, &spends(Script(vec![op_codes::OP_1]))));
+            let lock = Script(vec![op_codes::OP_1, op_codes::OP_NOP1]);
+            assert!(tx.eval_input(0, &spends(lock), None).is_err());
+        }
+
+        /// Policy mode limits a script to the node's default 500,000 bytes,
+        /// as `Tx::validate` does (#327, #337 review).
+        #[test]
+        fn a_script_over_the_policy_size_limit_fails() {
+            let tx = unsigned(1);
+            // OP_1 <data> OP_DROP of `size` bytes: OP_PUSHDATA4 takes 5
+            let lock = |size: usize| {
+                let mut lock = Script(vec![op_codes::OP_1]);
+                lock.append_data(&vec![7; size - 7]);
+                lock.append(op_codes::OP_DROP);
+                assert_eq!(lock.0.len(), size);
+                spends(lock)
+            };
+            assert!(passes(&tx, 0, &lock(500_000)));
+            let over = tx.eval_input(0, &lock(500_001), None);
+            assert!(over.is_err(), "{over:?}");
+        }
+    }
+
+    /// Before Chronicle, a version 2 transaction is held to LOW_S as version
+    /// 1 is; after it, a high-S signature passes (#337 review).
+    ///
+    /// Two checks reject it, and either alone is enough: the interpreter's
+    /// LOW_S check, and the checker's own, as `validate_with_context` gives
+    /// it script version 1 before Chronicle, not the transaction's.
+    #[test]
+    fn a_high_s_signature_fails_before_chronicle_whatever_the_version() {
+        use crate::chronicle::CHRONICLE_ACTIVATION_MAINNET;
+        use crate::transaction::sighash::{sighash, SIGHASH_ALL, SIGHASH_FORKID};
+        use k256::ecdsa::signature::hazmat::PrehashSigner;
+        use k256::ecdsa::signature::SignatureEncoding;
+        use k256::ecdsa::{Signature, SigningKey};
+
+        let key = SigningKey::from_slice(&[41; 32]).unwrap();
+        let pubkey = key.verifying_key().to_sec1_bytes().to_vec();
+        let mut lock = Script::new();
+        lock.append_data(&pubkey);
+        lock.append(op_codes::OP_CHECKSIG);
+        let outpoint = OutPoint {
+            hash: Hash256([6; 32]),
+            index: 0,
+        };
+        let mut utxos = LinkedHashMap::new();
+        utxos.insert(
+            outpoint.clone(),
+            TxOut {
+                satoshis: 100,
+                lock_script: lock.clone(),
+            },
+        );
+        let sighash_type = SIGHASH_ALL | SIGHASH_FORKID;
+        let mut tx = Tx {
+            version: 2,
+            inputs: vec![TxIn {
+                prev_output: outpoint,
+                unlock_script: Script::new(),
+                sequence: 0xffffffff,
+            }],
+            outputs: vec![TxOut {
+                satoshis: 90,
+                lock_script: Script(vec![op_codes::OP_1]),
+            }],
+            lock_time: 0,
+        };
+        let digest = sighash(&tx, 0, &lock.0, 100, sighash_type, &mut SigHashCache::new()).unwrap();
+        let low: Signature = key.sign_prehash(&digest.0).unwrap();
+        let high = crate::test_util::flip_to_high_s(&low);
+
+        let encode = |sig: Signature| {
+            let mut der = sig.to_der().to_vec();
+            der.push(sighash_type);
+            der
+        };
+        let at = |tx: &Tx, height| {
+            tx.validate_at_height(
+                true,
+                true,
+                &utxos,
+                &HashSet::new(),
+                height,
+                Network::BSV_Mainnet,
+            )
+        };
+        let mut unlock = Script::new();
+        unlock.append_data(&encode(high));
+        tx.inputs[0].unlock_script = unlock;
+        assert!(at(&tx, CHRONICLE_ACTIVATION_MAINNET).is_ok());
+        assert!(at(&tx, CHRONICLE_ACTIVATION_MAINNET - 1).is_err());
+
+        let mut unlock = Script::new();
+        unlock.append_data(&encode(low));
+        tx.inputs[0].unlock_script = unlock;
+        assert!(at(&tx, CHRONICLE_ACTIVATION_MAINNET - 1).is_ok());
     }
 }

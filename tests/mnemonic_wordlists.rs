@@ -31,7 +31,7 @@ fn assert_every_word_decodes_to_its_index(name: &str, list: &[String]) {
         assert_eq!(&words[0], word, "{name}: encode put the wrong word first");
         let decoded = mnemonic_decode(&words, list)
             .unwrap_or_else(|e| panic!("{name}: word {index} ({word:?}) failed: {e:?}"));
-        assert_eq!(decoded, entropy, "{name}: word {index} decoded wrongly");
+        assert_eq!(*decoded, entropy, "{name}: word {index} decoded wrongly");
     }
 }
 
@@ -63,7 +63,7 @@ fn generated_mnemonics_round_trip_in_every_language() {
                 let words = mnemonic_encode(&entropy, &list).unwrap();
                 let decoded = mnemonic_decode(&words, &list)
                     .unwrap_or_else(|e| panic!("{name}, {len} bytes: {e:?}"));
-                assert_eq!(decoded, entropy, "{name}, {len} bytes");
+                assert_eq!(*decoded, entropy, "{name}, {len} bytes");
             }
         }
     }
