@@ -94,21 +94,38 @@ The `Context` class is the environment in which bitcoin scripts are executed. Fo
 
 Context has the following properties:
 * `cmds` - the commands to execute
-* `ip_start` - the byte offset of where to start executing the script from (optional)
-* `ip_limit` - the number of commands to execute before stopping (optional)
+* `ip_start` - the byte offset of where to start executing the script from (optional). Not supported with two-phase evaluation or a transaction, where `evaluate_core()` raises `ValueError`
+* `ip_limit` - the byte offset in the script at which to stop executing (optional). 0 or `None` means no limit, except with a transaction, where 0 stops before the locking script. With two-phase evaluation (`lock_script` and `tx_version > 1`) or a transaction, it is an offset into the locking script, and the unlocking script always runs in full; stopped before the end of the locking script, `evaluate()` returns false, as the script has not been checked. A post-Genesis `OP_RETURN` before the limit ends the script, and the final stack is checked. `set_ip_limit()` takes the same values
 * `z` - the hash of the transaction
 * `tx_version` - optional transaction version for Chronicle opcodes and rules (optional)
 * `lock_script` - optional lock script for Chronicle two-phase eval when `tx_version > 1` (optional)
+* `tx`, `index`, `prev_tx` - a transaction, the index of one of its inputs and the transaction whose output it spends, to evaluate that input as `Tx.validate` does (optional; see below)
 * `stack` - main data stack
 * `alt_stack` - seconary stack
 
 Context has the following methods:
 
-* `__init__(self, script: Script, ip_start: int = None, ip_limit: int = None, z: bytes = None, tx_version: int = None, lock_script: Script = None)` - constructor
+* `__init__(self, script: Script, ip_start: int = None, ip_limit: int = None, z: bytes = None, tx_version: int = None, lock_script: Script = None, tx: Tx = None, index: int = None, prev_tx: Tx = None)` - constructor
 * `evaluate_core(self, quiet: bool = False) -> bool` - evaluates the script/cmds using the interpreter and returns the stacks (`stack`, `alt_stack`). If `quiet` is true, do not print exceptions
 * `evaluate(self, quiet: bool = False) -> bool` - executes the script and decode stack elements to numbers (`stack`, `alt_stack`). Checks `stack` is true on return. If `quiet` is true, do not print exceptions
 
 When `tx_version > 1` and `lock_script` are set, Chronicle **two-phase** unlock/lock evaluation runs. When `tx_version > 1` alone, Chronicle opcodes and relaxed clean-stack rules apply. Block-height activation is not applied in `Context`; use `Tx.validate_at_height()` for that — see [README.md#chronicle-upgrade](../README.md#chronicle-upgrade) and [Chronicle-Python.md](Chronicle-Python.md).
+
+### Evaluating a transaction input
+
+With `z`, every `OP_CHECKSIG` checks its signature against that one message, so a script whose signatures use different sighash flags cannot pass. `Context(tx=..., index=..., prev_tx=...)` instead evaluates input `index` of `tx`, spending its output in `prev_tx`, exactly as `tx.validate([prev_tx])` does: the unlocking script, then the locking script, with each `OP_CHECKSIG` hashing `tx` for its own signature's sighash type and the amount being spent. `evaluate()` returns true exactly when `Tx.validate` finds the input's scripts valid; it does not check values or locktimes. `ip_limit` stops evaluation at that byte offset of the locking script, after the unlocking script has run, and 0 stops before it; `evaluate_core()` and `get_stack()` then show the stacks there, including inside an `OP_IF` branch, and `evaluate()` returns false, as the input has not been checked. `script`, `z`, `tx_version`, `lock_script` and `ip_start` cannot be given with `tx`, and `set_commands()` and `set_ip_start()` raise `ValueError`.
+
+```python
+from tx_engine import Context
+
+context = Context(tx=spend, index=0, prev_tx=fund)
+assert context.evaluate()
+print(context.get_stack())
+
+# Where the stack is once the unlocking script has run
+context = Context(tx=spend, index=0, prev_tx=fund, ip_limit=0)
+context.evaluate_core()
+```
 
 * `get_stack(self) -> Stack` - Return the `stack` as human readable
 * `get_altstack(self) -> Stack`-  Return the `alt_stack` as human readable

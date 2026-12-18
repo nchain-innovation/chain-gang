@@ -4,16 +4,44 @@
 from typing import Optional, List
 
 from tx_engine.tx_engine import (
+    py_eval_input,
     py_script_eval_pystack,
     py_script_eval_two_phase_pystack,
     Script,
     Stack,
+    Tx,
 )
 from tx_engine.engine.util import decode_num
 
 
 class Context:
     """ This class captures an execution context for the script
+
+    It runs in one of two modes:
+
+    - ``Context(script=..., z=...)``: ``script`` runs, and every
+      ``OP_CHECKSIG`` checks its signature against the one message ``z``.
+    - ``Context(tx=..., index=..., prev_tx=...)``: input ``index`` of ``tx``
+      runs, spending its output in ``prev_tx``, as ``tx.validate([prev_tx])``
+      runs it: the unlocking script, then the locking script, and each
+      ``OP_CHECKSIG`` hashes ``tx`` for its own signature's sighash type, so
+      signatures with different sighash flags can be checked in one script.
+      ``evaluate()`` passes exactly when ``tx.validate`` would find the
+      input's scripts valid. ``ip_limit`` stops evaluation at that byte offset
+      of the locking script, after the unlocking script has run, and 0 stops
+      before it; ``evaluate_core()`` and ``get_stack()`` then show the stacks
+      there, and ``evaluate()`` is False, as the input has not been checked.
+      ``ip_start`` and ``set_commands()`` are not supported.
+
+    ``ip_limit`` is a byte offset into the script. In the first mode, 0 (or
+    None) means no limit; with a transaction, 0 stops before the locking
+    script and None means no limit. With two-phase evaluation
+    (``lock_script`` and ``tx_version > 1``) it is an offset into the
+    locking script, after the unlocking script has run in full, and
+    ``ip_start`` is not supported; stopped before the end of the locking
+    script, ``evaluate()`` is False, as in a transaction context. A
+    post-Genesis ``OP_RETURN`` before the limit ends the script, which is
+    then checked. ``set_ip_limit()`` takes the same values.
     """
     def __init__(
         self,
@@ -23,9 +51,36 @@ class Context:
         z: None | bytes = None,
         tx_version: None | int = None,
         lock_script: None | Script = None,
+        tx: None | Tx = None,
+        index: None | int = None,
+        prev_tx: None | Tx = None,
     ):
         """ Intial setup
         """
+        self.tx: Optional[Tx] = None
+        self.index: Optional[int] = None
+        self.prev_tx: Optional[Tx] = None
+        self._ran_to_end: bool = False
+        self._final_error: Optional[str] = None
+        if tx is not None or index is not None or prev_tx is not None:
+            if tx is None or index is None or prev_tx is None:
+                raise ValueError("a transaction context needs tx, index and prev_tx")
+            mixed = [
+                name for name, value in (
+                    ("script", script),
+                    ("ip_start", ip_start),
+                    ("z", z),
+                    ("tx_version", tx_version),
+                    ("lock_script", lock_script),
+                ) if value is not None
+            ]
+            if mixed:
+                raise ValueError(
+                    f"a transaction context takes its scripts, messages and version from tx and prev_tx, so {', '.join(mixed)} cannot be given"
+                )
+            self.tx = tx
+            self.index = index
+            self.prev_tx = prev_tx
         self.ip_start: Optional[int]
         self.ip_limit: Optional[int]
         self.z: Optional[bytes]
@@ -41,6 +96,9 @@ class Context:
 
         self.ip_start = ip_start if ip_start else None
         self.ip_limit = ip_limit if ip_limit else None
+        if self._uses_tx():
+            # 0 stops before the locking script, after the unlocking script
+            self.ip_limit = ip_limit
         self.z = z if z else None
         self.tx_version = tx_version if tx_version is not None else None
         self.lock_cmds = lock_script.get_commands() if lock_script else None
@@ -48,6 +106,8 @@ class Context:
     def set_commands(self, script: Script) -> None:
         """ Set the commands
         """
+        if self._uses_tx():
+            raise ValueError("a transaction context runs the scripts of tx and prev_tx, so commands cannot be set")
         self.cmds = script.get_commands()
 
     def reset_stacks(self) -> None:
@@ -55,6 +115,9 @@ class Context:
         """
         self.stack = Stack()
         self.alt_stack = Stack()
+
+    def _uses_tx(self) -> bool:
+        return self.tx is not None
 
     def _uses_two_phase(self) -> bool:
         return self.lock_cmds is not None and self.tx_version is not None and self.tx_version > 1
@@ -74,15 +137,28 @@ class Context:
         unlock/lock evaluation. Pass ``tx_version`` for Chronicle opcodes such as OP_VER.
         """
 
+        if self._uses_tx() and self.ip_start is not None:
+            raise ValueError("ip_start is not supported with a transaction context")
+        if not self._uses_tx() and self._uses_two_phase() and self.ip_start is not None:
+            raise ValueError("ip_start is not supported with two-phase evaluation")
+
         try:
-            if self._uses_two_phase():
-                (self.stack, self.alt_stack, finish_loc) = py_script_eval_two_phase_pystack(
+            if self._uses_tx():
+                (self.stack, self.alt_stack, finish_loc, self._ran_to_end, self._final_error) = py_eval_input(
+                    self.tx,
+                    self.index,
+                    self.prev_tx,
+                    self.ip_limit,
+                )
+            elif self._uses_two_phase():
+                (self.stack, self.alt_stack, finish_loc, self._ran_to_end) = py_script_eval_two_phase_pystack(
                     self.cmds,
                     self.lock_cmds,
                     self.tx_version,
                     self.z,
                     None,
                     None,
+                    self.ip_limit,
                 )
             else:
                 (self.stack, self.alt_stack, finish_loc) = py_script_eval_pystack(
@@ -107,13 +183,33 @@ class Context:
         if not self.evaluate_core(quiet):
             return False
 
-        # Partial execution for debugging: skip final-stack policy.
-        if self.ip_limit is not None:
-            if self.stack.size() == 0:
+        if self._uses_tx():
+            # Stopped at ip_limit: the input has not been checked
+            if not self._ran_to_end:
+                if not quiet:
+                    print("script_eval stopped at ip_limit; use evaluate_core() and get_stack() to inspect it")
                 return False
-            if self.get_stack()[0] == [0] or self.get_stack()[0] == []:
+            # Ran to the end: Tx.validate's own final-stack checks
+            if self._final_error is not None:
+                if not quiet:
+                    print(f"script_eval final stack '{self._final_error}'")
                 return False
             return True
+
+        if self._uses_two_phase():
+            # Stopped at ip_limit: the script has not been checked, as with a
+            # transaction. Ran to the end (a limit at or past it, or an
+            # OP_RETURN): the final-stack checks have been made.
+            if not self._ran_to_end:
+                if not quiet:
+                    print("script_eval stopped at ip_limit; use evaluate_core() and get_stack() to inspect it")
+                return False
+            return self._stack_top_is_true()
+
+        # Partial execution for debugging: skip final-stack policy, but the
+        # top of the stack must be true.
+        if self.ip_limit is not None:
+            return self._stack_top_is_true()
 
         if self.tx_version is not None and self.tx_version > 1:
             return self._stack_top_is_true()
@@ -121,18 +217,10 @@ class Context:
         if self.tx_version == 1 and self.stack.size() != 1:
             return False
 
-        if self.stack.size() == 0:
-            return False
-
-        # if the size is 1, then check the top element for either empty or zero
-        if self.stack.size() == 1:
-            # no entry or 0 => false.
-            if self.get_stack() == Stack([[]]) or self.get_stack() == Stack([[0]]):
-                return False
-
-        if self.get_stack()[0] == [0] or self.get_stack()[0] == []:
-            return False
-        return True
+        # The top of the stack must be true, as the interpreter reads it. This
+        # used to compare the bottom item, which is bytes, with the lists [0]
+        # and [], which never matched, so any non-empty stack passed.
+        return self._stack_top_is_true()
 
     def get_stack(self) -> Stack:
         """ Return the data stack as human readable
@@ -148,7 +236,11 @@ class Context:
         return self.stack.get_stack_hex()
 
     def set_ip_start(self, start: int) -> None:
+        if self._uses_tx():
+            raise ValueError("ip_start is not supported with a transaction context")
         self.ip_start = start
 
     def set_ip_limit(self, limit: int) -> None:
-        self.ip_limit = limit
+        # As __init__: 0 means no limit, except with a transaction, where it
+        # stops before the locking script
+        self.ip_limit = limit if limit or self._uses_tx() else None

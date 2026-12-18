@@ -283,5 +283,42 @@ class ScriptTest(unittest.TestCase):
                 Script.parse_string(text)
 
 
+class EvaluateFinalStackTest(unittest.TestCase):
+    """ Context(script).evaluate() with no limit reads the top of the stack as
+        the interpreter casts it to bool: empty, all zeros, or zeros with a
+        final 0x80 (negative zero) are false. It used to compare the bottom
+        item with lists, which never matched, so any non-empty stack passed.
+    """
+
+    @staticmethod
+    def push(data: bytes) -> list[int]:
+        return [len(data)] + list(data)
+
+    def evaluate(self, cmds: list[int], tx_version: int | None = None) -> bool:
+        return Context(script=Script(cmds), tx_version=tx_version).evaluate(quiet=True)
+
+    def test_top_item_decides(self):
+        OP_0, OP_1 = 0x00, 0x51
+        self.assertFalse(self.evaluate([OP_1, OP_0]))
+        self.assertTrue(self.evaluate([OP_0, OP_1]))
+        self.assertTrue(self.evaluate([OP_1]))
+        self.assertFalse(self.evaluate([OP_0]))
+        self.assertFalse(self.evaluate([]))
+
+    def test_false_encodings(self):
+        for data in [b"\x00", b"\x00\x00", b"\x80", b"\x00\x80", b"\x00\x00\x80"]:
+            with self.subTest(data=data.hex()):
+                self.assertFalse(self.evaluate(self.push(data)))
+        for data in [b"\x01", b"\x80\x00", b"\x00\x81", b"\x00\x01\x00"]:
+            with self.subTest(data=data.hex()):
+                self.assertTrue(self.evaluate(self.push(data)))
+
+    def test_version_1_keeps_the_clean_stack_rule(self):
+        OP_0, OP_1 = 0x00, 0x51
+        self.assertTrue(self.evaluate([OP_1], tx_version=1))
+        self.assertFalse(self.evaluate([OP_1, OP_1], tx_version=1))
+        self.assertFalse(self.evaluate([OP_0], tx_version=1))
+
+
 if __name__ == "__main__":
     unittest.main()
