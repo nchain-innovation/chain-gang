@@ -499,7 +499,8 @@ impl Tx {
     ///
     /// The locking script stops at byte offset `break_at`, if given. Script
     /// errors are returned as errors; the final-stack checks are not, but are
-    /// reported in [`InputEvaluation::final_stack`].
+    /// reported in [`InputEvaluation::final_stack`]. So `Ok` does not mean
+    /// the input is valid: [`InputEvaluation::is_valid`] says whether it is.
     pub fn eval_input(
         &self,
         input: usize,
@@ -703,8 +704,13 @@ impl fmt::Debug for Tx {
 }
 
 /// What [`Tx::eval_input`] leaves after evaluating an input's scripts
+///
+/// `eval_input` returns `Ok` when the scripts ran without error, even if
+/// the final stack then fails [`Tx::validate`]'s checks: use
+/// [`InputEvaluation::is_valid`] for the verdict.
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use = "an input whose scripts ran may still fail its final-stack checks; see `is_valid`"]
 pub struct InputEvaluation {
     /// The main stack
     pub stack: Stack,
@@ -717,6 +723,16 @@ pub struct InputEvaluation {
     /// and, for a version 1 transaction, nothing else on the stack. `None`
     /// when evaluation stopped before the end of the locking script.
     pub final_stack: Option<Result<(), ChainGangError>>,
+}
+
+impl InputEvaluation {
+    /// Whether the input is valid as [`Tx::validate`] judges its scripts:
+    /// they ran to the end of the locking script and the final stack passed
+    /// its checks. False when evaluation stopped at `break_at`, as the input
+    /// has not been checked then.
+    pub fn is_valid(&self) -> bool {
+        matches!(self.final_stack, Some(Ok(())))
+    }
 }
 
 /// The script flags the validate functions evaluate an input with
@@ -1806,6 +1822,45 @@ mod tests {
                 assert_eq!(e.stopped_at, Some(break_at));
                 assert!(e.final_stack.is_none(), "{break_at}");
             }
+        }
+
+        /// `eval_input` is `Ok` when the final stack fails; `is_valid` gives
+        /// the verdict, and is false when evaluation stopped early (brad1121's
+        /// review of #337)
+        #[test]
+        fn is_valid_is_the_final_stack_verdict() {
+            let tx = Tx {
+                inputs: vec![TxIn {
+                    prev_output: outpoint(),
+                    unlock_script: Script::new(),
+                    sequence: 0xffffffff,
+                }],
+                ..unsigned(1)
+            };
+            let spends = |lock: Vec<u8>| TxOut {
+                satoshis: AMOUNT,
+                lock_script: Script(lock),
+            };
+            let pass = tx
+                .eval_input(0, &spends(vec![op_codes::OP_1]), None)
+                .unwrap();
+            assert!(pass.is_valid());
+            // The scripts run without error, but leave false on top
+            let fail = tx
+                .eval_input(0, &spends(vec![op_codes::OP_0]), None)
+                .unwrap();
+            assert!(!fail.is_valid());
+            // Two items on a version 1 stack fail the clean-stack check
+            let unclean = tx
+                .eval_input(0, &spends(vec![op_codes::OP_1, op_codes::OP_1]), None)
+                .unwrap();
+            assert!(!unclean.is_valid());
+            // Stopped before the end: not checked, so not valid
+            let stopped = tx
+                .eval_input(0, &spends(vec![op_codes::OP_1]), Some(0))
+                .unwrap();
+            assert!(stopped.final_stack.is_none());
+            assert!(!stopped.is_valid());
         }
 
         #[test]

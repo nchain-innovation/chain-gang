@@ -191,9 +191,46 @@ class ContextTxTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             context.set_ip_start(1)
         self.assertTrue(context.evaluate())
-        # The wrong previous transaction, or input, is an evaluation failure
-        self.assertFalse(Context(tx=spend, index=0, prev_tx=spend).evaluate(quiet=True))
-        self.assertFalse(Context(tx=spend, index=1, prev_tx=fund).evaluate(quiet=True))
+
+    def test_caller_errors_raise(self):
+        # A wrong index, prev_tx or ip_limit is the caller's error, so it
+        # raises rather than reporting a failed script (brad1121's review of
+        # #337). evaluate_core and evaluate both raise
+        fund, spend = self.spend()
+        cases = {
+            "prev_tx is not the spent tx": dict(index=0, prev_tx=spend),
+            "index past the inputs": dict(index=1, prev_tx=fund),
+            "negative index": dict(index=-1, prev_tx=fund),
+            "index not an int": dict(index="0", prev_tx=fund),
+            "index a bool": dict(index=False, prev_tx=fund),
+            "negative ip_limit": dict(index=0, prev_tx=fund, ip_limit=-1),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    Context(tx=spend, **kwargs).evaluate_core(quiet=True)
+                with self.assertRaises(ValueError):
+                    Context(tx=spend, **kwargs).evaluate(quiet=True)
+        # An ip_limit too large for the platform is not a script failure
+        with self.assertRaises(OverflowError):
+            Context(tx=spend, index=0, prev_tx=fund, ip_limit=10**30).evaluate(quiet=True)
+        # The input names an output prev_tx does not have
+        short = Tx(fund.version, fund.tx_ins, [], fund.locktime)
+        bad = spend.copy()
+        bad.tx_ins[0].prev_tx = display_tx_hash(short)
+        with self.assertRaises(ValueError):
+            Context(tx=bad, index=0, prev_tx=short).evaluate(quiet=True)
+
+    def test_a_failing_script_is_still_false(self):
+        # A script that fails is False, not an error: a corrupted signature
+        fund, spend = self.spend()
+        bad = spend.copy()
+        sig = bytearray(bad.tx_ins[0].script_sig.get_commands())
+        sig[10] ^= 1
+        bad.tx_ins[0].script_sig = Script(list(sig))
+        context = Context(tx=bad, index=0, prev_tx=fund)
+        self.assertFalse(context.evaluate_core(quiet=True))
+        self.assertFalse(context.evaluate(quiet=True))
 
 
 if __name__ == "__main__":
