@@ -1,6 +1,8 @@
 """ Test of scripts
 """
 
+import itertools
+import time
 import unittest
 
 from tx_engine import Script, Context, p2pkh_script, hash160
@@ -8,6 +10,7 @@ from tx_engine.engine.op_codes import (
     OP_PUSHDATA4, OP_DUP, OP_HASH160, OP_NOP1, OP_NOP9, OP_NOP10, OP_INVALIDOPCODE,
 )
 from tx_engine.engine.op_code_names import OP_CODE_NAMES
+from tx_engine.engine.util import cast_to_bool, decode_num
 
 
 class ScriptTest(unittest.TestCase):
@@ -312,6 +315,48 @@ class EvaluateFinalStackTest(unittest.TestCase):
         for data in [b"\x01", b"\x80\x00", b"\x00\x81", b"\x00\x01\x00"]:
             with self.subTest(data=data.hex()):
                 self.assertTrue(self.evaluate(self.push(data)))
+
+    @staticmethod
+    def push_any(data: bytes) -> list[int]:
+        """ A push of any size, as OP_PUSHDATA4 """
+        return [OP_PUSHDATA4] + list(len(data).to_bytes(4, "little")) + list(data)
+
+    def test_long_items_are_false_only_if_zero_or_negative_zero(self):
+        zeros = b"\x00" * 100
+        for data in [zeros, zeros + b"\x80"]:
+            with self.subTest(data=data.hex()):
+                self.assertFalse(self.evaluate(self.push_any(data)))
+        # A set bit anywhere but the sign bit of the last byte makes it true
+        for data in [zeros + b"\x81", zeros + b"\x01", zeros + b"\x7f", b"\x01" + zeros, b"\x80" + zeros, zeros + b"\x01" + zeros]:
+            with self.subTest(data=data.hex()):
+                self.assertTrue(self.evaluate(self.push_any(data)))
+
+    def test_cast_to_bool_is_decode_num_not_zero(self):
+        # Every item of 0 to 2 bytes, and every item of 3 to 6 bytes made of
+        # the bytes that matter: zero, one, the top bit of a number, and all ones
+        items = [b""]
+        items += [bytes(t) for n in (1, 2) for t in itertools.product(range(256), repeat=n)]
+        items += [bytes(t) for n in range(3, 7) for t in itertools.product((0x00, 0x01, 0x7F, 0x80, 0x81, 0xFF), repeat=n)]
+        for item in items:
+            if cast_to_bool(item) != (decode_num(item) != 0):
+                self.fail(f"cast_to_bool and decode_num disagree on {item.hex()}")
+        # Other element types are read as decode_num reads them
+        self.assertFalse(cast_to_bool(0))
+        self.assertTrue(cast_to_bool(5))
+        with self.assertRaises(ValueError):
+            cast_to_bool("not an item")
+
+    def test_a_large_item_is_not_decoded_byte_by_byte(self):
+        # decode_num takes seconds for 100,000 bytes and about 30 s for 400,000
+        # (it is quadratic); reading the item as the node does takes milliseconds
+        size = 400_000
+        for data, expected in [(b"\x01" * size, True), (b"\x00" * (size - 1) + b"\x80", False), (b"\x00" * size, False)]:
+            with self.subTest(expected=expected):
+                start = time.perf_counter()
+                result = self.evaluate(self.push_any(data))
+                elapsed = time.perf_counter() - start
+                self.assertEqual(result, expected)
+                self.assertLess(elapsed, 5.0, f"evaluate() took {elapsed:.1f} s for a {size}-byte item")
 
     def test_version_1_keeps_the_clean_stack_rule(self):
         OP_0, OP_1 = 0x00, 0x51
