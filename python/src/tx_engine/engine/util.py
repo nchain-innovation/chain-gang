@@ -113,6 +113,20 @@ def decode_num(element: StackElement, check_encoding=False, tx_version: int | No
         raise ValueError(f"Value is of unknown type: {element} {type(element)}")
 
 
+def cast_to_bool(element: StackElement) -> bool:
+    """ Whether a stack item is true, as the node's CastToBool reads it: false
+        if it is empty, all zero bytes, or zero bytes ending in 0x80 (negative
+        zero), true otherwise. The same answer as `decode_num(element) != 0`,
+        in time linear in the size of the item: `decode_num` builds an integer
+        one byte at a time, which is quadratic.
+    """
+    if isinstance(element, bytes):
+        # What is left after the leading zero bytes is the item from its first
+        # non-zero byte: false only if that is nothing or a lone 0x80
+        return element.lstrip(b"\x00") not in (b"", b"\x80")
+    return decode_num(element) != 0
+
+
 def insert_num(val: int) -> List[int]:
     """ Returns the script bytes that push `val` as a number, any size.
 

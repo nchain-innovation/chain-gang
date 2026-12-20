@@ -11,7 +11,7 @@ from tx_engine.tx_engine import (
     Stack,
     Tx,
 )
-from tx_engine.engine.util import decode_num
+from tx_engine.engine.util import cast_to_bool
 
 
 class Context:
@@ -128,7 +128,7 @@ class Context:
         top = self.stack[self.stack.size() - 1]
         if top == b"" or top == []:
             return False
-        return decode_num(top) != 0
+        return cast_to_bool(top)
 
     def evaluate_core(self, quiet: bool = False) -> bool:
         """Evaluate script opcodes and update stack/alt_stack.
